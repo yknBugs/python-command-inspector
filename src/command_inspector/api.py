@@ -1,219 +1,414 @@
-"""Serial-use facade. Every call has independent shell state and evidence cache."""
-from importlib import metadata, resources
+"""Public facade: describe what a proposed command would do, without running it."""
+from __future__ import annotations
+
 import json
-from .catalog import rule_catalog
+import shlex
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
+from enum import Enum
+from typing import Any
+
+from .bash.interpreter import BashInterpreter
+from .bash.parser import BashParser, ParserUnavailable, SourceTooLarge
+from .commands import default_registry
+from .commands.base import CommandRegistry
 from .config import AnalyzerConfig
-from .detectors import DetectorContext
-from .local_evidence import CachedEvidenceProvider, DisabledEvidenceProvider, LocalEvidenceProvider
-from .models import ANALYZER_VERSION, CATALOG_VERSION, SCHEMA_VERSION, AnalysisError, Fact, InputError
-from .reporting import aggregate
-from .bash.semantics import SemanticBuilder
-from .paths import style_for
-from .pwsh.syntax import PowerShellFrontend
-from .cmd.syntax import CmdFrontend
-from .pwsh.semantics import PowerShellBuilder
-from .cmd.semantics import CmdBuilder
-from .javascript.syntax import JavaScriptFrontend
-from .javascript.semantics import JavaScriptBuilder
-from .python.syntax import PythonFrontend
-from .python.semantics import PythonBuilder
-from .bash.syntax import BashFrontend, FrontendUnavailable, ParseBudgetExceeded
-from .effort import EvidenceEffort, evidence_effort
+from .core.effects import Action, Effect, Reach
+from .core.evidence import Effort, Evidence, EvidenceSource, FileKind, LocalEvidence
+from .core.paths import FsPath, PathStyle, parse_absolute
+from .core.state import EXPORTED_FUNCTIONS, State, Status
+from .core.targets import TargetClassifier, UnknownReason
+from .policy import VariablePolicy
+from .languages.frontend import CODE_LANGUAGES
+from .rules import Report, evaluate
+from .core.text import Text, TextKind
+from .core.values import Value
+from .shell.runtime import (BudgetExceeded, Context, Diagnostic, Io, JumpKind, NullSink, Outcome, Stdin,
+                            TerminalSink)
+from .core.targets import Stream
+from .languages.frontend import CODE_LANGUAGES, file_language, run_code
+
+#: What ``language=`` accepts: the shells, and code analyzed without a shell.
+LANGUAGES = ("bash", "pwsh", "cmd", *CODE_LANGUAGES)
+
+
+class InputError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Trace:
+    """Everything the command may do: effects in the order they are reached,
+    diagnostics about what could not be analyzed, and the exit status."""
+    effects: tuple[Effect, ...]
+    diagnostics: tuple[Diagnostic, ...]
+    status: Status
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"status": self.status.value,
+                "effects": [_plain(effect) for effect in self.effects],
+                "diagnostics": [_plain(d) for d in self.diagnostics]}
+
+    def describe(self) -> list[str]:
+        return [effect.describe() for effect in self.effects]
 
 
 class Analyzer:
-    def __init__(self, config: AnalyzerConfig | None = None, *, evidence=None):
-        self.config = config if config is not None else AnalyzerConfig()
-        if not isinstance(self.config, AnalyzerConfig):
-            from .models import ConfigurationError
-            raise ConfigurationError("config must be AnalyzerConfig")
-        self.evidence = evidence if evidence is not None else LocalEvidenceProvider() if self.config.local_evidence else DisabledEvidenceProvider()
+    def __init__(self, config: AnalyzerConfig | None = None, *, evidence: EvidenceSource | None = None,
+                 registry: CommandRegistry | None = None):
+        self.config = config or AnalyzerConfig()
+        self.evidence = evidence if evidence is not None else LocalEvidence()
+        self.registry = registry or default_registry()
         try:
-            self.frontend = BashFrontend()
-        except FrontendUnavailable:
-            self.frontend = None
-        try:
-            self.powershell_frontend = PowerShellFrontend()
-        except FrontendUnavailable:
-            self.powershell_frontend = None
-        self.cmd_frontend = CmdFrontend()
-        self.python_frontend = PythonFrontend()
-        try:
-            self.javascript_frontend = JavaScriptFrontend()
-        except FrontendUnavailable:
-            self.javascript_frontend = None
+            self._parser: BashParser | None = BashParser(self.config.limits)
+        except ParserUnavailable:
+            self._parser = None
 
-    def _frontend(self, shell):
-        return {"bash": self.frontend, "powershell": self.powershell_frontend, "cmd": self.cmd_frontend, "python": self.python_frontend, "javascript": self.javascript_frontend}.get(shell)
+    def analyze_report(self, command: str, cwd: str, *, shell: str | None = None, language: str | None = None,
+                       dialect: str | None = None, env: dict[str, str] | None = None,
+                       effort: Effort = Effort.FULL, workspace_root: str | None = None) -> Report:
+        """Findings for ``command``: its trace judged by the enabled rules.
+        ``language`` (or its older name ``shell``) is bash, pwsh, cmd, python,
+        javascript or sql; ``dialect`` is the SQL dialect (sqlglot's name:
+        postgres, mysql, sqlite, tsql...)."""
+        trace, classifier = self._trace(command, cwd, shell=shell, language=language, dialect=dialect, env=env,
+                                        effort=effort, workspace_root=workspace_root)
+        source = None if (language or shell) in CODE_LANGUAGES else command
+        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics, source)
 
-    def analyze_report(self, command: str, cwd: str, *, shell=None, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        effort = evidence_effort(effort)
+    def analyze_file_report(self, path: str, *, cwd: str | None = None, language: str | None = None,
+                            dialect: str | None = None, env: dict[str, str] | None = None,
+                            effort: Effort = Effort.FULL, workspace_root: str | None = None) -> Report:
+        """Findings for the code in the file at ``path`` (absolute), read from
+        the evidence source, as if it ran from ``cwd`` (its own folder by
+        default). Its language comes from its extension or its #! line unless
+        ``language`` is given."""
+        trace, classifier = self._trace_file(path, cwd=cwd, language=language, dialect=dialect, env=env,
+                                             effort=effort, workspace_root=workspace_root)
+        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics)
+
+    def analyze_file(self, path: str, **options: Any) -> dict[str, Any]:
+        """The file's report as JSON-ready data."""
+        return self.analyze_file_report(path, **options).to_dict()
+
+    def trace_file(self, path: str, **options: Any) -> Trace:
+        """Every effect the file's code may have, before any rule judges it."""
+        return self._trace_file(path, **options)[0]
+
+    def analyze(self, command: str, cwd: str, **options: Any) -> dict[str, Any]:
+        """The report as JSON-ready data."""
+        return self.analyze_report(command, cwd, **options).to_dict()
+
+    def analyze_json(self, command: str, cwd: str, **options: Any) -> str:
+        return json.dumps(self.analyze(command, cwd, **options), ensure_ascii=False)
+
+    def trace(self, command: str, cwd: str, *, shell: str | None = None, language: str | None = None,
+              dialect: str | None = None, env: dict[str, str] | None = None,
+              effort: Effort = Effort.FULL, workspace_root: str | None = None) -> Trace:
+        """Every effect the command may have, before any rule judges it."""
+        return self._trace(command, cwd, shell=shell, language=language, dialect=dialect, env=env, effort=effort,
+                           workspace_root=workspace_root)[0]
+
+    def _trace_file(self, path: str, *, cwd: str | None = None, language: str | None = None,
+                    dialect: str | None = None, env: dict[str, str] | None = None,
+                    effort: Effort = Effort.FULL, workspace_root: str | None = None) -> tuple[Trace, TargetClassifier]:
+        if not isinstance(path, str):
+            raise InputError("path must be an absolute path")
+        style = _style("pwsh", path)                # a Windows path, or a POSIX one
+        location = parse_absolute(path, style)
+        if location is None or location.key() is None:
+            raise InputError("path must be an absolute path")
+        evidence = Evidence(self.evidence, Effort.FULL, self.config.limits)
+        info = evidence.stat(location)
+        if getattr(info, "kind", None) is FileKind.MISSING:
+            raise InputError(f"no such file: {path}")
+        source = evidence.read(location)
+        if not isinstance(source, str):
+            raise InputError(f"cannot read {path}: {getattr(source, 'name', source)}")
+        language = language or file_language(path, source)
+        if language is None:
+            raise InputError(f"cannot tell the language of {path}: pass language=")
+        folder = location.parent.as_text()
+        cwd = cwd if cwd is not None else folder.known
+        return self._trace(source, cwd, shell=None, language=language, dialect=dialect, env=env, effort=effort,  # type: ignore[arg-type]
+                           workspace_root=workspace_root, origin=path, base=folder)
+
+    def _trace(self, command: str, cwd: str, *, shell: str | None, env: dict[str, str] | None,
+               effort: Effort, workspace_root: str | None, language: str | None = None,
+               dialect: str | None = None, origin: str | None = None,
+               base: Text | None = None) -> tuple[Trace, TargetClassifier]:
+        if shell is not None and language is not None and shell != language:
+            raise InputError(f"shell={shell!r} and language={language!r} disagree")
+        language = language or shell or self.config.shell
+        if language not in LANGUAGES:
+            raise InputError(f"unsupported language: {language!r} (one of {', '.join(LANGUAGES)})")
+        if dialect is not None and language != "sql":
+            raise InputError("dialect is for language='sql' only")
         if not isinstance(command, str) or "\x00" in command:
-            raise InputError("command must be a string without NUL bytes")
-        if shell is not None and not isinstance(shell, str):
-            raise InputError("shell must be a string or None")
-        if env is not None and (not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items())):
-            raise InputError("env must map strings to strings")
+            raise InputError("command must be a string without NUL characters")
+        style = _style(language, cwd)
+        # Code without a shell runs as a process started from the system shell.
+        shell = language if language not in CODE_LANGUAGES else \
+            ("cmd" if style is PathStyle.WINDOWS else "bash")
+        cwd_path = parse_absolute(cwd, style) if isinstance(cwd, str) else None
+        if cwd_path is None:
+            raise InputError("cwd must be an absolute path")
+        root = parse_absolute(workspace_root, style) if workspace_root is not None else cwd_path
+        if root is None:
+            raise InputError("workspace_root must be an absolute path")
+        limits = self.config.limits
+        env = env or {}
+        home = {PathStyle.POSIX: env.get("HOME"), PathStyle.WINDOWS: env.get("USERPROFILE")}
+        classifier = TargetClassifier(root, self.config.policy, home)
+        ctx = Context(limits, Evidence(self.evidence, effort, limits), classifier, style, source=command)
+        variables = self.config.policy.variables
+        windows_env = variables["cmd"].nonempty if shell == "pwsh" and style is PathStyle.WINDOWS else frozenset()
+        state = _initial_state(Value.of(cwd_path.as_text()), {k: Value.literal(v) for k, v in env.items()},
+                               variables[shell], style, shell, windows_env)
+        io = Io(Stdin(Value.opaque(TextKind.ANY, "standard input"), 0),
+                {1: TerminalSink(Stream.STDOUT), 2: TerminalSink(Stream.STDERR)})
+        status = Status.UNKNOWN
         try:
-            command.encode("utf-8")
-        except UnicodeError:
-            raise InputError("command must be valid Unicode") from None
-        selected = shell if shell is not None else self.config.shell
-        paths = style_for(selected, cwd if isinstance(cwd, str) else "")
-        if not isinstance(cwd, str) or not paths.absolute(cwd) or "\x00" in cwd:
-            raise InputError("cwd must be an absolute path for the selected shell")
-        cwd = paths.norm(cwd)
-        if workspace_root is None:
-            workspace_root = cwd
-        if not isinstance(workspace_root, str) or not paths.absolute(workspace_root) or "\x00" in workspace_root:
-            raise InputError("workspace_root must be an absolute path for the selected shell")
-        workspace_root = paths.norm(workspace_root)
-        frontend = self._frontend(selected)
-        provider = CachedEvidenceProvider(self.evidence, self.config.total_read_bytes, self.config.directory_entries)
-        context = DetectorContext(self.config, cwd, dict(env or {}), provider, self.frontend,
-                                  command, shell=selected, effort=effort, workspace_root=workspace_root,
-                                  frontends={"powershell": self.powershell_frontend, "cmd": self.cmd_frontend, "javascript": self.javascript_frontend})
-        if frontend is None:
-            context.emit("analysis-unavailable", "Selected shell frontend is unavailable", Fact("unresolved", "analyze"),
-                         {"shell": selected, "reason": "missing_parser" if selected in {"bash", "powershell", "cmd", "javascript"} else "unsupported_shell"})
-        elif len(command.encode()) > self.config.file_bytes:
-            context.emit("unreadable-payload", "Command exceeds the configured source-byte budget", Fact("content", "analyze"))
-        else:
+            if language in CODE_LANGUAGES:
+                outcome = self._run(language, command, ctx, state, io, None, code=(
+                    origin or f"{language} code", base, dialect))
+            else:
+                outcome = self._run(shell, command, ctx, state, io, None)
+            ends = [s.status for s in (outcome.ok, outcome.fail) if s is not None]
+            ends += [j.status for j in outcome.jumps if j.kind in {JumpKind.EXIT, JumpKind.RETURN}]
+            statuses = set(ends)
+            status = statuses.pop() if len(statuses) == 1 else Status.UNKNOWN
+        except (BudgetExceeded, SourceTooLarge, RecursionError) as error:
+            ctx.unknown(state.possible(), UnknownReason.BUDGET_EXCEEDED, type(error).__name__, None)
+        try:
+            self._inspect_scripts(shell, ctx, style)
+        except (BudgetExceeded, SourceTooLarge, RecursionError):
+            pass                     # what the scripts would do is extra: the command's own trace stands
+        return Trace(_deduplicate(ctx.effects), tuple(_unique(ctx.diagnostics)), status), classifier
+
+
+    def _inspect_scripts(self, shell: str, ctx: Context, style: PathStyle) -> None:
+        """Scripts the command wrote (echo ... > a.sh, Set-Content x.ps1, a
+        heredoc into a script): each is analyzed as if it ran, within the
+        nested budget and one effort lower, like any script. What it would do
+        is marked ``script`` (findings with ``script: true``)."""
+        while ctx.scripts:
+            key = next(iter(ctx.scripts))
+            language, path, state, span, depth = ctx.scripts.pop(key)
+            if depth > ctx.limits.depth:
+                continue
+            runner, source = _script_runner(language, path.known, style)
+            io = Io(Stdin(Value.opaque(TextKind.ANY, "standard input"), ctx.new_id()), {1: NullSink(), 2: NullSink()})
+            start = len(ctx.effects)
+            saved, ctx.depth = ctx.depth, depth - 1          # running it (bash a.sh) nests once more
             try:
-                parsed = frontend.parse(command, self.config.source_nodes)
-                if parsed.diagnostics:
-                    context.emit("unsupported-syntax", "Command syntax could not be parsed completely", Fact("unresolved", "parse"))
-                builder = {"bash": SemanticBuilder, "powershell": PowerShellBuilder, "cmd": CmdBuilder, "python": PythonBuilder, "javascript": JavaScriptBuilder}[selected]
-                kwargs = {"paths": paths} if selected in {"python", "javascript"} else {}
-                if selected in {'powershell', 'cmd'}:
-                    kwargs['trusted_scripts'] = self.config.trusted_scripts
-                facts = builder(cwd, dict(env or {}), possible_values=self.config.possible_values, control_flow_steps=self.config.control_flow_steps, value_bytes=self.config.value_bytes, **kwargs).build(parsed.root) if parsed.root is not None else ()
-                context.run(facts, cwd)
-            except (ParseBudgetExceeded, RecursionError):
-                context.emit("unreadable-payload", "Command exceeds the configured parsing or nesting budget", Fact("content", "analyze"))
-            except Exception:
-                raise AnalysisError("Command analysis failed internally") from None
-        return aggregate(context.findings, self.config.disabled_rules, sensitive_literals=context.secret_literals)
+                child = self._child_state(shell, runner, state, style)
+                with ctx.lowered(span):
+                    self._run(runner, source, ctx, child, io, span)
+            finally:
+                ctx.depth = saved
+                # Starting the script (the interpreter's execution, its read of the file) is not its code.
+                run = ctx.effects[start:]
+                if run and run[0].action is Action.EXECUTE:
+                    run = run[1:]
+                ctx.effects[start:] = [replace(e, script=True) for e in run
+                                       if not (e.action in (Action.READ, Action.EXECUTE)
+                                               and getattr(e.target, "path", None) == path)]
 
-    def analyze(self, command, cwd, *, shell=None, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return self.analyze_report(command, cwd, shell=shell, env=env, effort=effort, workspace_root=workspace_root).to_dict()
+    def _child_state(self, parent: str, child: str, state: State, style: PathStyle,
+                     extra: dict[str, Value] | None = None) -> State:
+        variables = self.config.policy.variables
+        env: dict[str, Value] = {}
+        for key, var in state.vars.items():
+            if var.is_set is not True:
+                continue
+            if parent == "pwsh":
+                if key.startswith("env:"):
+                    env[key[4:]] = var.value
+            elif parent == "cmd":
+                if not key.startswith("\x00"):
+                    env[key] = var.value
+            elif var.exported:
+                env[key] = var.value
+        env.update(extra or {})
+        windows_env = variables["cmd"].nonempty if child == "pwsh" and style is PathStyle.WINDOWS else frozenset()
+        fresh = _initial_state(state.cwd, env, variables[child], style, child, windows_env)
+        # bash hands the functions export -f marked to a child bash, through its environment.
+        exported = state.functions.get(EXPORTED_FUNCTIONS, frozenset()) if parent == child == "bash" else ()
+        functions = {name: state.functions[name] for name in exported if name in state.functions}
+        if functions:
+            functions[EXPORTED_FUNCTIONS] = frozenset(functions)
+        return replace(state, vars=fresh.vars, functions=functions, options=frozenset(), positional=(), dirstack=())
 
-    def analyze_json(self, command, cwd, *, shell=None, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return json.dumps(self.analyze(command, cwd, shell=shell, env=env, effort=effort, workspace_root=workspace_root), ensure_ascii=False)
+    def _run(self, shell: str, source: str, ctx: Context, state: State, io: Io, span, *,
+             delayed: bool | None = None, batch: tuple[Value, ...] | None = None,
+             code: tuple[str, Text | None, str | None] | None = None) -> Outcome:
+        """Run ``source`` in ``shell``: the top level, nested ``bash -c`` /
+        ``cmd /c`` / ``powershell -Command`` invocations, and scripts."""
+        def nested(inner: str, text: str, inner_state: State, inner_io: Io, inner_span, *,
+                   delayed: bool | None = None, lowered: bool = False, positional: tuple[Value, ...] = (),
+                   env: dict[str, Value] | None = None, batch: tuple[Value, ...] | None = None) -> Outcome:
+            """A child process: it inherits the environment and the working
+            directory; its variables and directory do not come back.
+            ``lowered``: the code was read from a file, so it is analyzed one
+            effort lower. ``positional``: $1... of a bash child; ``batch``:
+            %0... of a batch file; ``env``: variables set for the child only."""
+            ctx.depth += 1
+            try:
+                if ctx.depth > ctx.limits.depth:
+                    inner_state = ctx.unknown(inner_state, UnknownReason.BUDGET_EXCEEDED, f"nested {inner}", inner_span)
+                    return Outcome.of(inner_state, Status.UNKNOWN)
+                child = self._child_state(shell, inner, inner_state, ctx.style, env or {})
+                if positional:
+                    child = replace(child, positional=positional)
+                if lowered:
+                    with ctx.lowered(inner_span):
+                        outcome = self._run(inner, text, ctx, child, inner_io, inner_span, delayed=delayed,
+                                            batch=batch)
+                else:
+                    with ctx.anchored(inner_span):
+                        outcome = self._run(inner, text, ctx, child, inner_io, inner_span, delayed=delayed,
+                                            batch=batch)
+                return outcome.map(lambda s: replace(s, vars=inner_state.vars, cwd=inner_state.cwd,
+                                                     dirstack=inner_state.dirstack, functions=inner_state.functions,
+                                                     options=inner_state.options, positional=inner_state.positional))
+            finally:
+                ctx.depth -= 1
 
-    def analyze_python_report(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return self.analyze_report(source, cwd, shell="python", env=env, effort=effort, workspace_root=workspace_root)
-
-    def analyze_python(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return self.analyze_python_report(source, cwd, env=env, effort=effort, workspace_root=workspace_root).to_dict()
-
-    def analyze_python_json(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return json.dumps(self.analyze_python(source, cwd, env=env, effort=effort, workspace_root=workspace_root), ensure_ascii=False)
-
-    def analyze_javascript_report(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return self.analyze_report(source, cwd, shell="javascript", env=env, effort=effort, workspace_root=workspace_root)
-
-    def analyze_javascript(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return self.analyze_javascript_report(source, cwd, env=env, effort=effort, workspace_root=workspace_root).to_dict()
-
-    def analyze_javascript_json(self, source, cwd, *, env=None, effort=EvidenceEffort.FULL, workspace_root=None):
-        return json.dumps(self.analyze_javascript(source, cwd, env=env, effort=effort, workspace_root=workspace_root), ensure_ascii=False)
-
-    def analyze_sql_report(self, sql: str, *, dialect=None, effort=EvidenceEffort.FULL):
-        effort = evidence_effort(effort)
-        if not isinstance(sql, str) or "\x00" in sql:
-            raise InputError("sql must be a string without NUL bytes")
-        if dialect is not None and not isinstance(dialect, str):
-            raise InputError("dialect must be a string or None")
-        try:
-            sql.encode("utf-8")
-        except UnicodeError:
-            raise InputError("sql must be valid Unicode") from None
-        # Standalone SQL needs neither workspace classification nor local evidence.
-        provider = CachedEvidenceProvider(DisabledEvidenceProvider(), self.config.total_read_bytes, self.config.directory_entries)
-        context = DetectorContext(self.config, "/", {}, provider, self.frontend, effort=effort)
-        try:
-            context.inspect_sql(sql, dialect, Fact("sql_source", dialect or "generic", source="sql"))
-        except Exception:
-            raise AnalysisError("SQL analysis failed internally") from None
-        return aggregate(context.findings, self.config.disabled_rules, sensitive_literals=context.secret_literals)
-
-    def analyze_sql(self, sql, *, dialect=None, effort=EvidenceEffort.FULL):
-        return self.analyze_sql_report(sql, dialect=dialect, effort=effort).to_dict()
-
-    def analyze_sql_json(self, sql, *, dialect=None, effort=EvidenceEffort.FULL):
-        return json.dumps(self.analyze_sql(sql, dialect=dialect, effort=effort), ensure_ascii=False)
-
-    def parse(self, command, *, shell=None):
-        if shell is not None and not isinstance(shell, str):
-            raise InputError("shell must be a string or None")
-        frontend = self._frontend(shell if shell is not None else self.config.shell)
-        if frontend is None:
-            raise InputError("shell frontend unavailable; consult capabilities")
-        if not isinstance(command, str):
-            raise InputError("command must be a string")
-        if len(command.encode()) > self.config.file_bytes:
-            raise InputError("command exceeds parse byte budget")
-        return frontend.parse(command, self.config.source_nodes)
-
-    def capabilities(self):
-        return {"analyzer_version": ANALYZER_VERSION, "schema_version": SCHEMA_VERSION,
-                "rule_catalog_version": CATALOG_VERSION, "frontends": {"bash": self.frontend is not None, "powershell": self.powershell_frontend is not None, "cmd": True, "python": True, "javascript": self.javascript_frontend is not None},
-                "source_languages": ["shell", "powershell", "cmd", "python", "javascript", "sql"],
-                "sql_parser_available": self._version("sqlglot") is not None,
-                "evidence_provider": type(self.evidence).__name__,
-                "evidence_efforts": [e.value for e in EvidenceEffort],
-                "wildcard_matching": ["bash", "powershell", "cmd", "python"],
-                "bounded_value_tracking": ["bash", "powershell", "cmd", "python", "javascript"],
-                "control_flow_limits": {"possible_values": self.config.possible_values,
-                                        "control_flow_steps": self.config.control_flow_steps,
-                                        "value_bytes": self.config.value_bytes},
-                "limitations": ["Windows models are a conservative subset; native Windows execution has not been validated", "Conditions, runtime loop inputs and arithmetic counters are not evaluated; general CMD CALL reparsing and launcher /v:on remain unsupported", "Variable choices are independent; differing cwd and changed array shapes remain unresolved", "Python joins assignment and call events without execution order or reachability; unsupported objects, imports and third-party call behavior are not evaluated", "No audited Git state reader", "JavaScript models bounded Node built-ins and assignment/call events; modules, arbitrary objects, handles and runtime results are not evaluated", "SQL uses syntax only; database state, procedural bodies, dynamic SQL and transitive/client includes are not inspected", "Wildcard matching is bounded and does not follow directory links; advanced shell/provider patterns remain unresolved"],
-                "parser_versions": {name: self._version(name) for name in ("tree-sitter", "tree-sitter-bash", "tree-sitter-powershell", "tree-sitter-javascript", "sqlglot")}}
-
-    @staticmethod
-    def _version(name):
-        try:
-            return metadata.version(name)
-        except metadata.PackageNotFoundError:
-            return None
-
-    @staticmethod
-    def rule_catalog():
-        return rule_catalog()
-
-    @staticmethod
-    def report_schema():
-        return json.loads(resources.files("command_inspector").joinpath("schemas/report.json").read_text(encoding="utf-8"))
+        if shell in CODE_LANGUAGES:
+            origin, base, dialect = code or (f"{shell} code", None, None)
+            return run_code(shell, source, ctx, state, io, nested, origin=origin, base=base, dialect=dialect)
+        if shell == "bash":
+            if self._parser is None:
+                state = ctx.unknown(state, UnknownReason.UNSUPPORTED_SYNTAX, "the bash parser is not installed", span)
+                return Outcome.of(state, Status.UNKNOWN)
+            parsed = self._parser.parse(source)
+            _report_errors(ctx, parsed.errors)
+            return BashInterpreter(ctx, self.registry, self._parser, nested).run(parsed.root, state, io)
+        if shell == "pwsh":
+            from .pwsh.interpreter import PwshInterpreter
+            from .pwsh.parser import PwshParser
+            parser = PwshParser(ctx.limits)
+            parsed = parser.parse(source)
+            _report_errors(ctx, parsed.errors)
+            interpreter = PwshInterpreter(ctx, self.config.policy.variables["pwsh"], self.registry, nested)
+            interpreter.parser = parser
+            return interpreter.run(parsed.root, state, io)
+        from .cmd.interpreter import CmdInterpreter
+        return CmdInterpreter(ctx, self.config.policy.variables["cmd"], nested, delayed=delayed,
+                              batch=batch, registry=self.registry).run_source(source, state, io)
 
 
-def analyze(command, cwd, *, shell, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze(command, cwd, shell=shell, env=env, effort=effort, workspace_root=workspace_root)
+def _script_runner(language: str, path: str, style: PathStyle) -> tuple[str, str]:
+    """The shell and command line that run a written script."""
+    windows = style is PathStyle.WINDOWS
+    if language == "pwsh":
+        return "pwsh", "& '" + path.replace("'", "''") + "'"
+    if language == "cmd":
+        return "cmd", f'call "{path}"'
+    program = {"python": "python" if windows else "python3", "node": "node", "bash": "bash"}[language]
+    if windows:
+        return "cmd", f'{program} "{path}"'
+    return "bash", f"{program} {shlex.quote(path)}"
 
 
-def analyze_json(command, cwd, *, shell, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze_json(command, cwd, shell=shell, env=env, effort=effort, workspace_root=workspace_root)
+def _style(shell: str, cwd: object) -> PathStyle:
+    """cmd runs on Windows; bash on POSIX; PowerShell and code without a
+    shell on either, as the working directory shows."""
+    if shell == "cmd":
+        return PathStyle.WINDOWS
+    if shell != "bash" and isinstance(cwd, str) and parse_absolute(cwd, PathStyle.WINDOWS) is not None \
+            and not cwd.startswith("/"):
+        return PathStyle.WINDOWS
+    return PathStyle.POSIX
 
 
-def analyze_sql(sql, *, dialect=None, config=None, effort=EvidenceEffort.FULL):
-    return Analyzer(config).analyze_sql(sql, dialect=dialect, effort=effort)
+def _report_errors(ctx: Context, errors) -> None:  # type: ignore[no-untyped-def]
+    for error in errors:
+        span = ctx.anchor if ctx.anchor is not None else error.span
+        if not any(d.span == span and d.description == error.description for d in ctx.diagnostics):
+            ctx.diagnostics.append(Diagnostic(
+                UnknownReason.SYNTAX_ERROR if error.error else UnknownReason.UNSUPPORTED_SYNTAX,
+                error.description, span))
 
 
-def analyze_sql_json(sql, *, dialect=None, config=None, effort=EvidenceEffort.FULL):
-    return Analyzer(config).analyze_sql_json(sql, dialect=dialect, effort=effort)
+def _initial_state(cwd: Value, env: Mapping[str, Value], protected: VariablePolicy, style: PathStyle,
+                   shell: str = "bash", windows_env: frozenset[str] = frozenset()) -> State:
+    """Variables when the command starts. Bash keys are names as written;
+    PowerShell keys are folded to lower case (``env:`` keys too on Windows);
+    cmd keys are folded to upper case."""
+    from .core.state import Var
+    windows = style is PathStyle.WINDOWS
+
+    def key(name: str) -> str:
+        if shell == "pwsh":
+            return name.casefold()
+        if shell == "cmd":
+            return name.upper()
+        return name
+
+    def env_key(name: str) -> str:
+        if shell == "pwsh":
+            return "env:" + (name.casefold() if windows else name)
+        return key(name)
+
+    variables = {env_key(name): Var(value, exported=True) for name, value in env.items()}
+    if shell == "bash":
+        variables["PWD"] = Var(cwd, exported=True)
+    # Variables the shell protects keep their value whatever the command
+    # assigns to them. Their value comes from the environment when known.
+    sources = protected.from_environment[style]
+    for name in sorted(protected.readonly | protected.constant):
+        source = sources.get(name, name)
+        kind = TextKind.NONEMPTY if protected.is_nonempty(name) else TextKind.ANY
+        value = env[source] if source in env else \
+            Value.opaque(kind, f"${name}", variable=name if shell != "pwsh" else None)
+        variables[key(name)] = Var(value, exported=shell != "pwsh" and name in env, readonly=True)
+    # Variables the policy says are set and non-empty at the start. Every
+    # other variable the command reads without assigning may be empty.
+    nonempty = [key(n) for n in sorted(protected.nonempty)] + [env_key(n) for n in sorted(windows_env)]
+    for target in nonempty:
+        name = target.removeprefix("env:")
+        if target not in variables:
+            caller = shell != "pwsh" or target.startswith("env:")
+            variables[target] = Var(Value.opaque(TextKind.NONEMPTY, f"${name}", variable=name if caller else None),
+                                    exported=True)
+    return State(cwd=cwd, vars=variables)
 
 
-def analyze_python(source, cwd, *, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze_python(source, cwd, env=env, effort=effort, workspace_root=workspace_root)
+def _deduplicate(effects: list[Effect]) -> tuple[Effect, ...]:
+    certain = {_without_reach(e) for e in effects if e.reach is Reach.CERTAIN}
+    seen: set[Effect] = set()
+    result = []
+    for effect in effects:
+        if effect.reach is Reach.POSSIBLE and _without_reach(effect) in certain:
+            continue
+        if effect in seen:
+            continue
+        seen.add(effect)
+        result.append(effect)
+    return tuple(result)
 
 
-def analyze_python_json(source, cwd, *, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze_python_json(source, cwd, env=env, effort=effort, workspace_root=workspace_root)
+def _without_reach(effect: Effect) -> Effect:
+    from dataclasses import replace
+    return replace(effect, reach=Reach.CERTAIN)
 
 
-def analyze_javascript(source, cwd, *, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze_javascript(source, cwd, env=env, effort=effort, workspace_root=workspace_root)
+def _unique(items: list[Diagnostic]) -> list[Diagnostic]:
+    return list(dict.fromkeys(items))
 
 
-def analyze_javascript_json(source, cwd, *, env=None, config=None, effort=EvidenceEffort.FULL, workspace_root=None):
-    return Analyzer(config).analyze_javascript_json(source, cwd, env=env, effort=effort, workspace_root=workspace_root)
+def _plain(value: Any) -> Any:
+    """Records as JSON-ready data: enums by value, texts and values described."""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (Text, Value, FsPath)):
+        return value.describe()
+    if is_dataclass(value):
+        data = {"type": type(value).__name__}
+        data.update({f.name: _plain(getattr(value, f.name)) for f in fields(value) if getattr(value, f.name) is not None})
+        return data
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value

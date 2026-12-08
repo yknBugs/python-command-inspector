@@ -1,1 +1,1 @@
-"""cmd analysis components."""
+"""CMD front end: parser, percent expansion and argument splitting."""

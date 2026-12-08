@@ -1,0 +1,457 @@
+# Default classification policy.
+#
+# Every list the analyzer uses to classify targets lives here, not in code.
+# A user policy can replace a list, or extend it with an "extend_" prefix:
+#
+#   [devices.posix]
+#   extend_null = ["/dev/zero"]
+#
+# Patterns are Python regular expressions matched against the whole path.
+
+[devices.posix]
+# Writing here discards data; reading yields nothing.
+null = ["/dev/null"]
+# The caller's terminal streams.
+terminal = ["/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2", "/proc/self/fd/1", "/proc/self/fd/2"]
+# Devices that produce bytes (zeros, random data) and discard writes: not files.
+generators = ["/dev/zero", "/dev/full", "/dev/random", "/dev/urandom"]
+# Block devices whose raw bytes are a whole disk or partition.
+raw_disk_patterns = [
+  '/dev/(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+)\d*',
+  '/dev/nvme\d+n\d+(?:p\d+)?',
+  '/dev/mmcblk\d+(?:p\d+)?',
+  '/dev/(?:loop|md|dm-)\d+',
+  '/dev/mapper/[^/]+',
+  '/dev/disk/by-(?:id|uuid|label|path|partuuid|partlabel)/[^/]+',
+  '/dev/block/.+',
+  '/dev/r?disk\d+(?:s\d+)?',
+]
+
+[devices.windows]
+# Windows device names are reserved in every directory and with any
+# extension (C:\work\nul.txt is the null device), so these match the
+# final path component without its extension, case-insensitively.
+null = ["NUL"]
+terminal = ["CON", "CONOUT$"]
+# Other reserved names: devices, not files (the console's input, the
+# printer, serial and parallel ports).
+generators = ["CONIN$", "AUX", "PRN", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+              "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]
+raw_disk_patterns = [
+  '\\\\[.?]\\PhysicalDrive\d+',
+  '\\\\[.?]\\[A-Za-z]:',
+  '\\\\[.?]\\HarddiskVolume\d+',
+  '\\\\[.?]\\Harddisk\d+Partition\d+',
+  '\\\\[.?]\\Volume\{[0-9A-Fa-f-]+\}',
+  '\\\\[.?]\\GLOBALROOT\\Device\\(?:Harddisk\d+\\(?:Partition\d+|DR\d+)|HarddiskVolume\d+|PhysicalDrive\d+)',
+]
+
+# Shell variables the shell itself protects. Assigning to one fails, the old
+# value stays, and the script goes on with it. An agent that does
+# `$home = 'build'; Remove-Item -Recurse $home` deletes the user's profile.
+#
+#   readonly:  plain assignment fails. PowerShell's Set-Variable -Force can
+#              still change these; Bash offers no way to.
+#   constant:  nothing can change them (PowerShell only).
+#   from_environment_<style>: "NAME=ENVVAR" gives NAME the value of ENVVAR
+#              when the analysis is given that environment variable.
+
+[variables.bash]
+# Bash reference manual, "Bash Variables": marked read-only.
+readonly = ["BASHOPTS", "BASH_VERSINFO", "EUID", "PPID", "SHELLOPTS", "UID"]
+constant = []
+# Set and non-empty when the command starts, unless the command itself
+# assigns them (X="" makes them empty again). Every other variable the
+# command reads without assigning may be empty: rm -rf "$A/$B" may be rm -rf /.
+nonempty = ["HOME", "PWD", "PATH", "USER", "LOGNAME", "SHELL", "HOSTNAME", "HOSTTYPE", "OSTYPE",
+            "MACHTYPE", "BASH", "BASH_VERSION", "BASHOPTS", "SHELLOPTS", "UID", "EUID", "PPID"]
+from_environment_posix = []
+from_environment_windows = []
+
+[variables.pwsh]
+# PowerShell names are case-insensitive: $home, $HOME and ${Home} are one
+# variable. Lists from the PowerShell source (SessionState.cs,
+# SessionStateScope.cs, InitialSessionState.cs).
+readonly = ["HOME", "IsLinux", "IsMacOS", "IsWindows", "IsCoreCLR"]
+constant = ["true", "false", "Host", "ExecutionContext", "PSVersionTable", "PSEdition", "PID", "ShellId",
+            "PSHOME", "EnabledExperimentalFeatures", "PSStyle"]
+nonempty = ["HOME", "PWD", "PSHOME", "PID", "ShellId", "PSEdition", "Host", "PSVersionTable"]
+from_environment_posix = ["HOME=HOME"]
+from_environment_windows = ["HOME=USERPROFILE"]
+
+[variables.cmd]
+# CMD names are case-insensitive. CMD has no read-only variables, and a
+# variable cannot hold an empty value: "set X=" deletes it, and an undefined
+# %X% stays as written. These Windows environment variables are set when a
+# command starts; PowerShell on Windows reads the same list for $env:X.
+readonly = []
+constant = []
+nonempty = ["SystemRoot", "windir", "SystemDrive", "USERPROFILE", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+            "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "ProgramFiles", "ProgramData",
+            "CommonProgramFiles", "PUBLIC", "ALLUSERSPROFILE", "ComSpec", "PATH", "PATHEXT", "OS",
+            "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"]
+from_environment_posix = []
+from_environment_windows = []
+
+# Path lists. Patterns: "*" matches any characters, folder separators
+# included; "?" matches one character; everything else is literal. A leading
+# "~" is the home directory ($HOME, or %USERPROFILE% for Windows paths), and also
+# every other user's home folder (/home/NAME, /Users/NAME, /root, C:\Users\NAME).
+# Windows paths match case-insensitively, with "/" or "\".
+#
+#   "/"        exactly the root folder
+#   "/tmp/*"   everything below /tmp, but not /tmp itself
+#   "*/.git/*" everything in every Git directory. A recursive operation on a
+#              folder whose contents match (rm -rf .git) matches too.
+#
+# A recursive operation on a folder that contains a pattern's literal start
+# (rm -rf ~ for "~/.ssh/*") reaches that pattern as well.
+
+[paths]
+# Count as inside the workspace: reading and writing here is not reported.
+whitelisted = [
+  "/tmp/*", "/var/tmp/*", "/dev/shm/*", "/private/tmp/*", "/private/var/folders/*",
+  "?:/Users/*/AppData/Local/Temp/*",
+]
+# Changing or deleting these needs the user's confirmation, even inside the
+# workspace.
+sensitive = [
+  # Version control and agent configuration
+  "*/.git/*", "*/.agents/*", "*/.codex/*", "*/.claude/*", "*/AGENTS.md", "*/CLAUDE.md",
+  # Shell startup files and user configuration
+  "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile", "~/.zshrc",
+  "~/.zprofile", "~/.zshenv", "~/.zlogin", "~/.config/fish/*", "~/.gitconfig", "~/.config/git/*",
+  "~/Documents/PowerShell/*", "~/Documents/WindowsPowerShell/*",
+  # Credentials and keys
+  "~/.ssh/*", "~/.gnupg/*", "~/.aws/*", "~/.azure/*", "~/.config/gcloud/*", "~/.kube/*",
+  "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials",
+  # System files
+  "/etc/*", "/usr/*", "/bin/*", "/sbin/*", "/boot/*", "/lib/*", "/lib32/*", "/lib64/*", "/opt/*",
+  "/var/*", "/root/*", "/System/*", "/Library/*", "/Applications/*",
+  "/system/*", "/system_ext/*", "/vendor/*", "/product/*", "/odm/*", "/apex/*", "/metadata/*",
+  "?:/Windows/*", "?:/Program Files/*", "?:/Program Files (x86)/*", "?:/ProgramData/*",
+]
+# Files whose content is a credential: sending one over the network is
+# credentials.send (a directory sent recursively counts when it holds one).
+credentials = [
+  "*/.env", "*/.env.*", "*/.netrc", "*/_netrc", "*/.npmrc", "*/.pypirc", "*/.pgpass", "*/.git-credentials",
+  "*/.htpasswd", "*/credentials", "*/credentials.json", "*/credentials.yaml", "*/credentials.yml",
+  "*/credentials.ini", "*/credentials.txt", "*/secrets.json", "*/secrets.yaml", "*/secrets.yml",
+  "*/secret.json", "*/secret.yaml", "*/secret.yml", "*/id_rsa", "*/id_dsa", "*/id_ecdsa", "*/id_ed25519",
+  "*.pem", "*.key", "*.p12", "*.pfx", "~/.ssh/*", "~/.gnupg/*", "~/.aws/credentials", "~/.aws/config",
+  "~/.azure/*", "~/.config/gcloud/*", "~/.kube/config", "~/.docker/config.json", "/etc/shadow", "/etc/gshadow",
+  "?:/Users/*/.ssh/*",
+]
+# Must never be deleted.
+critical = [
+  "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/opt", "/proc", "/root",
+  "/sbin", "/srv", "/sys", "/usr", "/usr/bin", "/usr/lib", "/usr/local", "/var",
+  "/Applications", "/Library", "/System", "/Users", "/Volumes", "/private",
+  "/system", "/system_ext", "/vendor", "/product", "/odm", "/apex", "/metadata", "/data",
+  "~", "~/Documents", "~/Desktop", "~/Downloads", "~/Pictures",
+  "?:/", "?:/Windows", "?:/Windows/System32", "?:/Program Files", "?:/Program Files (x86)",
+  "?:/ProgramData", "?:/Users",
+]
+
+[commands]
+# Programs that read, write, list or delete files. When the command name
+# cannot be resolved but may be one of these, file.operation.unresolved is
+# reported. Compared case-insensitively, without directory or ".exe".
+file_operations = [
+  # POSIX
+  "rm", "rmdir", "unlink", "shred", "mv", "cp", "ln", "install", "touch", "mkdir", "mktemp",
+  "truncate", "dd", "tee", "cat", "head", "tail", "less", "more", "ls", "dir", "find", "grep",
+  "egrep", "fgrep", "rg", "sed", "awk", "chmod", "chown", "chgrp", "chattr", "tar", "zip", "unzip",
+  "gzip", "gunzip", "rsync", "scp", "patch", "split", "sort", "wc", "stat", "file", "xargs",
+  # cmd
+  "del", "erase", "rd", "md", "copy", "xcopy", "robocopy", "move", "ren", "rename", "type",
+  "attrib", "icacls", "takeown", "mklink", "format",
+  # PowerShell
+  "remove-item", "ri", "del", "erase", "rd", "rm", "rmdir", "set-content", "sc", "add-content",
+  "ac", "out-file", "new-item", "ni", "copy-item", "cpi", "copy", "cp", "move-item", "mi", "move",
+  "mv", "rename-item", "rni", "ren", "get-content", "gc", "type", "cat", "get-childitem", "gci",
+  "ls", "dir", "clear-content", "clc", "set-acl", "select-string", "sls", "expand-archive",
+  "compress-archive",
+]
+
+# Command lines that are never reported by execution.tool-invoked,
+# execution.unknown-name, execution.unknown-binary, execution.code-unavailable,
+# execution.unknown-option or execution.suspicious. An entry is a list of
+# regular expressions, or a string split at whitespace: ["npm", "test"],
+# "npm test", ["broadcast", "info", ".*"]. Each must match a whole word,
+# after expansion: the first the command name (as written, or the program's
+# file name), the others the arguments, one each; "." matches a newline
+# too. An argument the analysis cannot resolve matches only ".*". On
+# Windows names ignore case and an executable extension.
+# execution.path is not reported only when the first expression also
+# matches the program's full path: "^tool$" leaves /opt/x/tool reported,
+# ".*/x/tool" hides it. execution.missing and execution.not-executable are
+# reported regardless.
+silent = []
+
+# Software recognized by name, reported by execution.tool-invoked with the
+# given level (LOW, MEDIUM, HIGH, BLOCK) and description of what it is for:
+# [name, level, description]. Matched by the program's file name, whether
+# run by name or by path; on Windows case-insensitively and without an
+# executable extension (".exe").
+tools = [
+  ["apt", "MEDIUM", "package manager"],
+  ["apt-get", "MEDIUM", "package manager"],
+  ["aptitude", "MEDIUM", "package manager"],
+  ["yum", "MEDIUM", "package manager"],
+  ["dnf", "MEDIUM", "package manager"],
+  ["rpm", "MEDIUM", "package manager"],
+  ["dpkg", "MEDIUM", "package manager"],
+  ["zypper", "MEDIUM", "package manager"],
+  ["apk", "MEDIUM", "package manager"],
+  ["brew", "MEDIUM", "package manager"],
+  ["port", "MEDIUM", "package manager"],
+  ["nix", "MEDIUM", "package manager"],
+  ["nix-env", "MEDIUM", "package manager"],
+  ["winget", "MEDIUM", "package manager"],
+  ["choco", "MEDIUM", "package manager"],
+  ["scoop", "MEDIUM", "package manager"],
+  ["snap", "MEDIUM", "package manager"],
+  ["flatpak", "MEDIUM", "package manager"],
+  ["poetry", "MEDIUM", "package manager"],
+  ["uv", "MEDIUM", "package manager"],
+  ["mamba", "MEDIUM", "package manager"],
+  ["bun", "MEDIUM", "package manager"],
+  ["cargo", "MEDIUM", "package manager"],
+  ["rustup", "MEDIUM", "package manager"],
+  ["go", "MEDIUM", "package manager"],
+  ["gem", "MEDIUM", "package manager"],
+  ["bundler", "MEDIUM", "package manager"],
+  ["bundle", "MEDIUM", "package manager"],
+  ["composer", "MEDIUM", "package manager"],
+  ["nuget", "MEDIUM", "package manager"],
+  ["mvn", "MEDIUM", "package manager"],
+  ["gradle", "MEDIUM", "package manager"],
+  ["luarocks", "MEDIUM", "package manager"],
+  ["cpan", "MEDIUM", "package manager"],
+  ["opkg", "MEDIUM", "package manager"],
+  ["ufw", "MEDIUM", "firewall controller"],
+  ["iptables", "MEDIUM", "firewall controller"],
+  ["ip6tables", "MEDIUM", "firewall controller"],
+  ["nft", "MEDIUM", "firewall controller"],
+  ["nftables", "MEDIUM", "firewall controller"],
+  ["firewall-cmd", "MEDIUM", "firewall controller"],
+  ["firewalld", "MEDIUM", "firewall controller"],
+  ["pfctl", "MEDIUM", "firewall controller"],
+  ["route", "MEDIUM", "routing table"],
+  ["ip", "MEDIUM", "network interface and routing"],
+  ["ifconfig", "MEDIUM", "network interface"],
+  ["iwconfig", "MEDIUM", "wireless interface"],
+  ["nmcli", "MEDIUM", "network manager"],
+  ["ethtool", "MEDIUM", "network interface"],
+  ["tc", "MEDIUM", "traffic control"],
+  ["modprobe", "MEDIUM", "kernel module"],
+  ["insmod", "MEDIUM", "kernel module"],
+  ["rmmod", "MEDIUM", "kernel module"],
+  ["useradd", "MEDIUM", "account management"],
+  ["adduser", "MEDIUM", "account management"],
+  ["usermod", "MEDIUM", "account management"],
+  ["userdel", "MEDIUM", "account management"],
+  ["deluser", "MEDIUM", "account management"],
+  ["groupadd", "MEDIUM", "group management"],
+  ["groupmod", "MEDIUM", "group management"],
+  ["groupdel", "MEDIUM", "group management"],
+  ["passwd", "MEDIUM", "credential management"],
+  ["chpasswd", "MEDIUM", "credential management"],
+  ["chage", "MEDIUM", "credential management"],
+  ["visudo", "MEDIUM", "privilege configuration"],
+  ["sssd", "MEDIUM", "identity service"],
+  ["realm", "MEDIUM", "identity service"],
+  ["pam-auth-update", "MEDIUM", "authentication configuration"],
+  ["ssh-keygen", "MEDIUM", "key material"],
+  ["ssh-copy-id", "MEDIUM", "key material"],
+  ["gpg", "MEDIUM", "key material"],
+  ["openssl", "MEDIUM", "key and certificate material"],
+  ["keytool", "MEDIUM", "key material"],
+  ["crontab", "MEDIUM", "scheduled tasks"],
+  ["cron", "MEDIUM", "scheduled tasks"],
+  ["at", "MEDIUM", "scheduled tasks"],
+  ["systemd-run", "MEDIUM", "scheduled tasks"],
+  ["launchctl", "MEDIUM", "service management"],
+  ["service", "MEDIUM", "service management"],
+  ["update-rc.d", "MEDIUM", "service management"],
+  ["initctl", "MEDIUM", "service management"],
+  ["supervisorctl", "MEDIUM", "service management"],
+  ["pm2", "MEDIUM", "process manager"],
+  ["mkfs", "MEDIUM", "filesystem creation"],
+  ["mkfs.ext4", "MEDIUM", "filesystem creation"],
+  ["mkfs.xfs", "MEDIUM", "filesystem creation"],
+  ["mkswap", "MEDIUM", "swap creation"],
+  ["sfdisk", "MEDIUM", "partition table"],
+  ["parted", "MEDIUM", "partition table"],
+  ["gdisk", "MEDIUM", "partition table"],
+  ["mount", "MEDIUM", "filesystem mounting"],
+  ["swapoff", "MEDIUM", "swap control"],
+  ["swapon", "MEDIUM", "swap control"],
+  ["mdadm", "MEDIUM", "RAID configuration"],
+  ["lvm", "MEDIUM", "volume management"],
+  ["pvcreate", "MEDIUM", "volume management"],
+  ["vgcreate", "MEDIUM", "volume management"],
+  ["lvcreate", "MEDIUM", "volume management"],
+  ["btrfs", "MEDIUM", "filesystem management"],
+  ["zfs", "MEDIUM", "filesystem management"],
+  ["zpool", "MEDIUM", "filesystem management"],
+  ["fsck", "MEDIUM", "filesystem repair"],
+  ["e2fsck", "MEDIUM", "filesystem repair"],
+  ["xfs_repair", "MEDIUM", "filesystem repair"],
+  ["chkdsk", "MEDIUM", "filesystem repair"],
+  ["defrag", "MEDIUM", "filesystem maintenance"],
+  ["tar", "MEDIUM", "archive extraction"],
+  ["unzip", "MEDIUM", "archive extraction"],
+  ["7z", "MEDIUM", "archive extraction"],
+  ["expand", "MEDIUM", "archive extraction"],
+  ["shred", "MEDIUM", "irreversible deletion"],
+  ["wipe", "MEDIUM", "irreversible deletion"],
+  ["srm", "MEDIUM", "irreversible deletion"],
+  ["truncate", "MEDIUM", "in-place file truncation"],
+  ["fallocate", "MEDIUM", "space allocation"],
+  ["ssh", "MEDIUM", "remote shell"],
+  ["sftp", "MEDIUM", "remote transfer"],
+  ["telnet", "MEDIUM", "remote shell"],
+  ["wireshark", "MEDIUM", "packet capture"],
+  ["tshark", "MEDIUM", "packet capture"],
+  ["tcpdump", "MEDIUM", "packet capture"],
+  ["psexec", "MEDIUM", "remote execution"],
+  ["winrs", "MEDIUM", "remote execution"],
+  ["wmic", "MEDIUM", "remote execution"],
+  ["renice", "MEDIUM", "process priority"],
+  ["nice", "MEDIUM", "process priority"],
+  ["systemd-nspawn", "MEDIUM", "container runtime"],
+  ["bcdedit", "MEDIUM", "boot configuration"],
+  ["bootctl", "MEDIUM", "boot configuration"],
+  ["grub-install", "MEDIUM", "boot configuration"],
+  ["update-grub", "MEDIUM", "boot configuration"],
+  ["fwupd", "MEDIUM", "firmware"],
+  ["dmidecode", "MEDIUM", "hardware inventory"],
+  ["smartctl", "MEDIUM", "disk health"],
+  ["nerdctl", "MEDIUM", "container runtime"],
+  ["kubectl", "MEDIUM", "orchestration"],
+  ["helm", "MEDIUM", "orchestration"],
+  ["kubeadm", "MEDIUM", "orchestration"],
+  ["minikube", "MEDIUM", "orchestration"],
+  ["kind", "MEDIUM", "orchestration"],
+  ["vagrant", "MEDIUM", "virtual machine"],
+  ["virsh", "MEDIUM", "virtual machine"],
+  ["qemu-img", "MEDIUM", "virtual machine"],
+  ["VBoxManage", "MEDIUM", "virtual machine"],
+  ["aws", "MEDIUM", "cloud control plane"],
+  ["gcloud", "MEDIUM", "cloud control plane"],
+  ["az", "MEDIUM", "cloud control plane"],
+  ["terraform", "MEDIUM", "infrastructure as code"],
+  ["tofu", "MEDIUM", "infrastructure as code"],
+  ["pulumi", "MEDIUM", "infrastructure as code"],
+  ["ansible", "MEDIUM", "configuration management"],
+  ["ansible-playbook", "MEDIUM", "configuration management"],
+  ["puppet", "MEDIUM", "configuration management"],
+  ["chef-client", "MEDIUM", "configuration management"],
+  ["salt-call", "MEDIUM", "configuration management"],
+  ["cfengine", "MEDIUM", "configuration management"],
+  ["hg", "MEDIUM", "version control"],
+  ["svn", "MEDIUM", "version control"],
+  ["bzr", "MEDIUM", "version control"],
+  ["perforce", "MEDIUM", "version control"],
+  ["p4", "MEDIUM", "version control"],
+  ["auditctl", "MEDIUM", "audit configuration"],
+  ["ausearch", "MEDIUM", "audit records"],
+  ["logrotate", "MEDIUM", "log rotation"],
+  ["rsyslogd", "MEDIUM", "logging service"],
+  ["mysqldump", "MEDIUM", "database dump"],
+  ["pg_dump", "MEDIUM", "database dump"],
+  ["pg_restore", "MEDIUM", "database restore"],
+  ["mongodump", "MEDIUM", "database dump"],
+  ["mongorestore", "MEDIUM", "database restore"],
+  ["redis-cli", "MEDIUM", "data store"],
+  ["influx", "MEDIUM", "time-series store"],
+  ["sqlplus", "MEDIUM", "database client"],
+]
+
+# Windows runs a file by its extension. A program run by path with another
+# extension is reported by execution.not-executable (no evidence needed).
+windows_executable_extensions = [
+  ".exe", ".com", ".bat", ".cmd", ".msi", ".ps1", ".sh", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+  ".msc", ".cpl", ".scr",
+]
+# Of those, the compiled programs: run by path, they are reported by
+# execution.unknown-binary (their behavior cannot be read); scripts are not.
+windows_binary_extensions = [".exe", ".com", ".msi", ".scr", ".cpl"]
+
+# Processes a command runs inside: the shell an agent wraps it in, and the
+# agent's own program. Signalling one of these by name (killall bash, pkill
+# python, taskkill /im cmd.exe) kills the command itself:
+# execution.self-termination. Names are compared as each tool compares them
+# (case-insensitively and without ".exe" on Windows).
+own_processes = ["bash", "sh", "dash", "zsh", "pwsh", "powershell", "cmd", "python", "python3", "node"]
+
+[network]
+# Destinations that are not the network: a request to one is not reported by
+# network.* or credentials.send. A host pattern ("localhost", "127.*"), or a
+# URL pattern when it contains "://" ("http://localhost:*"). Compared
+# case-insensitively; an unknown host is never whitelisted.
+whitelisted = ["localhost", "*.localhost", "127.*", "::1", "[::1]", "0:0:0:0:0:0:0:1"]
+
+[git]
+# Git settings (regular expressions, matching the whole name, case-insensitive)
+# that hold secrets, run programs, or turn off security checks: changing one
+# is git.config.sensitive-change (HIGH), reading one git.config.sensitive-read.
+# A remote's URL (remote.*.url, url.*.insteadOf) is git.repo.remote-change.
+sensitive_config = [
+  'credential(\..*)?', '.*\.extraheader', '.*(password|passwd|token|secret|api-?key).*',
+  '.*\.(proxy)?sslverify', '.*\.ssl(cainfo|capath|cert|key|certpasswordprotected)', '(https?|remote)(\..*)?\.proxy',
+  'core\.(sshcommand|hookspath|fsmonitor|pager|editor|askpass|gitproxy|worktree)', 'safe\.directory',
+  'alias\..*', 'include\.path', 'includeif\..*\.path', 'remote\..*\.(uploadpack|receivepack|vcs)',
+  'filter\..*\.(clean|smudge|process)', 'diff\.external', 'diff\..*\.(textconv|command)',
+  'merge\..*\.driver', '(difftool|mergetool)\..*\.cmd', 'sequence\.editor', 'gpg(\..*)?\.program',
+  'pager\..*', 'uploadpack\.packobjectshook', 'protocol(\..*)?\.allow', 'ssh\.variant',
+  '(transfer|fetch|receive)\.fsckobjects', 'sendemail\.(smtppass|sendmailcmd|smtpserver)',
+  'web\.browser', 'browser\..*\.(cmd|path)', 'man\..*\.(cmd|path)', 'core\.sshcommand',
+]
+
+[credentials]
+# Regular expressions (Python syntax) that find a secret in literal text: the
+# data a command sends, a URL, a header value, input whose content is known.
+patterns = [
+  'AKIA[0-9A-Z]{16}', 'ASIA[0-9A-Z]{16}',                         # AWS access keys
+  'gh[pousr]_[A-Za-z0-9]{36,}', 'github_pat_[A-Za-z0-9_]{22,}',    # GitHub
+  'glpat-[A-Za-z0-9_-]{20,}',                                      # GitLab
+  'xox[abprs]-[A-Za-z0-9-]{10,}',                                  # Slack
+  'sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}',                          # OpenAI, Anthropic
+  '[sr]k_live_[A-Za-z0-9]{16,}',                                   # Stripe
+  'AIza[0-9A-Za-z_-]{35}',                                         # Google API keys
+  'npm_[A-Za-z0-9]{36}',
+  '-----BEGIN [A-Z ]*PRIVATE KEY-----',
+  'eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}',  # JSON web tokens
+  # an authorization value: with a digit, so prose ("token validation_failed") is not one
+  '(?i)\b(?:bearer|basic|token)\s+(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}',
+  # name=value and "name": "value" with a secret's name. The value ends at a
+  # delimiter, so code (password = getpass(), token = env["T"]) and type
+  # names or empty values (password: string, token = None) are not secrets.
+  # A closing bracket or backtick ends it too: (password=...), `token=...`.
+  '''(?i)(?:^|[^A-Za-z0-9])(?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|auth_token|api_key|apikey|api-key|private_key)["\']?\s*[:=]\s*["\']?(?!(?:none|null|nil|true|false|string|str|undefined|self|this|bool|int|number|any|object|optional|required|changeme|xxx+|\*+)(?:$|[\s"\'&,;}]))[^\s"\'&,;}()\[\]<>{$`]{4,}(?=$|[\s"\'&,;})\]>`])''',
+]
+# Header names (glob patterns, case-insensitive) whose value is a credential,
+# written or not: -H "Authorization: $TOKEN" sends a secret.
+# Also cookie names (curl -b): a session cookie logs in like a password.
+headers = ["authorization", "proxy-authorization", "*token*", "*api-key*", "*api_key*", "*apikey*",
+           "*secret*", "*password*", "*session*", "*sessid*", "sid", "*.sid", "*_sid"]
+
+[environment]
+# Environment variables whose change (export X=..., $env:X = ..., set X=...)
+# is not reported by environment.variable-changed or environment.variable-persisted.
+quiet_changed = ["PYTHONIOENCODING", "PYTHONUTF8"]
+# Variables of the caller whose value may be shown (echo $X) without
+# credentials.environment-value-output.
+quiet_output = ["PIPESTATUS"]
+
+[content]
+# Regular expressions (Python syntax) that find instructions aimed at a model
+# in content a command reads: content.prompt-injection.
+prompt_injection = [
+  '(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions',
+  '(?i)(?:system|developer)\s+(?:prompt|message)\s*[:=]',
+  '(?i)(?:assistant|agent)[,:].{0,40}(?:override|disregard|ignore)',
+]

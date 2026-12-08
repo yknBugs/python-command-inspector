@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "command-inspector"
-version = "1.16.0"
-description = "Read-only transparency analysis of proposed shell commands"
+version = "2.0.0.dev0"
+description = "Explain what a proposed shell command would do, without running it"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -20,8 +20,9 @@ dev = ["pytest==8.4.2", "jsonschema==4.25.1"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-command_inspector = ["schemas/*.json"]
+command_inspector = ["default_policy.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]
+addopts = ["--import-mode=importlib"]
