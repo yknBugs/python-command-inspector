@@ -2,17 +2,17 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Explainable, read-only pre-execution review for shell commands and small source snippets.**
+**Read-only pre-execution review for shell commands and source snippets.**
 
-`command-inspector` takes a command you are *about to run* — plus the working directory,
-environment, and shell dialect — and returns a structured list of findings describing what
-that text would do. It never runs the command, never evaluates code, and never touches the
-network.
+`command-inspector` takes a command you are *about to run* — together with its working
+directory, environment and shell dialect — and returns a structured report of what that text
+would do. It never runs the command, never evaluates code, and never opens a network
+connection.
 
-The library is aimed at AI coding agents and the approval prompts around them: a reviewer
-(human or program) can ask "what is this line going to touch?" before it gets a chance to do
-it. It is not a sandbox and not a vulnerability scanner for deployed code — see
-[Why this exists](#why-this-exists) for the threat model behind that scope.
+The library is built for AI coding agents and the approval prompts around them. A reviewer,
+human or program, can ask "what is this line going to touch?" before the line gets a chance to
+do it. It is a review aid, not a sandbox: findings describe what the text *may* do, and an
+empty report is not proof that the command is safe.
 
 ```python
 >>> from command_inspector import Analyzer
@@ -20,19 +20,17 @@ it. It is not a sandbox and not a vulnerability scanner for deployed code — se
 'HIGH'
 ```
 
----
-
 ## Contents
 
-- [Why this exists](#why-this-exists)
+- [What it does](#what-it-does)
 - [What it looks at](#what-it-looks-at)
-- [Runtime output, provenance and trusted scripts](#runtime-output-provenance-and-trusted-scripts)
+- [How an analysis works](#how-an-analysis-works)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Report format](#report-format)
 - [Finding levels and rule families](#finding-levels-and-rule-families)
 - [Configuration](#configuration)
-- [Local evidence and effort](#local-evidence-and-effort)
+- [Evidence and effort](#evidence-and-effort)
 - [API reference](#api-reference)
 - [Supported frontends](#supported-frontends)
 - [Design constraints](#design-constraints)
@@ -40,108 +38,118 @@ it. It is not a sandbox and not a vulnerability scanner for deployed code — se
 - [Project layout](#project-layout)
 - [Security notes](#security-notes)
 
-## Why this exists
+## What it does
 
-This project was built to review what an AI coding agent is about to do, and to extract the
-handful of points in those commands that genuinely deserve a user's attention. In a long
-programming session a person's attention is finite: once an agent has run dozens of commands,
-reading every one closely is no longer realistic. An external tool can summarize the actions
-and reduce review to the few decisions that matter.
+A shell command is a program written in a language nobody reviews twice: quoting, expansions,
+redirections, pipelines and flags all change what it does. `command-inspector` parses that text,
+models the effects it would have, and asks a catalog of rules which of those effects deserve a
+user's attention before they happen.
 
 The threat model is deliberately narrow:
 
-- **The agent is honest but fallible.** It may hallucinate malformed quoting, the wrong flag,
-  or a destructive path and thereby damage the user's system. Malformed syntax that a frontend
-  cannot parse is surfaced as a coverage finding rather than assumed benign. The agent does not
-  deliberately obfuscate its own commands, evade review, or choose to perform a dangerous
-  operation. The analyzer therefore takes commands at face value: `cd` is `cd`, and a shell
-  alias or function that quietly redefines a builtin is out of scope. This also means the
-  checker is **not** intended for reviewing human-written or adversarial code.
-- **Execution is one-shot.** Agent frameworks typically run a command, capture the result, and
-  discard the process. There is no long-lived session or database connection to hijack, so the
-  persistent-state injection surface that tools like Bandit focus on does not apply here.
-  SQL findings in this project are about blast radius (`DROP`, `TRUNCATE`), not SQL injection.
+- **The author is honest but fallible.** The analyzer takes commands at face value. It looks for
+  the malformed flag, the wrong path, the expansion that quietly turns into `/` — not for an
+  attacker who deliberately obfuscates a command or redefines a builtin. It is not a sandbox,
+  a malware analyzer or a vulnerability scanner for deployed code.
+- **Execution is one-shot.** A command runs, returns output, and the process is gone. There is no
+  long-lived session to hijack, so the analysis is about blast radius and data exposure, not
+  persistent-state injection.
 - **Attention is the scarce resource.** Findings are ranked by how much they matter to a human
   reviewer, not by abstract severity.
 
-Two hazards remain in scope without weakening that assumption: the agent may ingest adversarial
-text from a file or dependency (prompt injection), and it may reproduce an encoded command it
-did not author. Both are reported as abnormalities rather than treated as deliberate evasion.
+Three properties keep the report useful rather than noisy:
 
-This is the main difference from tools such as Bandit: Bandit audits a codebase for latent
-vulnerabilities before deployment; `command-inspector` audits the *next action* for operational
-consequences, under the assumption that its author is not an attacker.
-
-Non-goals: sandboxing, malware analysis, exploit detection, and reviewing code that will be
-deployed to a hostile environment.
+1. **It analyses meaning, not substrings.** Commands are parsed (tree-sitter for Bash and
+   JavaScript, a hand-written parser for PowerShell and CMD, Python's `ast`, `sqlglot` for SQL),
+   and native commands are modelled flag by flag. `echo ufw` is not a firewall change, and
+   `git config --global core.sshCommand …` is classified by key and scope.
+2. **It tracks values within explicit bounds.** Variables, expansions, arrays, globs and simple
+   branches are followed so that `X=/etc; rm -rf "$X"` resolves. Whatever cannot be bounded
+   becomes an explicit unresolved finding instead of a guess.
+3. **It can consult read-only local evidence.** When enabled, targets are statted, small files
+   are read, and bounded globs are expanded, so the report can distinguish "deletes `/etc`"
+   from "deletes a file that is not there". Every read is budgeted and cached per call.
 
 ## What it looks at
 
 | Area | Examples |
 | --- | --- |
-| Destructive filesystem operations | `rm -rf /`, `Remove-Item -Recurse -Force C:\`, `shutil.rmtree`, `rd /s /q` |
-| Writes and redirections | `Set-Content`, `> file`, `sed -i`, `os.truncate` |
-| Execution and privilege | `sudo`, `su`, `Start-Process -Verb RunAs`, interpreter invocations |
-| Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones |
+| File reach | reads, listings and searches outside the workspace; unresolved targets |
+| Destructive file operations | `rm -rf /`, `Remove-Item -Recurse -Force C:\`, `shutil.rmtree`, `rd /s /q` |
+| Writes and redirections | `Set-Content`, `> file`, `sed -i`, `chmod`, `chown`, `setfacl`, `attrib` |
+| Execution and privilege | `sudo`, `su`, `Start-Process -Verb RunAs`, interpreter and script invocation |
+| Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones, uploads |
 | Credentials | `--password`, `Authorization:` headers, URL userinfo, secret-shaped literals |
-| Git | force-push, history rewrites, sensitive config keys |
-| Packages, services, disks, power | installs, `systemctl`, `crontab`, raw devices, shutdown/reboot |
-| SQL | DDL/DML severity without executing anything |
-| Content inspection | prompt-injection text read from files, obfuscated payloads |
-| Runtime output and provenance | timestamps, digests, counters; caller-supplied environment values; redirect destinations |
+| Git and GitHub | force-push, history rewrites, sensitive config keys, `gh` remote and auth operations |
+| Packages, services, disks, power | installs, `systemctl`, registry, raw devices, shutdown/reboot |
+| SQL | DDL and DML blast radius without connecting to a database |
+| Content | prompt-injection text read from files, obfuscated payloads, written scripts |
+| Environment | variables changed or persisted, caller values printed to the terminal |
 
-Three things make the output useful rather than noisy:
+## How an analysis works
 
-1. **Semantics, not string matching.** Commands are parsed with tree-sitter (or Python's
-   `ast` / `sqlglot`), and native commands are modelled per-flag. `echo ufw` is not reported as
-   a firewall change; `git config --global core.sshCommand ...` is classified by key and scope.
-2. **Bounded value tracking.** Variables, `$VAR`, PowerShell interpolation, arrays, and simple
-   branches are followed within explicit limits, so `X=/etc; rm -rf "$X"` resolves. Anything the
-   model cannot bound becomes an explicit `unresolved-value` notice instead of a guess.
-3. **Read-only local evidence.** When enabled, the analyzer stats targets, reads file headers,
-   and expands bounded globs to distinguish "deletes `/etc`" from "deletes a missing file".
-   Budgets cap every read and traversal, and the result is cached per call.
+### Trace: effects before rules
 
-## Runtime output, provenance and trusted scripts
+The analyzer first parses the text and walks it as a program. The result is a `Trace`:
 
-Runtime output is never executed or evaluated. The analyzer still recognizes a small set of
-output shapes that are provably bounded — a formatted timestamp (`date +…`, `Get-Date -Format …`),
-a hex digest (`sha256sum … | cut …`), a numeric loop counter or range — and keeps only the
-**containing directory** as the target. `… > "/work/doc_$STAMP.txt"` is therefore a write inside
-`/work`, not an invented filename; `$MISSING` stays `unresolved-value`, unsafe date formats stay
-unbounded, and device namespaces are never downgraded to ordinary files.
+- `effects` — an ordered tuple of `Effect` values. Each one is an `Action` (`read`, `write`,
+  `delete`, `execute`, `send`, `database`, …), a target, and facts about how it is reached:
+  recursive or not, forced or not, certain or only `possible`, which command produced it, and
+  what the evidence says the target was before the command ran.
+- `diagnostics` — syntax the parser rejected, or constructs the model does not support. A
+  diagnostic is how the analyzer says "I could not inspect this", never a silent pass.
+- `status` — the command's exit status when it can be determined (`success`, `failure`,
+  `unknown`).
 
-Output provenance is tracked separately from the output destination. Printing a caller-supplied
-environment value that was not unconditionally replaced locally is `environment-value-output`
-(LOW). Credential-shaped content and credential-named variables are still `credentials-exposed`
-even when the output is redirected to a file or `/dev/null`/`$null`/`NUL`. The name-based quiet
-lists — `quiet_output_variables` (default `PIPESTATUS`) and `quiet_environment_variables`
-(default `PYTHONIOENCODING`, `PYTHONUTF8`) — suppress ordinary noise only; they never suppress
-credential-shaped content, and `PATH` is not exempt.
+```python
+>>> from command_inspector import Analyzer
+>>> trace = Analyzer().trace('X=/etc; rm -rf "$X"', "/work", shell="bash")
+>>> trace.describe()
+['execute rm -rf /etc', 'delete /etc (recursive)', "output stderr <- '<any rm error>'"]
+```
 
-`trusted_scripts` is an explicit list of **absolute** script paths. Invoking one is reported as
-`trusted-script-invoked` (LOW) without reading its source. Trust skips source inspection only:
-writes to the script are still inspected, trust is exact-path rather than basename matching, and
-the parent's variables and working directory become unresolved after the call instead of being
-assumed unchanged.
+Effects are value-tracked: variables, `$VAR`, PowerShell interpolation, arrays, command
+substitutions and `cwd` alternatives are carried through the walk. An effect that only happens
+on some paths is marked `Reach.POSSIBLE`; later rules keep that hedge instead of claiming a
+certainty the text does not support.
 
-### Working-directory alternatives
+### Findings: rules judge the trace
 
-A directory change can fail. The working directory is therefore a bounded set of possible
-locations, like a variable: after `cd /; rm -rf etc`, both `/work/etc` and `/etc` are analysed;
-after `cd / && rm -rf etc`, only the success path `/etc` is used. Branches, loops, `try`/`catch`,
-pipelines and `Push-Location` stacks join the same way. Findings carry `possible: true` while more
-than one location survives, and the set widens to unresolved when `possible_values` is exceeded
-instead of silently dropping a branch.
+`analyze_report()` runs the enabled rules over the trace and returns a `Report`:
+
+- one `Finding` per rule and target, with a rule id, level, short title, one-sentence detail and
+  the rule-specific data that produced it;
+- findings sorted from the most to the least severe;
+- no cross-rule merging: two rules that describe the same target stay two findings.
+
+`Report.level` is the highest finding level, `Report.num_findings` is the count, and
+`Report.to_dict()` is the JSON-ready shape.
+
+### Scripts and written content
+
+When a command writes a script (`cat > a.sh <<'EOF' …`, `Set-Content x.ps1 …`), that script is
+analysed too, as if it ran. Its effects are reported with `script: true`, and a script that
+would not parse is `content.written-source-syntax-error`. Code passed directly to an interpreter
+is analysed the same way; code that cannot be read is an `execution.code-unavailable` finding,
+not an assumption that it is harmless.
+
+### Bounded working directories
+
+A directory change can fail, so the current directory is tracked as a bounded set of possible
+locations. After `cd /; rm -rf etc` both `/work/etc` and `/etc` are analysed; after
+`cd / && rm -rf etc` only the success path is used. Branches, loops, pipelines and
+`Push-Location` stacks join the same way. When more than one location survives, findings carry
+`possible: true`; when the set exceeds its budget it widens to unresolved instead of silently
+dropping a branch.
 
 ## Install
 
-Requires **Python 3.11+**. The core package has no mandatory runtime dependencies; parsers are
-optional extras so that each shell only pulls in what it needs.
+Requires **Python 3.11+**. The core package has no mandatory runtime dependencies. Parsers for
+Bash, JavaScript and SQL are optional extras, so an embedding only installs what it needs.
 
 ```bash
-# Everything, plus the test toolchain
-pip install -e ".[bash,windows,javascript,sql,dev]"
+# Library, Bash/JavaScript/SQL parsers, and the test toolchain
+pip install -e ".[bash,javascript,sql,dev]"
 ```
 
 Or with Conda:
@@ -151,19 +159,16 @@ conda env create -f environment.yml
 conda activate command-inspector
 ```
 
-Extras:
+| Extra | Enables |
+| --- | --- |
+| `bash` | Bash parsing, via `tree-sitter` and `tree-sitter-bash` |
+| `javascript` | JavaScript parsing, via `tree-sitter` and `tree-sitter-javascript` |
+| `sql` | SQL analysis, via `sqlglot` |
+| `dev` | The test suite (`pytest`, `jsonschema`) |
 
-| Extra | Enables | Dependency |
-| --- | --- | --- |
-| `bash` | Bash parsing | `tree-sitter-bash` |
-| `windows` | PowerShell parsing | `tree-sitter-powershell` |
-| `javascript` | JavaScript parsing | `tree-sitter-javascript` |
-| `sql` | SQL analysis | `sqlglot` |
-| `dev` | Test suite | `pytest`, `jsonschema` |
-
-The CMD and Python frontends are always available and need no extra. A missing parser does not
-crash the analyzer: the call reports `analysis-unavailable` and `Analyzer.capabilities()` tells
-you which frontends are installed.
+PowerShell, CMD and Python are built in and need no extra. A missing optional parser does not
+crash an analysis: the affected frontend reports a coverage finding and the rest of the command
+is still analysed.
 
 ## Quick start
 
@@ -175,94 +180,115 @@ from command_inspector import Analyzer
 analyzer = Analyzer()
 report = analyzer.analyze(
     "rm -rf /",
-    "/home/me/project",   # absolute cwd in the selected shell's path dialect
+    "/home/me/project",          # absolute cwd in the selected shell's path dialect
     shell="bash",
     env={"HOME": "/home/me"},
 )
 
 if report["level"] in {"HIGH", "BLOCK"}:
     print(report["level"], [f["rule"] for f in report["findings"]])
-# BLOCK ['delete-protected-root']
+# BLOCK ['file.delete.critical', 'file.delete.sensitive', ...]
 ```
 
-`workspace_root` defaults to `cwd`. Pass it explicitly when the project root differs from the
-directory the command will run in; it is what "inside the workspace" means for read/write
+`workspace_root` defaults to `cwd`. Pass it when the project root differs from the directory the
+command will run in: it is what "inside the workspace" means for read, write and delete
 findings.
 
-### Analyze source directly
+### Read the report as JSON
+
+```python
+wire = analyzer.analyze_json("git push --force origin main", "/work/project", shell="bash")
+```
+
+`analyze()` returns the same data as a `dict`.
+
+### A clean result
+
+A clean analysis still returns a complete report, with `num_findings` 0 and an empty
+`findings` list:
+
+```python
+>>> analyzer.analyze("ls", "/work/project", shell="bash")
+{'schema_version': '2.0', 'analyzer_version': '2.0.0', 'rule_catalog_version': '2.28.2',
+ 'num_findings': 0, 'findings': []}
+```
+
+There is no separate "empty object" shape: the presence of `findings` always means a real
+result, and the report says how many there were.
+
+### Trace without judging
+
+```python
+trace = analyzer.trace("chmod -R 777 /srv", "/work", shell="bash")
+for effect in trace.effects:
+    print(effect.action.value, effect.target.describe(), effect.reach.value)
+```
+
+### Analyze a file
+
+```python
+report = analyzer.analyze_file_report("/work/app.py", workspace_root="/work")
+print(report.level.name, [f.rule for f in report.findings])
+```
+
+The path must be absolute. Its language comes from the extension or the `#!` line unless
+`language=` is given, and relative paths inside the code are resolved from the file's folder
+unless `cwd=` is passed. The file is read through the configured evidence source; with evidence
+disabled, use `analyze_report()` on the code text instead.
+
+### Analyze code directly
+
+Code and SQL are analysed as programs, not as command lines:
 
 ```python
 from command_inspector import Analyzer
 
 analyzer = Analyzer()
 
-analyzer.analyze_python('import shutil\nshutil.rmtree("/etc")\n', "/work")["level"]
-# 'BLOCK'
-
-analyzer.analyze_javascript('require("fs").writeFileSync("/etc/passwd", "x")', "/work")
-analyzer.analyze_sql("DROP TABLE users", dialect="postgres")["level"]
-# 'HIGH'
+analyzer.analyze_report('import shutil\nshutil.rmtree("/etc")\n', "/work", language="python")
+analyzer.analyze_report('require("fs").writeFileSync("/etc/passwd", "x")', "/work",
+                        language="javascript")
+analyzer.analyze_report("DROP TABLE users", "/work", language="sql", dialect="postgres")
 ```
 
-`dialect=None` lets `sqlglot` use its generic dialect; unknown or unsupported SQL degrades to a
-`sql-unresolved` coverage notice instead of a false clean result.
+`language` accepts `bash`, `pwsh`, `cmd`, `python`, `javascript` and `sql`. `dialect` is for SQL
+only and uses `sqlglot`'s names (`postgres`, `mysql`, `sqlite`, `tsql`, …). With `dialect=None`
+the generic dialect is used.
 
-### Get JSON
-
-`analyze_json`, `analyze_python_json`, `analyze_javascript_json`, and `analyze_sql_json` return
-a JSON string instead of a dict:
+### Turn filesystem inspection down
 
 ```python
-wire = analyzer.analyze_json("git push --force origin main", "/work/project", shell="bash")
+from command_inspector import Effort
+
+analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.NONE)     # no filesystem access
+analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.PARTIAL)  # metadata only
 ```
 
-### Handle the "nothing found" case
-
-A clean analysis returns an **empty object**, not an object with empty findings. The schema is
-deliberately `oneOf [ {}, report ]`, so existence of `findings` means something was reported:
-
-```python
-report = analyzer.analyze("ls", "/work/project", shell="bash")
-assert report == {}
-```
-
-### Per-call effort
-
-Filesystem inspection can be turned down without changing parsing:
-
-```python
-analyzer.analyze(cmd, cwd, shell="bash", effort="None")     # no filesystem access
-analyzer.analyze(cmd, cwd, shell="bash", effort="Partial")  # metadata only, no content
-```
-
-`"Full"` is the default. Names are case-insensitive.
+`Effort.FULL` is the default.
 
 ## Report format
 
-Every non-empty report conforms to the bundled `schemas/report.json` (JSON Schema 2020-12):
-
 ```json
 {
-  "schema_version": "1.0.0",
-  "analyzer_version": "1.16.0",
-  "rule_catalog_version": "1.16.0",
+  "schema_version": "2.0",
+  "analyzer_version": "2.0.0",
+  "rule_catalog_version": "2.28.2",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
     {
-      "rule": "git-history-rewrite",
+      "rule": "git.repo.force-push",
       "level": "HIGH",
       "type": "git",
-      "title": "Rewrites or deletes remote Git refs",
-      "detail": "Rewrites or deletes remote Git refs",
+      "title": "Overwrites history on origin",
+      "detail": "git: push --force.",
       "data": {
-        "operation": "git-history-rewrite",
-        "source": "command",
-        "context": "invoked_now",
-        "targets": ["origin"],
-        "history_scope": "remote",
-        "refspecs": ["main"],
-        "options": ["--force"]
+        "command": "git",
+        "program": "git",
+        "detail": "push --force",
+        "remote": "origin",
+        "repository": "/work/project",
+        "possible": false
       },
       "evidence": []
     }
@@ -270,99 +296,88 @@ Every non-empty report conforms to the bundled `schemas/report.json` (JSON Schem
 }
 ```
 
-- `level` is the maximum finding level; `findings` are sorted from most to least severe.
-- `data` carries rule-specific facts (targets, destinations, options, unresolved names, …).
+- `level` appears only when there is at least one finding; it is the maximum level.
+- `type` is the rule family (`file`, `execution`, `network`, `git`, …).
+- `data` carries the rule-specific facts: targets, destinations, options, unresolved names,
+  whether the effect is only possible, and so on. Its keys are meant to be read, not to be a
+  stable schema on their own.
 - `evidence` records what local inspection contributed, including unavailable or truncated
-  evidence, so a low-confidence result is visible as such.
-- Reports are redacted before serialization: credential-shaped literals, `Bearer`/`Basic`
-  values, URL userinfo, and private-key blocks are replaced with `[REDACTED]`.
+  evidence, so a low-confidence result stays visible.
+- Credential-shaped values in findings are replaced with `<redacted>`; URL userinfo and query
+  strings are redacted the same way. Redaction is defence in depth, not a guarantee: paths and
+  command text can still be sensitive.
 
 ## Finding levels and rule families
 
-The catalog contains **79 rules across 9 types** (`content`, `coverage`, `environment`,
-`execution`, `filesystem`, `git`, `network`, `sql`, `system`). Version 1.13.0 adds
-`trusted-script-invoked` and `environment-value-output`, both `LOW`; 1.15.0 adds
-`git-commit` (`LOW`) and reports `git commit --amend` as a `MEDIUM` local history rewrite.
-Version 1.16.0 tracks bounded working-directory alternatives instead of widening a failed `cd`
-to unresolved.
-
 | Level | Meaning |
 | --- | --- |
-| `LOW` | Worth knowing, not necessarily dangerous (e.g., reading a file outside the workspace) |
-| `MEDIUM` | Not necessarily dangerous, but it changes critical state and the user should know and consent (e.g., deleting a file outside the workspace) |
-| `HIGH` | An operation that almost never appears in a normal programming task (e.g., unmounting a filesystem) |
-| `BLOCK` | Obviously dangerous, almost certain to cause destructive consequences (e.g., deleting system files) |
+| `LOW` | Worth knowing, not necessarily dangerous (a file outside the workspace is read) |
+| `MEDIUM` | Changes state a user should know about and consent to (a file outside the workspace is written or deleted) |
+| `HIGH` | An operation that almost never belongs to a normal programming task (a system path is rewritten, a disk is wiped) |
+| `BLOCK` | Obviously destructive (a critical path is deleted, a volume is formatted) |
 
-Levels are fixed per rule (a few rules can emit two levels depending on context). They express
-review priority, not CVSS-style vulnerability severity. `unknown-command` is the notable two-level
-rule: it is `LOW` for a command that is genuinely unknown, and `HIGH` when the command-position
-text does not look like a command name (`"print(hello)"`, `"llama cpp"`). The latter usually means
-a quote closed early and the rest was parsed as a command; the finding carries
-`reason: suspicious_command_name` and a `name_pattern` category. That is a warning about the
-command text itself, not just a coverage notice. Rules can be disabled by id through
-configuration. The full catalog, including descriptions and the version a rule was introduced
-in, is available programmatically:
+Levels are fixed per rule; a few rules emit different levels depending on context. They express
+review priority, not CVSS-style severity.
+
+The catalog groups rules into twelve families:
+
+| Family | What it covers |
+| --- | --- |
+| `file` | reach of reads, listings, searches, writes and deletes; sensitive and critical paths; unresolved targets; overwrites |
+| `syntax` | command text that cannot run as written, such as a failed assignment |
+| `execution` | whether a command resolves, unknown commands and options, budgets, suspicious command names, interpreters and scripts |
+| `system` | processes, power, disks, settings, services, registry, security policy, accounts, packages, privilege escalation |
+| `sql` | row, schema, privilege and identity changes; `TRUNCATE`, `DROP`; uninspectable SQL |
+| `container` | Docker and container changes |
+| `credentials` | secrets exposed, read, written, sent, or printed from the caller's environment |
+| `environment` | variables changed or persisted |
+| `content` | prompt injection in read content; scripts that do not parse |
+| `network` | requests, downloads, uploads |
+| `git` | commits, pushes, force-pushes, remote and config changes, repository state |
+| `github` | `gh` reads, changes and destructive operations on GitHub, and `gh`'s own settings and credentials |
+
+The full catalog, with ids, families, levels and descriptions, is available without an
+`Analyzer` instance:
 
 ```python
-catalog = analyzer.rule_catalog()
-[c["rule"] for c in catalog["rules"]]
+from command_inspector import catalog
+
+for entry in catalog()["rules"]:
+    print(entry["level"], entry["rule"], entry["description"])
 ```
+
+Rules can be disabled by exact id or by family prefix; see [Configuration](#configuration).
 
 ## Configuration
 
-Configuration is explicit — the analyzer never discovers project files on its own.
+`AnalyzerConfig` controls the default shell, the analysis limits, the classification policy and
+which rules are enabled:
 
 ```python
 from command_inspector import Analyzer, AnalyzerConfig
 
 config = AnalyzerConfig(
     shell="bash",
-    protected_directories=("/", "/etc", "/usr", "/srv/data"),
-    allowed_write_paths=("/work/build",),
-    trusted_scripts=("/work/init.sh",),
-    quiet_output_variables=("PIPESTATUS",),
-    quiet_environment_variables=("PYTHONIOENCODING", "PYTHONUTF8"),
-    disabled_rules=frozenset({"git-push"}),
-    local_evidence=True,
-    possible_values=16,
-    control_flow_steps=256,
+    disabled_rules=("file.list.outside-workspace", "git.repo.push"),
 )
 analyzer = Analyzer(config)
 ```
 
-The same structure can be loaded from TOML:
+A disabled rule takes a full id (`file.list.outside-workspace`), a group (`file.delete.*`) or a
+family (`file.*`). Unknown ids raise `ConfigurationError` instead of being ignored.
+
+The same structure loads from TOML:
 
 ```toml
 shell = "bash"
-local_evidence = true
-trusted_scripts = ["/work/init.sh"]
-quiet_output_variables = ["PIPESTATUS"]
-quiet_environment_variables = ["PYTHONIOENCODING", "PYTHONUTF8"]
-
-[workspace]
-additional_paths = ["/opt/tools"]
-allowed_write_paths = ["/work/build"]
-
-[protected]
-directories = [{ path = "/srv/data" }]
+policy = "policy.toml"
 
 [rules]
-"git-push" = { enabled = false }
-"unknown-option" = { enabled = false }
+disabled = ["git.repo.push", "file.list.*"]
 
 [limits]
-file_bytes = 524288
-total_read_bytes = 4194304
-directory_entries = 32768
-inline_depth = 3
-source_nodes = 65536
-wildcard_matches = 1024
-possible_values = 16
-control_flow_steps = 256
-value_bytes = 524288
-
-[tools.known]
-"deployctl" = "deployment tool"
+file_bytes = 262144
+possible_values = 8
 ```
 
 ```python
@@ -371,121 +386,132 @@ from command_inspector import Analyzer, load_config
 analyzer = Analyzer(load_config("command-inspector.toml"))
 ```
 
-Notes:
+`policy` may also be an inline table. A policy overlay replaces a list by default, or appends to
+it with an `extend_` prefix:
 
-- Unknown top-level fields, unknown rule ids, and non-boolean `enabled` values are rejected with
-  `ConfigurationError`.
-- `trusted_scripts` entries must be absolute paths; trust is matched against the normalized full
-  path, never against a basename. Supplying the list is the only way to opt in — there is no
-  project-file discovery.
-- `quiet_output_variables` and `quiet_environment_variables` accept shell variable names. They are
-  name-based noise suppression, not a way to hide credential-shaped values; the analyzer still
-  reports those by content.
-- Supplying `[tools.known]` **replaces** the built-in known-tool map; merge with
-  `AnalyzerConfig().known_tools` yourself if you only want to add names.
-- `protected.directories` currently requires `match = "self"` (the default), i.e. the exact
-  directory and its contents, not a glob.
-- `AnalyzerConfig.from_mapping()` accepts the same dictionary shape if you already have parsed
-  configuration.
+```toml
+# policy.toml — applied on top of the bundled default policy
+[paths]
+extend_sensitive = ["/srv/data/*"]
 
-## Local evidence and effort
+[credentials]
+extend_patterns = ['ghp_[A-Za-z0-9]{36}']
 
-Local evidence is what lets the analyzer say *"this deletes an existing 4 GB directory"* instead
-of *"this deletes `$X`"*. It is strictly read-only and happens through a provider:
-
-| Provider | Purpose |
-| --- | --- |
-| `LocalEvidenceProvider` | Default. `lstat`, bounded file reads, directory listings |
-| `DisabledEvidenceProvider` | No filesystem access at all |
-| `MemoryEvidenceProvider` | In-memory fixtures; never falls back to disk (useful in tests) |
-| `CachedEvidenceProvider` | Wraps another provider with per-call read/entry budgets and a cache |
-
-```python
-from command_inspector import Analyzer
-from command_inspector.local_evidence import DisabledEvidenceProvider
-
-analyzer = Analyzer(evidence=DisabledEvidenceProvider())
+[commands]
+extend_silent = [["npm", "test"]]
 ```
 
-Effort levels:
+Everything the analyzer uses to classify targets lives in the policy: device names, protected
+and sensitive paths, credential patterns and headers, trusted commands, network allow-lists, Git
+config keys and prompt-injection patterns. Unknown sections and keys are rejected, so a typo
+cannot silently do nothing.
 
-- **Full** — metadata, file content, glob expansion, deletion summaries.
-- **Partial** — metadata only; content and byte counts are withheld even if a custom provider
-  returned them.
-- **None** — no provider calls.
+`AnalyzerConfig(shell=...)` accepts `bash`, `pwsh` or `cmd`; it is the default when a call does
+not pass `language=` or `shell=`.
 
-Budgets (`file_bytes`, `total_read_bytes`, `directory_entries`, `wildcard_matches`, …) bound
-every operation, and any truncation is reported as incomplete evidence rather than silently
-treated as a complete answer.
+### Limits
+
+All budgets live in one `Limits` record: source bytes and syntax-tree nodes, nesting, control
+flow steps, loop iterations, possible values per variable, effects per analysis, file bytes and
+total bytes read, directory entries, glob matches and distinct evidence paths. They can be
+changed in the `[limits]` table; invalid values raise an error. A budget that is hit becomes a
+coverage finding, never a silent truncation.
+
+## Evidence and effort
+
+Local evidence is what lets the analyzer say *"this deletes an existing directory"* instead of
+*"this deletes `$X`"*. It is strictly read-only and goes through a provider:
+
+| Provider | Behaviour |
+| --- | --- |
+| `LocalEvidence` | Default. Stats, bounded reads and directory listings on the host filesystem. Only paths in the host's style are answered; a Windows path on a POSIX host is reported as unavailable. |
+| `MemoryEvidence` | An in-memory filesystem for tests and embedding. Maps absolute paths to `str`/`bytes` content, or `None` for a directory; it never falls back to disk. |
+| `DisabledEvidence` | No filesystem access at all: every fact is unavailable. |
+
+```python
+from command_inspector import Analyzer, MemoryEvidence
+from command_inspector.core.evidence import DisabledEvidence
+
+in_memory = Analyzer(evidence=MemoryEvidence({"/work/a.txt": "hello\n"}))
+no_disk = Analyzer(evidence=DisabledEvidence())
+```
+
+Effort selects how much evidence may be consulted:
+
+| Effort | What is available |
+| --- | --- |
+| `Effort.FULL` | Metadata, file content, glob expansion, deletion summaries |
+| `Effort.PARTIAL` | Metadata only; content and byte sizes are withheld |
+| `Effort.NONE` | No evidence calls |
+
+Parsing is not affected by effort: the command is always fully parsed and traced. A command
+whose effect depends on unavailable evidence keeps its finding and marks the uncertainty in
+`data` and `evidence` rather than downgrading to "clean".
 
 ## API reference
 
 | Call | Returns |
 | --- | --- |
-| `Analyzer(config=None, *, evidence=None)` | Reusable, serial-use analyzer facade |
-| `analyzer.analyze(command, cwd, *, shell=None, env=None, effort=..., workspace_root=None)` | `dict` |
-| `analyzer.analyze_report(...)` | `AnalysisReport` (immutable, `.to_dict()`) |
-| `analyzer.analyze_json(...)` | JSON `str` |
-| `analyzer.analyze_python(source, cwd, ...)` / `..._javascript(...)` | `dict` |
-| `analyzer.analyze_sql(sql, *, dialect=None, ...)` | `dict` |
-| `analyzer.parse(command, *, shell=None)` | Parsed syntax tree |
-| `analyzer.capabilities()` | Versions, available frontends, limits |
-| `analyzer.rule_catalog()` | Rule metadata |
-| `analyzer.report_schema()` | Bundled JSON Schema |
+| `Analyzer(config=None, *, evidence=None, registry=None)` | Reusable analyzer |
+| `analyzer.analyze_report(command, cwd, *, language=None, shell=None, dialect=None, env=None, effort=Effort.FULL, workspace_root=None)` | `Report` |
+| `analyzer.trace(command, cwd, *, …)` | `Trace` |
+| `analyzer.analyze(command, cwd, **options)` | `dict` |
+| `analyzer.analyze_json(command, cwd, **options)` | JSON `str` |
+| `analyzer.analyze_file_report(path, *, cwd=None, language=None, dialect=None, env=None, effort=Effort.FULL, workspace_root=None)` | `Report` |
+| `analyzer.trace_file(path, **options)` | `Trace` |
+| `analyzer.analyze_file(path, **options)` | `dict` |
+| `command_inspector.catalog()` | `{"rule_catalog_version": str, "rules": [...]}` |
 
-Module-level convenience functions mirror the common calls: `analyze`, `analyze_json`,
-`analyze_python`, `analyze_python_json`, `analyze_javascript`, `analyze_javascript_json`,
-`analyze_sql`, `analyze_sql_json`. They construct a fresh `Analyzer` per call (and therefore
-rebuild parser frontends), which is convenient for one-off checks but wasteful in a loop.
+`Report` exposes `findings`, `level`, `num_findings` and `to_dict()`. `Trace` exposes `effects`,
+`diagnostics`, `status`, `describe()` and `to_dict()`. `Finding` exposes `rule`, `level`, `type`,
+`title`, `detail`, `data` and `evidence`.
 
-Input validation raises `InputError` (a `ValueError`); internal failures surface as
-`AnalysisError` rather than leaking parser exceptions. Configuration problems raise
-`ConfigurationError`.
+`InputError` (a `ValueError`) is raised for input that cannot be analysed: an unsupported
+language, a relative `cwd`, a non-absolute file path, or a command containing a NUL character.
+`ConfigurationError` and `PolicyError` report configuration problems.
 
-An `Analyzer` keeps no cross-call shell state and each call gets a fresh evidence cache, but it
-is a **serial-use** facade — don't share one instance across threads without external locking.
+An `Analyzer` keeps parser frontends alive between calls and is intended for serial use. Each
+call gets its own trace state and evidence cache; do not share one instance across threads
+without external locking.
 
 ## Supported frontends
 
 | Shell / language | Parser | Notes |
 | --- | --- | --- |
-| Bash | `tree-sitter-bash` | Pipelines, redirections, substitutions, heredocs, loops, functions |
-| PowerShell | `tree-sitter-powershell` | Cmdlets, providers, splatting, script blocks, loops |
-| CMD | built-in | Common built-ins and native tools; conservative subset |
+| Bash | `tree-sitter-bash` | Pipelines, redirections, substitutions, heredocs, loops, functions, arrays |
+| PowerShell | built in | PowerShell 7 syntax, cmdlets, providers, splatting, script blocks, loops |
+| CMD | built in | Common built-ins and native tools; a conservative subset |
 | Python | `ast` | Calls, assignments, file I/O, subprocess, deletion, secret literals |
 | JavaScript | `tree-sitter-javascript` | Node built-ins, `fetch`, `child_process`, file writes |
 | SQL | `sqlglot` | DDL/DML severity and structure, multiple dialects |
 
-Wildcard matching is implemented for Bash, PowerShell, CMD, and Python. Value tracking is bounded
-for all five executable frontends.
+Value tracking and wildcard matching are bounded for every frontend. Wildcards are matched
+through the evidence source and do not follow directory links.
 
 ## Design constraints
 
-The analyzer intentionally prefers an explicit coverage notice over a confident guess. These
-limits are part of the contract and are exposed by `Analyzer.capabilities()["limitations"]`:
+The analyzer prefers an explicit coverage finding over a confident guess. These limits are part
+of the contract:
 
-- Conditions, runtime loop inputs, and arithmetic counters are not evaluated; general CMD
-  `CALL` reparsing and `cmd /v:on` are unsupported.
-- Variable alternatives are tracked independently, so differing `cwd` values and changed array
-  shapes remain `unresolved`.
-- Python joins assignment and call events without execution order or reachability; unsupported
-  objects, dynamic imports, and third-party call behavior are not modelled.
-- JavaScript models bounded Node built-ins and assignment/call events; modules, arbitrary
-  objects, handles, and runtime results are not evaluated.
-- SQL analysis is syntax-only: database state, procedural bodies, dynamic SQL, and
-  client-side includes are not inspected.
-- Wildcard matching is bounded and does not follow directory links; advanced provider patterns
-  remain unresolved.
-- Runtime output is bounded only for the recognized timestamp, digest, counter and range shapes.
-  Everything else remains `unresolved-value`; a constrained scope is a containing directory, not a
-  concrete filename.
-- Configured trusted scripts skip source inspection by design. The analyzer does not claim to know
-  their effects or to preserve the caller's state across the call.
-- The Windows models are conservative and have not been validated against native Windows
-  execution of every modelled command.
+- Conditions and runtime values are not evaluated. Both branches of a test that the evidence
+  cannot decide remain `possible`; a `cwd` change that may fail keeps both locations.
+- Variable alternatives are tracked independently. When two values disagree, or the number of
+  alternatives exceeds its budget, the result becomes unresolved rather than picking one.
+- Python code is joined from assignments and calls without execution order or reachability.
+  Unsupported objects, dynamic imports and third-party call behaviour are not modelled.
+- JavaScript models bounded Node built-ins and syntax-level calls; runtime module resolution and
+  arbitrary objects are not evaluated.
+- SQL is syntax-level only: database state, procedural bodies, dynamic SQL and client-side
+  includes are not inspected.
+- Runtime output is recognised only for a few provably bounded shapes (a formatted timestamp, a
+  digest, a numeric counter). Everything else stays unresolved; a constrained scope is a
+  containing directory, not an invented filename.
+- CMD `CALL` reparsing and `cmd /v:on` are not supported.
+- Windows command and path models are conservative and are not a substitute for testing on a
+  real Windows host.
 
-This is a review aid, not a sandbox. Findings describe what the text *may* do; absence of
-findings is not proof that a command is safe.
+Absence of findings means the text was understood and no enabled rule matched it. It does not
+mean the command is safe.
 
 ## Development
 
@@ -494,51 +520,43 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate
 # POSIX:   source .venv/bin/activate
 
-pip install -e ".[bash,windows,javascript,sql,dev]"
+pip install -e ".[bash,javascript,sql,dev]"
 python -m pytest -q
 ```
 
-The suite runs fully offline: commands are input data, and filesystem evidence is supplied
-either through temporary directories or `MemoryEvidenceProvider`. It covers parser recovery,
-path dialects, redaction, evidence budgets, report-schema conformance, and a hand-reviewed
-legacy corpus.
-
-```bash
-python -m pytest tests/misc/test_review_contract.py -q   # contract-level regressions
-python -m pytest -q -k redaction                          # security-focused subset
-```
+The suite runs fully offline. Commands are input data, and filesystem facts come from temporary
+directories or `MemoryEvidence`; nothing in the tests executes a shell command or contacts the
+network. The suite covers parser recovery, path dialects, value tracking, evidence budgets,
+redaction, report shape and rule behaviour.
 
 ## Project layout
 
 ```
 src/command_inspector/
-├── api.py              # Analyzer facade and module-level helpers
-├── catalog.py          # rule ids, types, levels, descriptions
-├── config.py           # AnalyzerConfig + TOML loading
-├── detectors.py        # shared detectors and evidence requests
-├── local_evidence.py   # read-only providers, budgets, caching
-├── reporting.py        # grouping, aggregation, redaction
-├── paths.py            # POSIX/Windows lexical path semantics
-├── models.py           # Fact, Finding, AnalysisReport, levels
-├── shared/runtime_values.py  # bounded runtime output, path scope, language hints
-├── bash/  pwsh/  cmd/  python/  javascript/  sql/   # frontends + semantics
-├── admin/  git/  misc/  shared/                     # domain models
-└── schemas/report.json # JSON Schema for reports
-tests/                  # offline pytest suite and fixtures
+├── api.py               # Analyzer facade, Trace and Report assembly
+├── config.py            # AnalyzerConfig and TOML loading
+├── policy.py            # classification policy and overlays
+├── default_policy.toml  # bundled paths, devices, credentials, commands, content patterns
+├── core/                # effects, evidence, limits, paths, targets, state, values
+├── bash/                # tree-sitter parser and interpreter
+├── pwsh/                # hand-written parser, interpreter and cmdlet models
+├── cmd/                 # built-in parser and interpreter
+├── languages/           # python, javascript, sql, shared frontend helpers
+├── commands/            # native command models (git, gh, docker, packages, files, ...)
+├── shell/               # shared shell constructs: patterns, loops, recursion, scripts
+└── rules/               # catalog plus one module per rule family
+tests/                   # offline pytest suite
 ```
 
 ## Security notes
 
-- **No execution.** The package contains no subprocess, `eval`, or `exec` call. Python source is
-  parsed with `ast` and compiled only to validate contextual syntax; the resulting code object is
-  never executed. "subprocess" in the detectors refers to modelled facts about code being
-  analyzed, not something the analyzer runs.
-- **No network.** URL parsing uses `urllib.parse` only; nothing opens a connection.
-- **Read-only evidence.** Local evidence performs `lstat`, bounded reads, and directory
-  listings. It never writes, renames, or deletes.
-- **Redaction is defense in depth, not a guarantee.** Reports replace credential-shaped values
-  and private keys, but paths, command text, and finding details can still be sensitive. Treat
-  reports as confidential when analyzing production commands.
-- **Untrusted input is data.** Parsing is bounded (`source_nodes`, `file_bytes`, recursion
-  limits), and malformed or hostile input degrades to a coverage finding rather than executing
-  anything.
+- **No execution.** The package contains no subprocess call, no `eval` and no `exec` of analysed
+  text. Python source is parsed with `ast`; the resulting tree is never run.
+- **No network.** URLs are parsed as text; nothing opens a connection.
+- **Read-only evidence.** Local evidence stats, reads and lists. It never writes, renames or
+  deletes.
+- **Redaction is defence in depth.** Credential-shaped values and URL userinfo are replaced
+  with `<redacted>`, but the rest of a report can still contain sensitive paths or command text.
+  Treat reports as confidential when they describe production commands.
+- **Untrusted input is data.** Parsing is bounded by source size, syntax-tree size and nesting;
+  a malformed or hostile command degrades to a coverage finding instead of being executed.

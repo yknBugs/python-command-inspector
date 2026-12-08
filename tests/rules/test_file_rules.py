@@ -132,7 +132,7 @@ def test_rules_can_be_disabled():
 def test_report_shape():
     analyzer = Analyzer(location(), evidence=MemoryEvidence(FILES))
     assert analyzer.analyze("cat a.txt", "/work") == {
-        "schema_version": "2.0", "analyzer_version": "2.0.0.dev0", "rule_catalog_version": CATALOG_VERSION,
+        "schema_version": "2.0", "analyzer_version": "2.0.0", "rule_catalog_version": CATALOG_VERSION,
         "num_findings": 0, "findings": []}
     data = analyzer.analyze("rm -rf ..", "/work", env=ENV)
     assert data["level"] == "BLOCK" and data["num_findings"] == 4
