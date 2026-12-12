@@ -102,7 +102,9 @@ def test_print_to_a_pipe_gives_the_code_its_output():
 @pytest.mark.parametrize("line, expected", [
     ("awk 'BEGIN { print \"x\" > \"/etc/hosts\" }'", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("awk '{ print > $1 }' a.txt", ["file.write.unresolved"]),
-    ("awk 'BEGIN { while ((getline line < \"/etc/shadow\") > 0) n++ }'", ["file.read.outside-workspace"]),
+    # Its output is not simulated, so it may show what it read.
+    ("awk 'BEGIN { while ((getline line < \"/etc/shadow\") > 0) n++ }'",
+     ["credentials.read", "file.read.outside-workspace"]),
     ("awk 'BEGIN { getline x < f }'", ["file.read.unresolved"]),
     ("awk 'BEGIN { ARGV[1] = \"/etc/shadow\"; ARGC = 2 } { print }'", ["file.read.unresolved"]),
     ("awk -f nope.awk a.txt", ["execution.missing"]),

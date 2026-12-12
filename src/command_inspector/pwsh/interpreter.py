@@ -37,7 +37,7 @@ from ..core.effects import Action, Effect, Reach, Span
 from ..core.paths import FsPath, PathStyle, ResolvedPath
 from ..core.evidence import Stat
 from ..core.state import State, Status, join_states, unknown_var
-from ..core.targets import DeviceKind, DeviceTarget, ErrorOutputTarget, ProcessTarget, ProgramTarget, Selection, Stream, SystemTarget, Target, UnknownReason, UnknownTarget, VariableTarget
+from ..core.targets import DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProcessTarget, ProgramTarget, Selection, Stream, SystemTarget, Target, UnknownReason, UnknownTarget, VariableTarget
 from ..core.text import EMPTY, Arg, Glob, Opaque, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, join_values, widen
 from ..policy import VariablePolicy
@@ -536,25 +536,29 @@ class PwshInterpreter:
         piped: Value | None = None
         jumps: list[Jump] = []
         current = state
-        for index, element in enumerate(node.elements):
-            last = index == len(node.elements) - 1
-            if last:
-                outcome = self._element(element, current, io, piped)
-                return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
-            buffer = self.ctx.new_id()
-            outcome = self._element(element, current, io.with_fd(1, BufferSink(buffer)), piped)
-            jumps.extend(outcome.jumps)
-            ends = [s for s in (outcome.ok, outcome.fail) if s is not None]
-            if not ends:
-                return Outcome.unreachable(tuple(jumps))
-            piped = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits)
-            after = outcome.after(current, self.ctx.limits)
-            assert after is not None
-            current = after.without_buffer(buffer)
+        with self.ctx.pipeline() as next_command:
+            for index, element in enumerate(node.elements):
+                last = index == len(node.elements) - 1
+                if index:
+                    # An expression ends before the pipeline goes on: (Get-Content f) | Set-Content f.
+                    next_command(isinstance(node.elements[index - 1], ast.CommandExpression) and index == 1)
+                if last:
+                    outcome = self._element(element, current, io, piped)
+                    return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
+                buffer = self.ctx.new_id()
+                outcome = self._element(element, current, io.with_fd(1, BufferSink(buffer)), piped)
+                jumps.extend(outcome.jumps)
+                ends = [s for s in (outcome.ok, outcome.fail) if s is not None]
+                if not ends:
+                    return Outcome.unreachable(tuple(jumps))
+                piped = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits)
+                after = outcome.after(current, self.ctx.limits)
+                assert after is not None
+                current = after.without_buffer(buffer)
         raise AssertionError("empty pipeline")
 
     def _element(self, element, state: State, io: Io, piped: Value | None) -> Outcome:
-        io, state, redirect_jumps = self._redirects(element.redirects, state, io, element.span)
+        io, state, written = self._redirects(element.redirects, state, io, element.span)
         if isinstance(element, ast.CommandExpression):
             alts, state = self.eval(element.expression, state, io)
             texts = []
@@ -563,8 +567,22 @@ class PwshInterpreter:
             if texts:
                 state = self.ctx.write_output(state, io.stdout, Value(texts, self.ctx.limits, "output"),
                                               command=None, span=element.span)
-            return Outcome.of(state, Status.SUCCESS)
-        return self._command(element, state, io, piped)
+            return self._written(Outcome.of(state, Status.SUCCESS), written)
+        return self._written(self._command(element, state, io, piped), written)
+
+    def _written(self, outcome: Outcome, written: list) -> Outcome:
+        """What a redirection to one file received, written when the command
+        ends: its content is known (credentials.write, a later Get-Content)."""
+        from ..shell.runtime import apply_effect
+        for buffer, target, action, span in written:
+            ends = list(outcome.states())
+            content = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits) \
+                if ends else EMPTY_VALUE
+            effect = self.ctx.redirected(Effect(action, target, content, span=span), ends[0] if ends else None)
+            self.ctx.effects.append(effect)
+            outcome = outcome.map(lambda s, b=buffer, t=target, a=action: apply_effect(
+                self.ctx, s.without_buffer(b), Effect(a, t, s.buffers.get(b, EMPTY_VALUE))))
+        return outcome
 
     def _redirects(self, redirects, state: State, io: Io, span: Span | None) -> tuple[Io, State, list]:
         # Errors are dropped when stream 2 goes to $null or the null device,
@@ -584,6 +602,7 @@ class PwshInterpreter:
                 dropped[stream] = null
         if dropped.get("2") or (merged and dropped.get("1")):
             state = self.ctx.emit(state, Effect(Action.SUPPRESS, ErrorOutputTarget("redirect")), span=span)
+        written: list = []
         for redirect in redirects:
             if redirect.target is None:
                 continue
@@ -592,17 +611,22 @@ class PwshInterpreter:
             else:
                 alts, state = self.eval(redirect.target, state, io)
                 action = Action.APPEND if redirect.append else Action.WRITE
+                sink = NullSink()
                 for item, _ in alts:
                     target = self.file_target(stringify(item), True, state)
                     if target is not None:
                         state = self.ctx.emit(state, Effect(action, target), span=redirect.span,
                                               possible=len(alts) > 1)
-                sink = NullSink()
+                        if len(alts) == 1 and isinstance(target, FileTarget):
+                            # One file: what the command prints goes there, recorded when it ends.
+                            buffer = self.ctx.new_id()
+                            written.append((buffer, target, action, redirect.span))
+                            sink = BufferSink(buffer)
             streams = {ast.RedirectStream.OUTPUT: (1,), ast.RedirectStream.ERROR: (2,),
                        ast.RedirectStream.ALL: (1, 2)}.get(redirect.stream, ())
             for fd in streams:
                 io = io.with_fd(fd, sink)
-        return io, state, []
+        return io, state, written
 
     def _elements(self, command: ast.Command, state: State, io: Io) -> tuple[list[tuple[list, Bindings]], State]:
         """The command's arguments, evaluated: one list per consistent
@@ -843,6 +867,11 @@ class PwshInterpreter:
             result = Result(output=Value.literal(f"What if: {cmdlet.name}\n"))
         else:
             result = cmdlet.run(call)
+        inputs = [piped] if piped is not None else []
+        for value in bound.values.values():
+            inputs.extend(Value.of(t) for t in (value if isinstance(value, tuple) else (value,)) if isinstance(t, Text))
+        effects, tags = self.ctx.spread(cmdlet.name, result.effects, inputs, state)
+        result = replace(result, effects=effects, output=result.output.tagged(tags))
         for effect in (*over, *call.searches, *result.effects):
             state = self.ctx.emit(state, effect, command=cmdlet.name, span=span)
         state = run_handed_code(self.ctx, self.nested, result.runs, state, cmdlet.name, span)
@@ -970,7 +999,9 @@ class PwshInterpreter:
             source = stringify(positional[0]) if positional else (piped.single if piped is not None else None)
             text = source.known if source is not None else None
             if text is None or self.parser is None:
-                state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "Invoke-Expression", span)
+                code = Value.of(source) if source is not None else piped
+                state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "Invoke-Expression", span,
+                                         command="Invoke-Expression", code=code)
                 return Outcome.of(state, Status.UNKNOWN)
             from ..shell.runtime import Diagnostic
             with self.ctx.anchored(span):
@@ -1282,9 +1313,11 @@ class PwshInterpreter:
         outcome = join_outcomes([Outcome(outcome.ok, outcome.fail, kept), *ends], self.ctx.limits)
         return outcome if dot else self._child_scope(outcome, caller, parsed.root)
 
-    def _code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span) -> Outcome:
-        state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, subject, span, command=name)
-        state = self.ctx.write_output(state, io.stdout, opaque_output(name), command=name, span=span)
+    def _code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span, *,
+                          code: Value | None = None) -> Outcome:
+        state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, subject, span, command=name, code=code)
+        tags = self.ctx.taint(code, state) if code is not None else frozenset()
+        state = self.ctx.write_output(state, io.stdout, opaque_output(name).tagged(tags), command=name, span=span)
         return Outcome.of(state, Status.UNKNOWN)
 
     # Native programs ----------------------------------------------------------------------
@@ -1332,7 +1365,7 @@ class PwshInterpreter:
                                       command=lowered, span=span)
                 return self.nested("pwsh", code, state, io, span, lowered=True)
             if script is not None and script.known == "-":
-                return self._code_unavailable(lowered, f"{lowered} reading its input", state, io, span)
+                return self._code_unavailable(lowered, f"{lowered} reading its input", state, io, span, code=piped)
             if script is not None:
                 state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(lowered, None, True, tuple(args))),
                                       command=lowered, span=span)
@@ -1352,7 +1385,7 @@ class PwshInterpreter:
             source = _powershell_command(args)
             if source is not None and source.strip() == "-":
                 # -Command -: the code comes from the input.
-                return self._code_unavailable(lowered, f"{lowered} reading its input", state, io, span)
+                return self._code_unavailable(lowered, f"{lowered} reading its input", state, io, span, code=piped)
             if source is not None:
                 state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(lowered, None, True, tuple(args))),
                                       command=lowered, span=span)
@@ -1369,9 +1402,13 @@ class PwshInterpreter:
                 return ran
         if model is None:
             # A shell whose code cannot be read is known; what it runs is not.
+            # A shell's code: its arguments (powershell -c (irm URI)) or its input.
+            texts = [a.text for a in args] + (list(piped) if piped is not None else [])
+            code = Value(texts, self.ctx.limits) if shell and texts else None
             state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE if shell else UnknownReason.UNMODELED_COMMAND,
-                                     base, span, command=base)
-            state = self.ctx.write_output(state, io.stdout, opaque_output(base), command=base, span=span)
+                                     base, span, command=base, code=code)
+            tags = self.ctx.inherited(state, piped, args)
+            state = self.ctx.write_output(state, io.stdout, opaque_output(base).tagged(tags), command=base, span=span)
             return Outcome.of(state, Status.UNKNOWN)
         cwd = state.cwd.single
         if cwd is None:
@@ -1384,7 +1421,7 @@ class PwshInterpreter:
         call = NativeCall(lowered if self.windows else base, tuple(args), stdin, cwd,
                           {k[4:]: v.value for k, v in state.vars.items() if k.startswith("env:")},
                           self.ctx.fs(state), _PathTools(self.ctx, state), self.ctx.limits, piped=piped is not None)
-        result = run_model(model, call)
+        result = self.ctx.taint_result(call, run_model(model, call), state)
         for effect in result.effects:
             state = self.ctx.emit(state, effect, command=base, span=span)
         state = run_handed_code(self.ctx, self.nested, result.runs, state, base, span)

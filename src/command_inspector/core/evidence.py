@@ -249,6 +249,7 @@ class Evidence:
     def __init__(self, source: EvidenceSource, effort: Effort, limits: Limits):
         self.source, self.requested, self.limits = source, effort, limits
         self._lowered = 0
+        self._disabled = 0
         self._stats: dict[str, Stat | Unavailable] = {}
         self._reads: dict[str, str | Unavailable] = {}
         self._lists: dict[str, tuple[str, ...] | Unavailable] = {}
@@ -261,10 +262,22 @@ class Evidence:
     def effort(self) -> Effort:
         """The effort in force: the requested one, lowered once per level of
         code read from a file."""
+        if self._disabled:
+            return Effort.NONE
         effort = self.requested
         for _ in range(self._lowered):
             effort = effort.lower()
         return effort
+
+    @contextmanager
+    def disabled(self) -> Iterator[None]:
+        """Use no evidence: the code runs on another machine, whose files
+        this machine's evidence does not describe."""
+        self._disabled += 1
+        try:
+            yield
+        finally:
+            self._disabled -= 1
 
     @contextmanager
     def lowered(self) -> Iterator[None]:

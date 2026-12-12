@@ -16,7 +16,7 @@ from ..core.paths import FsPath, PathStyle, ResolvedPath, UnresolvedPath
 from ..core.state import FileFact, ShellOption, State, Status, join_states
 from ..core.targets import (DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProgramTarget, Stream, TerminalTarget,
                             UnknownReason, VariableTarget)
-from ..core.text import EMPTY, Text, TextKind
+from ..core.text import EMPTY, SECRET, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, join_values
 from ..shell import ast
 from ..shell.patterns import matches
@@ -143,27 +143,30 @@ class BashInterpreter:
         current = state
         may_fail = False
         result = Outcome.of(state, Status.SUCCESS)
-        for index, command in enumerate(node.commands):
-            last = index == len(node.commands) - 1
-            stage_io = io.with_stdin(stdin)
-            buffer = None
-            if not last:
-                buffer = self.ctx.new_id()
-                stage_io = stage_io.with_fd(1, BufferSink(buffer))
-                if node.stderr_piped[index] if index < len(node.stderr_piped) else False:
-                    stage_io = stage_io.with_fd(2, BufferSink(buffer))
-            outcome = self.subshell(command, current, stage_io)
-            if last:
-                result = outcome.map(lambda s: self.leave_subshell(state, s))
-                break
-            ends = list(outcome.states())
-            data = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], limits) if ends else EMPTY_VALUE
-            may_fail = may_fail or outcome.fail is not None
-            after = outcome.after(current, limits)
-            if after is None:
-                return Outcome.unreachable()
-            current = self.leave_subshell(current, after.without_buffer(buffer), keep_reach=True)  # type: ignore[arg-type]
-            stdin = Stdin(data, self.ctx.new_id())
+        with self.ctx.pipeline() as next_command:
+            for index, command in enumerate(node.commands):
+                last = index == len(node.commands) - 1
+                if index:
+                    next_command()
+                stage_io = io.with_stdin(stdin)
+                buffer = None
+                if not last:
+                    buffer = self.ctx.new_id()
+                    stage_io = stage_io.with_fd(1, BufferSink(buffer))
+                    if node.stderr_piped[index] if index < len(node.stderr_piped) else False:
+                        stage_io = stage_io.with_fd(2, BufferSink(buffer))
+                outcome = self.subshell(command, current, stage_io)
+                if last:
+                    result = outcome.map(lambda s: self.leave_subshell(state, s))
+                    break
+                ends = list(outcome.states())
+                data = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], limits) if ends else EMPTY_VALUE
+                may_fail = may_fail or outcome.fail is not None
+                after = outcome.after(current, limits)
+                if after is None:
+                    return Outcome.unreachable()
+                current = self.leave_subshell(current, after.without_buffer(buffer), keep_reach=True)  # type: ignore[arg-type]
+                stdin = Stdin(data, self.ctx.new_id())
         if ShellOption.PIPEFAIL in state.options and may_fail and result.ok is not None:
             result = Outcome(replace(result.ok, reach=Reach.POSSIBLE),
                              join_states(result.fail, replace(result.ok, status=Status.FAILURE, reach=Reach.POSSIBLE), limits),
@@ -665,7 +668,8 @@ class BashInterpreter:
         for target in resolved:
             path = target.path if isinstance(target, (FileTarget, DeviceTarget)) and isinstance(target.path, FsPath) else None
             files.append(OpenFile(buffer, target, path, append, reach, span, self.ctx.observe(state, target),
-                                  None if append else self.ctx.original(state, target), clobbers))
+                                  None if append else self.ctx.original(state, target), clobbers,
+                                  self.ctx.was_read(target)))
             if not append and path is not None and path.key() is not None and len(resolved) == 1:
                 # ">" truncates at once: "cat f > f" reads an empty file.
                 state = replace(state, files=state.files.record(path, FileFact(FileKind.FILE, EMPTY_VALUE),
@@ -681,7 +685,8 @@ class BashInterpreter:
                 if ends else EMPTY_VALUE
             action = Action.APPEND if opened.append else Action.WRITE
             effect = Effect(action, opened.target, content, reach=opened.reach, span=opened.span, before=opened.before,
-                            original=opened.original, clobbers=opened.clobbers)
+                            original=opened.original, clobbers=opened.clobbers, read_before=opened.read_before)
+            effect = self.ctx.redirected(effect, ends[0] if ends else None)
             self.ctx.effects.append(effect)
 
             def apply(state: State, opened: OpenFile = opened, action: Action = action) -> State:
@@ -815,8 +820,10 @@ class BashInterpreter:
         stdin = self.remaining_stdin(state, io.stdin)
         if model is None:
             state = self.ctx.unknown(state, UnknownReason.UNMODELED_COMMAND, basename, span, command=basename)
-            result = CommandResult(stdout=opaque_output(basename),
-                                   stderr=Value.opaque(TextKind.ANY, f"errors of {basename}"), status=Status.UNKNOWN)
+            tags = self.ctx.inherited(state, stdin if io.stdin.source != 0 else None, args)
+            result = CommandResult(stdout=opaque_output(basename).tagged(tags),
+                                   stderr=Value.opaque(TextKind.ANY, f"errors of {basename}"),
+                                   status=Status.UNKNOWN)
         else:
             env = state.environment()
             for assignment, value, _ in assignments:
@@ -825,7 +832,7 @@ class BashInterpreter:
             assert cwd is not None
             call = Invocation(basename, args, stdin, cwd, env, self.ctx.fs(state), _PathTools(self.ctx, state), self.ctx.limits,
                               piped=io.stdin.source != 0)
-            result = run_model(model, call)
+            result = self.ctx.taint_result(call, run_model(model, call), state)
             for effect in result.effects:
                 state = self.ctx.emit(state, effect, command=basename, span=span)
             state = run_handed_code(self.ctx, self.nested, result.runs, state, basename, span)
@@ -850,7 +857,8 @@ class BashInterpreter:
             text = words[0].known
             if words[0].spread or text is None:
                 # An option, the code or a script? Whichever, it is not known.
-                return self.code_unavailable(name, f"{name} {words[0].text.describe()}", state, io, span)
+                return self.code_unavailable(name, f"{name} {words[0].text.describe()}", state, io, span,
+                                             code=Value.of(words[0].text))
             if text in ("-", "--"):
                 words.pop(0)
                 break
@@ -876,7 +884,8 @@ class BashInterpreter:
                 return self.finish(result, state, io, name, span)
             code = words[0].known if not words[0].spread else None
             if code is None:
-                return self.code_unavailable(name, f"{name} -c {words[0].text.describe()}", state, io, span)
+                return self.code_unavailable(name, f"{name} -c {words[0].text.describe()}", state, io, span,
+                                             code=Value.of(words[0].text))
             # bash -c CODE NAME ARGS: NAME is $0 and ARGS are $1...
             return self.nested("bash", code, state, io, span, positional=_positional(words[2:]), env=env)
         if words and not from_input:
@@ -895,7 +904,7 @@ class BashInterpreter:
         stdin = self.remaining_stdin(state, io.stdin)
         code = stdin.known[0] if stdin.known is not None and len(stdin.known) == 1 else None
         if code is None:
-            return self.code_unavailable(name, f"{name} reading {stdin.describe()}", state, io, span)
+            return self.code_unavailable(name, f"{name} reading {stdin.describe()}", state, io, span, code=stdin)
         return self.nested("bash", code, state, io, span, lowered=True, positional=_positional(words), env=env)
 
     def script(self, name: str, program: ProgramTarget, args: tuple[Arg, ...],
@@ -923,10 +932,14 @@ class BashInterpreter:
                            positional=_positional(args) if language == "bash" else (),
                            env=env)
 
-    def code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span) -> Outcome:
-        """The program is known; the code it runs cannot be read."""
-        state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, subject, span, command=name)
-        state = self.ctx.write_output(state, io.stdout, opaque_output(name), command=name, span=span)
+    def code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span, *,
+                         code: Value | None = None) -> Outcome:
+        """The program is known; the code it runs cannot be read. ``code``:
+        what it is, when a value (its input, an argument)."""
+        state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, subject, span, command=name, code=code)
+        stdin = self.remaining_stdin(state, io.stdin) if io.stdin.source != 0 else None
+        tags = self.ctx.inherited(state, stdin) | (self.ctx.taint(code, state) if code is not None else frozenset())
+        state = self.ctx.write_output(state, io.stdout, opaque_output(name).tagged(tags), command=name, span=span)
         return Outcome.of(state, Status.UNKNOWN)
 
     def invocation(self, name: str, args: tuple[Arg, ...], state: State, io: Io) -> Invocation:
@@ -978,6 +991,12 @@ class _PathTools:
     def target(self, text: Text):  # type: ignore[no-untyped-def]
         return self.ctx.file_target(text, self.state)
 
+    def remote_target(self, text: Text, cwd: Text):  # type: ignore[no-untyped-def]
+        """A path on another machine (``adb push`` to the device), from
+        ``cwd`` there: classified as that machine's (no workspace)."""
+        from ..core.paths import resolve
+        return self.ctx.classifier.remote().file(resolve(text, cwd, PathStyle.POSIX))
+
     # Policy questions network models ask -------------------------------------------
     def secret(self, text: Text | str) -> bool:
         """Whether the known parts of ``text`` hold a secret (credentials.patterns)."""
@@ -986,6 +1005,26 @@ class _PathTools:
             return policy.secret_in(text)
         return any(policy.secret_in(piece) for piece in text.segments if isinstance(piece, str)) or (
             text.known is None and policy.secret_in("".join(p for p in text.segments if isinstance(p, str))))
+
+    def holds_secret(self, value: Value) -> bool:
+        """Whether ``value`` may hold a secret read from a file: by its tags,
+        a credential file's content, or a secret a file read shows."""
+        return any(tag.kind == SECRET for tag in self.ctx.taint(value, self.state))
+
+    def file_holds_secret(self, target) -> bool:  # type: ignore[no-untyped-def]
+        path = getattr(target, "path", None)
+        return isinstance(path, FsPath) and any(tag.kind == SECRET for tag in self.ctx.file_tags(path, self.state))
+
+    def written(self, text: str) -> bool:
+        """Whether ``text`` is written in the command itself (credentials.exposed),
+        not read from somewhere at run time."""
+        return bool(text) and text.strip() in self.ctx.source
+
+    def written_secret(self, text: Text | str) -> bool:
+        """Whether a secret in the known parts of ``text`` is written in the command."""
+        policy = self.ctx.classifier.policy.credentials
+        known = text if isinstance(text, str) else "".join(p for p in text.segments if isinstance(p, str))
+        return any(secret in self.ctx.source for secret in policy.secrets_in(known))
 
     def credential_header(self, name: str) -> bool:
         return self.ctx.classifier.policy.credentials.credential_header(name)

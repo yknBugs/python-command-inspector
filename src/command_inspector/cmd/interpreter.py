@@ -358,22 +358,25 @@ class CmdInterpreter:
         current = state
         outcome = Outcome.of(state, state.status)
         stdin = io.stdin
-        for index, command in enumerate(node.commands):
-            last = index == len(node.commands) - 1
-            buffer = None if last else self.ctx.new_id()
-            sink = io.with_stdin(stdin) if last else io.with_stdin(stdin).with_fd(1, BufferSink(buffer))
-            outcome = self.run(command, current, sink)
-            jumps.extend(j for j in outcome.jumps if j.kind is not JumpKind.EXIT)
-            after = outcome.after(current, self.ctx.limits)
-            if after is None:
-                return Outcome.unreachable(tuple(jumps))
-            if not last:
-                # What the left side prints is the right side's input.
-                ends = list(outcome.states())
-                data = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits)
-                stdin = Stdin(data, self.ctx.new_id())
-                current = replace(after, vars=state.vars, cwd=state.cwd,
-                                  buffers={k: v for k, v in after.buffers.items() if k != buffer})
+        with self.ctx.pipeline() as next_command:
+            for index, command in enumerate(node.commands):
+                last = index == len(node.commands) - 1
+                if index:
+                    next_command()
+                buffer = None if last else self.ctx.new_id()
+                sink = io.with_stdin(stdin) if last else io.with_stdin(stdin).with_fd(1, BufferSink(buffer))
+                outcome = self.run(command, current, sink)
+                jumps.extend(j for j in outcome.jumps if j.kind is not JumpKind.EXIT)
+                after = outcome.after(current, self.ctx.limits)
+                if after is None:
+                    return Outcome.unreachable(tuple(jumps))
+                if not last:
+                    # What the left side prints is the right side's input.
+                    ends = list(outcome.states())
+                    data = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits)
+                    stdin = Stdin(data, self.ctx.new_id())
+                    current = replace(after, vars=state.vars, cwd=state.cwd,
+                                      buffers={k: v for k, v in after.buffers.items() if k != buffer})
         return Outcome(outcome.ok, outcome.fail, tuple(jumps)).map(lambda s: replace(s, vars=state.vars, cwd=state.cwd))
 
     def _close_redirects(self, outcome: Outcome, files: list[OpenFile]) -> Outcome:
@@ -387,7 +390,8 @@ class CmdInterpreter:
                 if ends else EMPTY_VALUE
             action = Action.APPEND if opened.append else Action.WRITE
             effect = Effect(action, opened.target, content, reach=opened.reach, span=opened.span,
-                            before=opened.before, original=opened.original)
+                            before=opened.before, original=opened.original, read_before=opened.read_before)
+            effect = self.ctx.redirected(effect, ends[0] if ends else None)
             self.ctx.effects.append(effect)
 
             def apply(state: State, opened: OpenFile = opened, action: Action = action) -> State:
@@ -435,7 +439,8 @@ class CmdInterpreter:
                 path = target.path if isinstance(target.path, FsPath) else None
                 files.append(OpenFile(buffer, target, path, append, state.reach, redirect.span,
                                       self.ctx.observe(state, target),
-                                      None if append else self.ctx.original(state, target)))
+                                      None if append else self.ctx.original(state, target),
+                                      read_before=self.ctx.was_read(target)))
                 if not append and path is not None and path.key() is not None:
                     state = replace(state, files=state.files.record(path, FileFact(FileKind.FILE, EMPTY_VALUE),
                                                                      self.ctx.limits))
@@ -752,6 +757,7 @@ class CmdInterpreter:
         def body(operands, switches, unknown, state):
             if not operands:
                 return self._incomplete(state, io, "type", span)
+            tags: frozenset = frozenset()
             for text in operands:
                 matches: list[Text] | None = [text]
                 if text.has_glob:
@@ -759,10 +765,12 @@ class CmdInterpreter:
                     search, matches = self.ctx.search(text, state)
                     state = self.ctx.emit(state, search, command="type", span=span)
                 for match in [text] if matches is None else matches:
-                    state = self.ctx.emit(state, Effect(Action.READ, self.ctx.file_target(match, state)),
-                                          command="type", span=span)
+                    target = self.ctx.file_target(match, state)
+                    if isinstance(getattr(target, "path", None), FsPath):
+                        tags |= self.ctx.file_tags(target.path, state)  # type: ignore[union-attr]
+                    state = self.ctx.emit(state, Effect(Action.READ, target), command="type", span=span)
             # One file prints its content as it is; several print their names too.
-            output: Value = Value.opaque(TextKind.ANY, "file content")
+            output: Value = Value.opaque(TextKind.ANY, "file content", tags=tags)
             if len(operands) == 1 and not operands[0].has_glob:
                 path = getattr(self.ctx.file_target(operands[0], state), "path", None)
                 content = self.ctx.fs(state).read(path) if isinstance(path, FsPath) else None
@@ -791,12 +799,17 @@ class CmdInterpreter:
                 return self._incomplete(state, io, name, span)
             sources = operands[:-1] if len(operands) > 1 else operands
             destination = operands[-1] if len(operands) > 1 else Text.literal(".")
+            tags: frozenset = frozenset()
             for text in sources:
                 for part in (text.split("+") or [text]):
-                    effect = Effect(Action.DELETE, self.ctx.file_target(part, state), recursive=True) if move \
-                        else Effect(Action.READ, self.ctx.file_target(part, state))
+                    target = self.ctx.file_target(part, state)
+                    if not move and isinstance(getattr(target, "path", None), FsPath):
+                        # The copy holds what the source holds (copy .env b.txt); a move only renames.
+                        tags |= self.ctx.file_tags(target.path, state)  # type: ignore[union-attr]
+                    effect = Effect(Action.DELETE, target, recursive=True) if move else Effect(Action.READ, target)
                     state = self.ctx.emit(state, effect, command=name, span=span)
-            state = self.ctx.emit(state, Effect(Action.WRITE, self.ctx.file_target(destination, state)),
+            content = Value.opaque(TextKind.ANY, f"what {name} wrote", tags=tags) if tags else None
+            state = self.ctx.emit(state, Effect(Action.WRITE, self.ctx.file_target(destination, state), content),
                                   command=name, span=span)
             return Outcome.of(state, Status.UNKNOWN)
         return self._each_run(tail, state, io, span, name, pattern=True, body=body)
@@ -1168,9 +1181,12 @@ class CmdInterpreter:
         state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(base, path, script, args, written=written,
                                                                          dynamic=dynamic, site_certain=site_certain)),
                               command=base, span=span)
+        stdin = io.stdin.content if io.stdin.source != 0 else None
+        # A shell reading its input runs it as code: curl URL | cmd.
         state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE if script else UnknownReason.UNMODELED_COMMAND,
-                                 base, span, command=base)
-        state = self.ctx.write_output(state, io.stdout, opaque_output(base), command=base, span=span)
+                                 base, span, command=base, code=stdin if shell else None)
+        tags = self.ctx.inherited(state, stdin, args)
+        state = self.ctx.write_output(state, io.stdout, opaque_output(base).tagged(tags), command=base, span=span)
         return Outcome.of(state, Status.UNKNOWN)
 
 
@@ -1186,7 +1202,7 @@ class CmdInterpreter:
         assert cwd is not None
         call = Invocation(lowered, args, io.stdin.content, cwd, state.environment(), self.ctx.fs(state),
                           _PathTools(self.ctx, state), self.ctx.limits, piped=io.stdin.source != 0)
-        result = run_model(model, call)
+        result = self.ctx.taint_result(call, run_model(model, call), state)
         for effect in result.effects:
             state = self.ctx.emit(state, effect, command=lowered, span=span)
         state = run_handed_code(self.ctx, self.nested, result.runs, state, lowered, span)

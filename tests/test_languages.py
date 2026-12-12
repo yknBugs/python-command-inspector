@@ -98,8 +98,47 @@ def test_a_file_runs_from_its_own_folder_unless_told():
     assert deleted == ["/w/a"]
 
 
+@pytest.mark.parametrize("keyword, name, canonical", [
+    ("shell", "powershell", "pwsh"), ("shell", "PowerShell", "pwsh"), ("shell", "powershell.exe", "pwsh"),
+    ("language", "pwsh.exe", "pwsh"), ("shell", "sh", "bash"), ("shell", "zsh", "bash"), ("shell", "dash", "bash"),
+    ("shell", "Bash", "bash"), ("language", "python3", "python"), ("language", "python3.12", "python"),
+    ("language", "py", "python"), ("language", "node", "javascript"), ("language", "nodejs", "javascript"),
+    ("language", "js", "javascript"), ("shell", "python3", "python"), ("language", "SQL", "sql"),
+])
+def test_a_language_by_any_name_it_goes_by(keyword, name, canonical):
+    command = {"bash": "rm -rf /etc", "pwsh": "Remove-Item /etc -Recurse", "python": "import shutil\nshutil.rmtree('/etc')",
+               "javascript": "require('fs').rmSync('/etc', {recursive: true})", "sql": "DROP TABLE users;"}[canonical]
+    if canonical == "javascript" and not javascript.available() or canonical == "sql" and not sql.available():
+        pytest.skip("the extra is not installed")
+    a = analyzer()
+    assert a.analyze(command, "/w", **{keyword: name}) == a.analyze(command, "/w", language=canonical)
+
+
+def test_the_cmd_name_and_the_default_shell():
+    from command_inspector import AnalyzerConfig
+    from command_inspector.core.paths import PathStyle
+    windows = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    assert windows.analyze("rd /s /q C:\\Windows", "C:\\w", shell="cmd.exe") == \
+        windows.analyze("rd /s /q C:\\Windows", "C:\\w", shell="cmd")
+    assert AnalyzerConfig(shell="PowerShell").shell == "pwsh"
+    assert AnalyzerConfig.from_mapping({"shell": "sh"}).shell == "bash"
+    # Both names given: they agree when they name the same language.
+    assert analyzer().analyze("ls", "/w", shell="powershell", language="pwsh")["num_findings"] == 0
+
+
+@pytest.mark.parametrize("shell", ["python3", "ruby", "fish"])
+def test_the_default_shell_is_a_shell(shell):
+    from command_inspector import AnalyzerConfig
+    from command_inspector.config import ConfigurationError
+    with pytest.raises(ConfigurationError, match="unsupported shell"):
+        AnalyzerConfig(shell=shell)
+
+
 @pytest.mark.parametrize("call, message", [
     (lambda a: a.analyze("x", "/w", language="ruby"), "unsupported language"),
+    (lambda a: a.analyze("x", "/w", shell="fish"), "unsupported shell"),
+    (lambda a: a.analyze("x", "/w", language=3), "unsupported language"),
+    (lambda a: a.analyze("x", "/w", shell="python3", language="node"), "disagree"),
     (lambda a: a.analyze("x", "/w", shell="bash", language="python"), "disagree"),
     (lambda a: a.analyze("x", "/w", language="python", dialect="mysql"), "dialect"),
     (lambda a: a.analyze_file("/w/nope.py"), "no such file"),

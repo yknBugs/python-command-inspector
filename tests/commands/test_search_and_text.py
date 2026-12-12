@@ -5,6 +5,7 @@ import pytest
 
 from command_inspector import Analyzer, Effort, MemoryEvidence
 from command_inspector.core.effects import Action, Reach
+from command_inspector.core.targets import CredentialTarget
 
 FILES = {"/w/a.txt": "b\na\na\n", "/etc/hosts": "127.0.0.1 localhost\n", "/w/sums": "abc123  /etc/shadow\nabc  a.txt\n",
          "/w/edit.sed": "1e rm -rf /etc\n", "/w/plain.sed": "s/a/b/\n"}
@@ -37,17 +38,17 @@ def test_no_finding(line):
 
 
 @pytest.mark.parametrize("line, expected", [
-    ("diff -r /etc x", ["file.read.outside-workspace"]),
+    ("diff -r /etc x", ["credentials.read", "file.read.outside-workspace"]),   # /etc holds credential files
     ("diff a.txt /etc/hosts", ["file.read.outside-workspace"]),
     ("sort -o /etc/x a.txt", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("uniq a.txt /etc/out", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("stat /etc/passwd", ["file.list.outside-workspace"]),
     ("file /etc/passwd", ["file.read.outside-workspace"]),
     ("file -s /dev/sda", ["system.drive-read"]),
-    ("sha256sum -c sums", ["file.read.outside-workspace"]),       # it reads the files the list names
-    ("sed -i s/a/b/ a.txt", ["file.write.overwrite"]),
+    ("sha256sum -c sums", ["credentials.read", "file.read.outside-workspace"]),  # it reads /etc/shadow
+    ("sed -i s/a/b/ a.txt", []),                         # read before it is written back
     ("sed -i s/a/b/ /etc/hosts", ["file.read.outside-workspace", "file.write.outside-workspace",
-                                  "file.write.overwrite", "file.write.sensitive"]),
+                                  "file.write.sensitive"]),
     ("sed 's/a/b/w /etc/out' a.txt", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("sed 'w /etc/out' a.txt", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("sed 'r /etc/passwd' a.txt", ["file.read.outside-workspace"]),
@@ -59,7 +60,8 @@ def test_file_effects(line, expected):
 
 
 def test_checksum_list_reads_each_file():
-    reads = sorted(e.target.describe() for e in effects("sha256sum -c sums", Action.READ))
+    reads = sorted(e.target.describe() for e in effects("sha256sum -c sums", Action.READ)
+                   if not isinstance(e.target, CredentialTarget))
     assert reads == ["/etc/shadow", "/w/a.txt", "/w/sums"]
 
 
@@ -230,7 +232,7 @@ def test_text_tools_print_unresolved_text(line):
     ("od -c /etc/shadow", "file.read.outside-workspace"), ("base64 .env", "credentials.read"),
     ("jq . .env", "credentials.read"), ("shuf -o /etc/x a.txt", "file.write.sensitive"),
     ("xxd -r a.txt /etc/x", "file.write.sensitive"), ("yq -i '.a = 1' /etc/x.yml", "file.write.sensitive"),
-    ("perl -pi -e 's/a/b/' a.txt", "file.write.overwrite"), ("tree /etc", "file.list.outside-workspace"),
+    ("perl -pi -e 's/a/b/' /etc/x", "file.write.sensitive"), ("tree /etc", "file.list.outside-workspace"),
     ("ag foo /etc", "file.search.outside-workspace"), ("dmesg", "system.read"), ("getent passwd root", "system.read"),
     ("tr", "execution.broken"), ("tr --bogus a b", "execution.unknown-option"),
     ("getconf PAGESIZE", "system.read"), ("getconf -a", "system.read"), ("getconf PATH_MAX /", "system.read"),

@@ -17,9 +17,15 @@ earlier part of the same command changed is not judged:
 
 * ``file.delete.missing``: the deleted target does not exist.
 * ``file.write.overwrite``: a write that would create a missing file
-  replaces an existing one whole (``Effect.clobbers``). Appends, patches and
-  writes that refuse an existing file are not reported. An earlier check in
-  the same command (``[ -e f ] || ...``) does not prevent it.
+  replaces an existing one whole (``Effect.clobbers``), and the same command
+  did not read that file before the write took hold (``Effect.read_before``):
+  its content was not seen. A possible read counts (``[ -n "$X" ] && cat f;
+  cp g f``), and so does a folder read whole (``cp -r . b``) or an in-place
+  edit (``sed -i``). A read after the write does not: ``cat f > f`` empties f
+  before cat runs, and the commands of one pipeline run at once (``cat f |
+  sort > f``). Appends, patches and writes that refuse an existing file are
+  not reported. A listing or a check (``ls f``, ``[ -e f ]``) does not count
+  as a read.
 
 A path is judged only by what is certain for every value it can take. A
 safe unknown piece (a digest, a generated name) is judged by the folder it
@@ -121,7 +127,8 @@ def _state_verdicts(effect: Effect) -> list[_Verdict]:
     answer, for a path the command had not changed yet."""
     if effect.action is Action.DELETE and effect.original is FileKind.MISSING:
         return [_Verdict("file.delete.missing", (), False)]
-    if effect.action is Action.WRITE and effect.clobbers and effect.original is FileKind.FILE:
+    if effect.action is Action.WRITE and effect.clobbers and effect.original is FileKind.FILE \
+            and not effect.read_before:
         return [_Verdict("file.write.overwrite", (), False)]
     return []
 

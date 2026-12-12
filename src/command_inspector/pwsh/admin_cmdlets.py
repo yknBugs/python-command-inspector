@@ -97,7 +97,8 @@ def _install(call: Call) -> Result:
     names = _names(call, "Name")
     if not names:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Name.")
-    return Result([_change("package-install", "PowerShell module" if "module" in call.name.casefold()
+    kind = "package-uninstall" if call.name.casefold().startswith("uninstall-") else "package-install"
+    return Result([_change(kind, "PowerShell module" if "module" in call.name.casefold()
                            else "package", n) for n in names], status=Status.UNKNOWN)
 
 
@@ -200,6 +201,10 @@ _INSTALL = (Param("Name"), Param("RequiredVersion"), Param("MinimumVersion"), Pa
             Param("AcceptLicense", True), Param("Credential"), Param("Proxy"), Param("ProxyCredential"),
             Param("InputObject"), Param("PassThru", True), Param("NoClobber", True), Param("SkipDependencies", True),
             Param("Destination"))
+_UNINSTALL = (Param("Name"), Param("RequiredVersion"), Param("MinimumVersion"), Param("MaximumVersion"),
+              Param("AllVersions", True), Param("ProviderName"), Param("Scope"), Param("Force", True),
+              Param("AllowPrerelease", True), Param("InputObject"), Param("SkipDependencyCheck", True),
+              Param("PassThru", True))
 _ITEM_PATH = (Param("Path"), Param("LiteralPath", aliases=("PSPath", "LP")), Param("Filter"), Param("Include"),
               Param("Exclude"), Param("Credential"))
 _PROPERTY = (Param("Name", aliases=("PSProperty",)), Param("Value"), Param("PropertyType", aliases=("Type",)),
@@ -257,6 +262,8 @@ ADMIN_CMDLETS: tuple[Cmdlet, ...] = (
            run=_install),
     _named("Install-Package", *_INSTALL, positional=("Name",), pipeline="InputObject", should_process=True,
            run=_install),
+    *(_named(n, *_UNINSTALL, positional=("Name",), pipeline="InputObject", should_process=True, run=_install)
+      for n in ("Uninstall-Module", "Uninstall-Package")),
     _named("Get-Item", *_ITEM_PATH, Param("Force", True), Param("Stream"), positional=("Path",), aliases=("gi",),
            pipeline="Path", run=registry_aware(_get_item, change=False)),
     *(_named(n, *_ITEM_PATH, *_PROPERTY, positional=("Path", "Name"), pipeline="Path",

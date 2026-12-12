@@ -8,19 +8,20 @@ kind ``container`` (container.change). Pushing (push, stack deploy, build
 --push or a registry output) uploads: network.upload. New in v2: ``docker cp``
 reads or writes the host side, ``save``/``export -o FILE`` write FILE,
 ``load -i FILE`` and ``import FILE`` read it, ``login -p PASS`` exposes a
-password. What runs inside a container is not analyzed: it is the
-container's filesystem, not the host's. An unknown option or subcommand is
+password. What ``exec`` and ``run IMAGE CMD`` run in the container is
+analyzed there (``CodeRun.remote``, see commands/remote.py): the container's
+filesystem, not the host's. An unknown option or subcommand is
 execution.unknown-option.
 """
 from __future__ import annotations
 
-from ..core.effects import Action, Effect
+from ..core.effects import Action, Effect, Remote
 from ..core.paths import PathStyle
 from ..core.state import Status
 from ..core.targets import CredentialTarget, SystemTarget
 from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
-from .base import CommandResult, Invocation, information, unmodeled_options
+from .base import CommandResult, Invocation, argv_run, information, unmodeled_options
 from .network import _Request
 from ..core.network import url
 
@@ -299,7 +300,24 @@ class Docker:
             result.append(Effect(Action.READ, call.paths.target(operands[0].text)))
         if command == "login" and ("-p" in bound or "--password" in bound):
             result.append(Effect(Action.AUTHENTICATE, CredentialTarget(call.name, "argument", True)))
-        return _result(call, result)
+        done = _result(call, result)
+        if command in ("run", "exec") and operands:
+            # What runs in the container: another machine (remote: true), as an argument vector.
+            inner = list(args[cursor + 1:])
+            entrypoint = bound.get("--entrypoint")
+            if entrypoint is not None and command == "run":
+                inner.insert(0, entrypoint)
+            if inner:
+                env = []
+                for name in ("-e", "--env"):
+                    value = bound.get(name)
+                    if value is not None and value.known is not None and "=" in value.known:
+                        key, _, text = value.known.partition("=")
+                        env.append((key, Value.literal(text)))
+                workdir = bound.get("-w") or bound.get("--workdir")
+                done.then = argv_run(tuple(inner), env=tuple(env), remote=Remote("container", operands[0].describe()),
+                                     directory=workdir.text if workdir is not None else None)
+        return done
 
 
 class WindowsDocker(Docker):

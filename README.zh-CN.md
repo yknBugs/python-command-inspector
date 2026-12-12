@@ -70,10 +70,12 @@
 | 破坏性文件操作 | `rm -rf /`、`Remove-Item -Recurse -Force C:\`、`shutil.rmtree`、`rd /s /q` |
 | 写入与重定向 | `Set-Content`、`> file`、`sed -i`、`chmod`、`chown`、`setfacl`、`attrib` |
 | 执行与提权 | `sudo`、`su`、`Start-Process -Verb RunAs`、解释器和脚本调用 |
+| 远端执行 | `ssh HOST CMD`、`docker exec C CMD`、`adb shell CMD`、`rish`；以及 `curl … \| bash` 运行的下载内容 |
+| Android | `pm` 安装/卸载/清除、`settings put/delete`、`appops set`、权限与安全设置 |
 | 网络与数据传输 | `curl`、`wget`、`Invoke-WebRequest`、`scp`、`rsync`、克隆、上传 |
 | 凭据 | `--password`、`Authorization:` 头、URL userinfo、凭据形态的字面量 |
 | Git 与 GitHub | force-push、改写历史、敏感配置项、`gh` 的远端与认证操作 |
-| 软件包、服务、磁盘、电源 | 安装、`systemctl`、注册表、原始设备、关机/重启 |
+| 软件包、服务、磁盘、电源 | 安装与卸载、`systemctl`、注册表、原始设备、关机/重启 |
 | SQL | 不连接数据库的前提下判断 DDL/DML 的影响范围 |
 | 内容 | 从文件读到的提示注入文本、混淆载荷、被写入的脚本 |
 | 环境 | 变量被修改或持久化、调用方变量被打印到终端 |
@@ -86,7 +88,8 @@
 
 - `effects`：按到达顺序排列的 `Effect`。每个 effect 是一个 `Action`（`read`、`write`、
   `delete`、`execute`、`send`、`database` 等）、一个目标，以及和它相关的信息：是否递归、
-  是否强制、是必然发生还是只 `possible`、由哪条命令产生、证据显示目标在命令执行前是什么。
+  是否强制、是必然发生还是只 `possible`、由哪条命令产生、是否运行在另一台机器上（`remote`），
+  以及证据显示目标在命令执行前是什么。
 - `diagnostics`：解析器拒绝的语法，或模型不支持的写法。诊断是分析器在说“这一段我没能检查”，
   绝不会悄悄当成通过。
 - `status`：命令的退出状态；能确定时是 `success` 或 `failure`，否则是 `unknown`。
@@ -117,9 +120,21 @@ effect 会带着取值走：变量、`$VAR`、PowerShell 插值、数组、命�
 ### 脚本与被写入的内容
 
 命令写入脚本时（`cat > a.sh <<'EOF' …`、`Set-Content x.ps1 …`），这段脚本也会按“如果运行”
-被分析，相关发现带 `script: true`；脚本本身无法解析则是
+被分析，相关发现带 `script: true` 和 `script_path`；脚本本身无法解析则是
 `content.written-source-syntax-error`。直接交给解释器执行的代码会同样分析；读不到内容的
 代码是 `execution.code-unavailable` 发现，而不是默认它无害。
+
+### 远端机器与 Android
+
+`ssh HOST CMD`、`adb shell CMD` 和 `docker exec CONTAINER CMD` 会在别处运行代码。这段代码被
+当作那台机器上的一个新进程分析，没有工作区、也没有文件系统证据：所以路径都算在工作区外，
+也不能断言某个文件不存在。相关发现带 `remote_run: true`、`remote_kind`（`ssh`、`container`、
+`android`）和 `remote_target`（主机、容器、镜像或设备序列号），报告不会让人误以为影响发生在
+本机。
+
+Android 的 `pm`、`settings` 和 `appops` 服务会被直接建模。安装、卸载、清除或禁用应用，授予
+或撤销权限，修改设置，都是 `android.*` 发现；一个被修改的设置属于普通设置、安全保护还是
+权限，由策略里的 Android 列表决定。`adb shell` 会在设备上执行它们，并带上上面的远端标记。
 
 ### 有界的工作目录
 
@@ -192,7 +207,7 @@ wire = analyzer.analyze_json("git push --force origin main", "/work/project", sh
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.0.0', 'rule_catalog_version': '2.28.2',
+{'schema_version': '2.0', 'analyzer_version': '2.6.1', 'rule_catalog_version': '2.33.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -236,6 +251,21 @@ analyzer.analyze_report("DROP TABLE users", "/work", language="sql", dialect="po
 SQL，取 `sqlglot` 的方言名（`postgres`、`mysql`、`sqlite`、`tsql` 等）；`dialect=None`
 使用通用方言。
 
+`language` 和 `shell` 也接受这些程序常见的别名：`sh`、`zsh`、`ksh`、`dash` 按 bash，`powershell`
+按 pwsh，`python3`（任意版本）和 `py` 按 python，`node`、`nodejs`、`js` 按 javascript。大小写
+不敏感，Windows 的 `.exe` 后缀也会忽略。
+
+### 远端命令
+
+```python
+analyzer = Analyzer()
+report = analyzer.analyze_report("ssh prod rm -rf /srv", "/work", shell="bash")
+print([(f.rule, f.data.get("remote_target")) for f in report.findings])
+```
+
+`ssh`、`adb shell`、`docker exec` 之后的代码按“在那台机器上运行”判断，而不是按本机；报告用
+`remote_run` 和目标机器标记它。
+
 ### 降低文件系统检查力度
 
 ```python
@@ -252,8 +282,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.0.0",
-  "rule_catalog_version": "2.28.2",
+  "analyzer_version": "2.6.1",
+  "rule_catalog_version": "2.33.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -279,11 +309,15 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 
 - 只有存在发现时才有 `level`，它是所有发现中的最高等级。
 - `type` 是规则家族（`file`、`execution`、`network`、`git` 等）。
-- `data` 是规则相关的具体事实：目标、目的地、选项、无法确定的名字、影响是否只是可能发生
-  等。它的键是给人读的，不单独构成稳定 schema。
+- `data` 是规则相关的具体事实：目标、目的地、选项、无法确定的名字、影响是否只是可能发生，
+  以及远端代码在哪里运行（`remote_run`、`remote_kind`、`remote_target`）。它的键是给人读的，
+  不单独构成稳定 schema。
+- 只有某条规则达到单规则报告上限（`Limits.findings_per_rule`）时才有 `omitted_findings`。
+  它把每条这样的规则映射到被略过的发现数，避免把有上限的列表当成完整列表。
 - `evidence` 记录本地检查提供了什么，包括不可用或被截断的证据，让低置信度的结果保持可见。
-- 发现里的凭据形态的值会替换为 `<redacted>`；URL userinfo 和查询串也会同样处理。脱敏是
-  纵深防御，不是保证：路径和命令文本本身仍可能是敏感的。
+- 每条发现的 `title`、`detail`、`data` 和 `evidence` 都会经过脱敏：策略凭据模式匹配到的
+  秘密，以及命令写入或从文件读到的秘密，都会变成 `<redacted>`；URL userinfo 和查询串也会
+  同样处理。脱敏是纵深防御，不是保证：路径和命令文本本身仍可能是敏感的。
 
 ## 发现等级与规则家族
 
@@ -297,16 +331,17 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 等级按规则固定；少数规则会随上下文给出不同等级。它表达的是审查优先级，不是 CVSS 式的
 漏洞严重度。
 
-规则目录分为十二个家族：
+规则目录分为十三个家族：
 
 | 家族 | 覆盖内容 |
 | --- | --- |
 | `file` | 读、列目录、搜索、写入、删除的触达；敏感与关键路径；无法确定的目标；覆盖已有文件 |
 | `syntax` | 按原样无法运行的命令文本，例如失败的赋值 |
-| `execution` | 命令能否解析、未知命令与选项、预算、可疑命令名、解释器与脚本 |
-| `system` | 进程、电源、磁盘、系统设置、服务、注册表、安全策略、账户、软件包、提权 |
+| `execution` | 命令能否解析、未知命令与选项、预算、可疑命令名、解释器、脚本、运行的下载代码 |
+| `system` | 进程、电源、磁盘、系统设置、服务、注册表、安全策略、账户、软件包安装与卸载、提权 |
 | `sql` | 行、schema、权限、身份变更；`TRUNCATE`、`DROP`；无法检查的 SQL |
 | `container` | Docker 与容器变更 |
+| `android` | 应用安装/卸载/清除/禁用、权限与 app ops、设置与安全设置 |
 | `credentials` | 凭据暴露、读取、写入、发送，或打印调用方环境变量 |
 | `environment` | 变量被修改或持久化 |
 | `content` | 读到的内容里的提示注入；无法解析的脚本 |
@@ -354,6 +389,7 @@ disabled = ["git.repo.push", "file.list.*"]
 [limits]
 file_bytes = 262144
 possible_values = 8
+findings_per_rule = 128
 ```
 
 ```python
@@ -377,17 +413,19 @@ extend_silent = [["npm", "test"]]
 ```
 
 分析器用来分类目标的一切都在策略里：设备名、受保护与敏感路径、凭据正则与请求头、可信命令、
-网络白名单、Git 配置键、提示注入模式。未知的节和键会被拒绝，写错不会静默失效。
+网络白名单、Git 配置键、Android 权限/安全设置、提示注入模式。未知的节和键会被拒绝，写错不会
+静默失效。
 
-`AnalyzerConfig(shell=...)` 接受 `bash`、`pwsh` 或 `cmd`；调用时没有传 `language=` 或
-`shell=` 就用它。
+`AnalyzerConfig(shell=...)` 接受 `bash`、`pwsh` 或 `cmd`，也接受常见别名（`sh`、
+`powershell` 等）。调用时没有传 `language=` 或 `shell=` 就用它。
 
 ### 预算
 
 所有预算都在一个 `Limits` 记录里：源码字节数与语法树节点数、嵌套深度、控制流步数、循环
 次数、每个变量保留的候选值数、每次分析的 effect 数、单文件与总读取字节数、目录项数、
-通配符匹配数、不同证据路径数。可以在 `[limits]` 表中修改；非法值会报错。碰到预算会变成
-一条覆盖类发现，而不是悄悄截断。
+通配符匹配数、不同证据路径数。`findings_per_rule` 限制一条规则最多报告多少条发现；超出的
+部分计入 `Report.omitted`，在 JSON 里表现为 `omitted_findings`。可以在 `[limits]` 表中修改；
+非法值会报错。碰到预算会变成一条覆盖类发现，而不是悄悄截断。
 
 ## 文件系统证据与检查力度
 
@@ -417,7 +455,9 @@ no_disk = Analyzer(evidence=DisabledEvidence())
 | `Effort.NONE` | 不调用证据源 |
 
 检查力度不影响解析：命令始终会被完整解析和跟踪。依赖不可用证据的 effect 仍会保留发现，
-并在 `data` 和 `evidence` 中标记不确定性，而不是降级成“干净”。
+并在 `data` 和 `evidence` 中标记不确定性，而不是降级成“干净”。在另一台机器上运行的代码
+（`ssh`、`adb shell`、`docker exec`）完全不使用证据：它的路径都算在本工作区之外，本地文件
+事实也不适用于它。
 
 ## API 速查
 
@@ -433,9 +473,9 @@ no_disk = Analyzer(evidence=DisabledEvidence())
 | `analyzer.analyze_file(path, **options)` | `dict` |
 | `command_inspector.catalog()` | `{"rule_catalog_version": str, "rules": [...]}` |
 
-`Report` 提供 `findings`、`level`、`num_findings` 和 `to_dict()`。`Trace` 提供 `effects`、
-`diagnostics`、`status`、`describe()` 和 `to_dict()`。`Finding` 提供 `rule`、`level`、
-`type`、`title`、`detail`、`data` 和 `evidence`。
+`Report` 提供 `findings`、`level`、`num_findings`、`omitted` 和 `to_dict()`。`Trace` 提供
+`effects`、`diagnostics`、`status`、`describe()` 和 `to_dict()`。`Finding` 提供 `rule`、
+`level`、`type`、`title`、`detail`、`data` 和 `evidence`。
 
 `InputError`（`ValueError` 的子类）在输入无法分析时抛出：不支持的语言、相对 `cwd`、
 非绝对文件路径，或包含 NUL 字符的命令。`ConfigurationError` 和 `PolicyError` 报告配置问题。
@@ -470,6 +510,15 @@ no_disk = Analyzer(evidence=DisabledEvidence())
 - SQL 只做语法级分析：数据库状态、过程体、动态 SQL 和客户端 include 不检查。
 - 运行期输出只识别少数可证明有界的形状（格式化时间戳、摘要、数字计数器）。其余保持
   unresolved；受约束的范围是所在目录，不是编造出来的文件名。
+- 发往另一台机器的代码在没有证据、没有工作区的情况下分析，按那边的一个新 POSIX 进程处理。
+  那台机器上已经有什么、它的 shell 会怎么处理结果，都不在模型内；发送前读不到的代码是
+  `execution.code-unavailable`。
+- 运行下载的代码（`curl URL | bash`、`bash <(curl URL)`）会被报告，但内容在执行前不会被检查：
+  这一点本身就是结论。
+- Android 只建模 `pm`、`settings`、`appops` 文档化的形式。无法识别的子命令保持 unresolved，
+  也不会查询设备的当前状态。
+- 每条规则在报告里最多保留 `Limits.findings_per_rule` 条发现（默认 256），其余计入
+  `omitted_findings`，不会悄悄消失。
 - CMD 的 `CALL` 重解析和 `cmd /v:on` 不支持。
 - Windows 命令和路径模型是保守的，不能替代在真实 Windows 主机上的测试。
 
@@ -515,7 +564,8 @@ tests/                   # 离线 pytest 套件
   用 `ast` 解析，得到的语法树不会运行。
 - **不联网。** URL 只作为文本解析，不会建立连接。
 - **证据只读。** 本地证据只做 stat、读取和列目录，从不写入、重命名或删除。
-- **脱敏是纵深防御。** 凭据形态的值和 URL userinfo 会替换为 `<redacted>`，但报告的其余部分
-  仍可能包含敏感路径或命令文本。分析生产命令时，把报告当作机密信息处理。
+- **脱敏是纵深防御。** 每条发现的 title、detail、data 和 evidence 都会经过脱敏：凭据模式
+  匹配到的秘密，以及命令写入或从文件读到的秘密，都会替换为 `<redacted>`。报告的其余部分仍
+  可能包含敏感路径或命令文本；分析生产命令时，把报告当作机密信息处理。
 - **不可信输入是数据。** 解析受源码大小、语法树大小和嵌套深度限制；恶意或畸形的命令会降级
   为覆盖类发现，而不是被执行。

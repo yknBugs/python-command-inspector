@@ -31,7 +31,9 @@ class Limits:
     glob_matches: int = 1024        # paths one pattern may expand to
     file_changes: int = 1024        # file changes tracked before anything may have changed
     effects: int = 4096             # effects recorded per analysis
-    arguments: int = 4096           # arguments one modeled command is analyzed with
+    arguments: int = 512            # arguments one modeled command is analyzed with
+    # Report
+    findings_per_rule: int = 256    # findings one rule reports; the rest are counted (omitted_findings)
 
     def __post_init__(self) -> None:
         for item in fields(self):

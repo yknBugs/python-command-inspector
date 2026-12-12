@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol, TypeVar
 
-from ..core.effects import Action, Effect
+from ..core.effects import Action, Effect, Remote
 from ..core.limits import Limits
 from ..core.paths import PathStyle, ResolvedPath
 from ..core.state import FsView, Status
@@ -48,6 +48,13 @@ class Invocation:
     paths: PathTools
     limits: Limits
     piped: bool = False             # standard input comes from a pipe or redirection, not the caller
+    # Whether the model read its input: only then does the input's content reach its output.
+    stdin_read: list = field(default_factory=list, compare=False, repr=False)
+
+    def __getattribute__(self, name: str):  # type: ignore[no-untyped-def]
+        if name == "stdin":
+            object.__getattribute__(self, "stdin_read").append(True)
+        return object.__getattribute__(self, name)
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,10 @@ class CodeRun:
     language: str | None = None                  # "bash" or "cmd"; None: the system shell
     positional: tuple[Value, ...] = ()           # $1... of bash code
     env: tuple[tuple[str, Value], ...] = ()      # variables set for the code only
+    # Another machine runs it (ssh, docker exec, adb shell): a fresh POSIX
+    # process there, with no evidence, whose changes do not reach this one.
+    remote: Remote | None = None
+    directory: Text | None = None                # its working directory there, when given
 
 
 # Bash code that runs its arguments as a program: "$@" with positional = argv.
@@ -70,10 +81,12 @@ ARGV = '"$@"'
 
 
 def argv_run(args: tuple[Arg, ...], *, stdin: Value | None = None, env: tuple[tuple[str, Value], ...] = (),
-             directory: Text | None = None) -> CodeRun:
+             directory: Text | None = None, remote: Remote | None = None) -> CodeRun:
     """A program run with these arguments (``sudo rm -rf x``: ``rm -rf x``),
     not through a shell, optionally from another directory."""
     values = tuple(Value.opaque(TextKind.ANY, "arguments") if a.spread else Value.of(a.text) for a in args)
+    if remote is not None:
+        return CodeRun(ARGV, stdin, language="bash", positional=values, env=env, remote=remote, directory=directory)
     if directory is None:
         return CodeRun(ARGV, stdin, language="bash", positional=values, env=env)
     return CodeRun('cd -- "$1" || exit 1; shift; "$@"', stdin, language="bash",

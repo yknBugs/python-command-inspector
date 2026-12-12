@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 
 from ..core.effects import Action, Effect
 from ..core.targets import AccountTarget, CredentialTarget, ErrorOutputTarget, FileTarget
+from ..core.text import SECRET
 from .execution import _Found
 from .report import Finding
 
@@ -27,8 +28,9 @@ _SUPPRESSED = {
 def credential_write_findings(effects: Iterable[Effect], classifier, enabled: Callable[[str], bool]) -> list[Finding]:
     """credentials.write: content written to a file holds a secret by the
     policy's credentials.patterns (v1 credentials-written and, for source
-    files, hardcoded-secret). Only the parts of the content written in the
-    command are searched; the secret is never shown."""
+    files, hardcoded-secret), or may hold one: its unknown parts carry a
+    secret tag (``cat .env | base64 > b``, ``cp .env b``). The secret is
+    never shown."""
     found = _Found(enabled)
     policy = classifier.policy.credentials
     for effect in effects:
@@ -36,8 +38,9 @@ def credential_write_findings(effects: Iterable[Effect], classifier, enabled: Ca
         if effect.action not in (Action.WRITE, Action.APPEND) or not isinstance(target, FileTarget) \
                 or effect.content is None:
             continue
-        if not any(policy.secret_in("".join(s for s in text.segments if isinstance(s, str)))
-                   for text in effect.content):
+        tagged = any(tag.kind == SECRET for tag in effect.content.tags)
+        if not tagged and not any(policy.secret_in("".join(s for s in text.segments if isinstance(s, str)))
+                                  for text in effect.content):
             continue
         command = effect.command or ""
         path = target.describe()
@@ -86,6 +89,12 @@ def privilege_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]
                       f"The {secret} {target.consumer} reads from its {target.channel} is written in the command "
                       "itself: it is kept in shell history, logs and the agent's transcript.",
                       {"consumer": target.consumer, "channel": target.channel, "secret": REDACTED})
+        elif effect.action is Action.READ and isinstance(target, CredentialTarget) and target.channel == "output":
+            source = target.source or "a file"
+            found.add("credentials.read", effect, command, f"Shows a secret: {source}",
+                      f"{command} prints what may hold a secret from {source}: the output shows it.",
+                      {"consumer": target.consumer, "channel": target.channel, "values": [source],
+                       "secret": REDACTED})
         elif effect.action is Action.READ and isinstance(target, CredentialTarget):
             source = target.source or target.channel
             found.add("credentials.read", effect, command, f"Reads a secret: {source}",

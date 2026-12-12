@@ -95,6 +95,7 @@ class NetworkTarget:
     listening: bool = False
     redacted: bool = False             # the destination holds a secret: never shown as written
     counted: bool = True               # False: another rule owns the contact (git push); only credentials.send
+    site: int = 0                      # ties what it received (a downloaded tag) back to this request
 
     def describe(self) -> str:
         if self.redacted:
@@ -186,7 +187,7 @@ class SystemTarget:
     hardware, clock or hostname; ``detail`` what exactly (a sysctl key).
     ``kind`` says which rule judges a CONFIGURE: "setting" (any setting),
     "service", "registry", "security", "account", "format", "backup",
-    "wipe", "eventlog", "package-install", "package-change"."""
+    "wipe", "eventlog", "package-install", "package-uninstall", "package-change"."""
     subject: str
     detail: Text | None = None
     kind: str = "setting"
@@ -221,6 +222,48 @@ class CredentialTarget:
 
     def describe(self) -> str:
         return f"{self.consumer} {self.channel}"
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteCodeTarget:
+    """Code a program runs that may be downloaded content (``curl URL |
+    bash``, ``git clone URL d; bash d/install.sh``): ``origins``, where from."""
+    consumer: str
+    origins: tuple[str, ...]
+
+    def describe(self) -> str:
+        return f"{self.consumer} running code from {', '.join(self.origins)}"
+
+
+@dataclass(frozen=True, slots=True)
+class AndroidTarget:
+    """State Android's package, settings and app-ops services keep (``pm``,
+    ``settings``, ``appops``). ``kind`` picks the rule for a CONFIGURE:
+    "permission" (a permission or an app op; ``value`` the new state:
+    granted, revoked, default, an app-op mode), "install",
+    "uninstall", "disable", "clear" (an app's data), "security", "change"
+    (any other change), and "setting": a setting put or deleted, judged by
+    the policy's android lists (``value`` is None for a delete). A READ is
+    android.settings-read. ``name`` is the permission, op, setting, package
+    or file; ``app`` the package it is for; ``namespace`` a setting's
+    (system, secure, global); ``user`` the Android user."""
+    kind: str
+    subject: str
+    name: Text | None = None
+    app: Text | None = None
+    value: Text | None = None
+    namespace: str | None = None
+    user: Text | None = None
+
+    def describe(self) -> str:
+        text = self.subject
+        if self.namespace is not None:
+            text += f" {self.namespace}"
+        if self.name is not None:
+            text += f" {self.name.describe()}"
+        if self.app is not None:
+            text += f" for {self.app.describe()}"
+        return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,7 +431,7 @@ class SqlTarget:
 
 
 Target = (FileTarget | DeviceTarget | TerminalTarget | NetworkTarget | ProcessTarget | MachineTarget | MountTarget
-          | AccountTarget | CredentialTarget | ContentTarget | GitConfigTarget | RepoTarget | GitHubTarget | ErrorOutputTarget | SystemTarget
+          | AccountTarget | CredentialTarget | RemoteCodeTarget | AndroidTarget | ContentTarget | GitConfigTarget | RepoTarget | GitHubTarget | ErrorOutputTarget | SystemTarget
           | ProgramTarget | VariableTarget | SqlTarget | UnknownTarget)
 
 
@@ -428,6 +471,21 @@ class TargetClassifier:
         # Without a known home, a path under $HOME has the root "~" (HOME_ROOTS).
         self.home = {style: (home or {}).get(style) or HOME_ROOTS[style] for style in PathStyle}
         self._facts: dict[tuple[FsPath, bool], PathFacts] = {}
+        self._remote: TargetClassifier | None = None
+        self._no_workspace = False               # another machine: no path is or holds the workspace
+
+    def remote(self) -> TargetClassifier:
+        """The classifier for another machine's paths (``ssh HOST CMD``):
+        the workspace folder is not there, so every path is outside it
+        (user 2026-12-12), but for the policy's whitelisted paths, which count
+        as inside on any machine (/tmp). No home is known there."""
+        if self._remote is None:
+            from .paths import parse_absolute
+            nowhere = parse_absolute("/\ufffeno-workspace", PathStyle.POSIX)
+            assert nowhere is not None
+            self._remote = TargetClassifier(nowhere, self.policy)
+            self._remote._no_workspace = True
+        return self._remote
 
     def credential_file(self, path: FsPath, *, recursive: bool = False) -> bool:
         """Whether ``path`` (or, ``recursive``, something below it) may be a
@@ -470,7 +528,10 @@ class TargetClassifier:
             # critical path, like the workspace, is a folder.
             critical, critical_patterns = Match.NO, ()
             workspace = Match.NO
-        return PathFacts(target, within(target, self.workspace), whitelisted, whitelist,
+        inside = Match.NO if self._no_workspace else within(target, self.workspace)
+        if self._no_workspace:
+            workspace = Match.NO
+        return PathFacts(target, inside, whitelisted, whitelist,
                          sensitive, sensitive_patterns, critical, critical_patterns, workspace)
 
     def location(self, path: ResolvedPath) -> Location:

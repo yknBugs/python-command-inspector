@@ -688,7 +688,8 @@ def _eval(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
     code = _joined(args)
     source = code.known if code is not None else None
     if source is None:
-        state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "eval of " + (code.describe() if code else "unknown words"), span)
+        state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "eval of " + (code.describe() if code else "unknown words"), span,
+                                   command="eval", code=Value.of(code) if code is not None else None)
         return Outcome.of(state, Status.UNKNOWN)
     return interp.run_source(source, state, io, span)
 
@@ -706,7 +707,8 @@ def _source(interp, name, args, state, io, span):  # type: ignore[no-untyped-def
         return Outcome.of(state, Status.FAILURE)
     source = content.known
     if source is None or len(source) != 1:
-        state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, target.describe(), span, command=name)
+        state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, target.describe(), span, command=name,
+                                   code=content)
         return Outcome.of(state, Status.UNKNOWN)
     saved = state.positional
     if len(args) > 1:

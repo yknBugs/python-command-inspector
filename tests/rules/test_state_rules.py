@@ -61,6 +61,29 @@ def test_bash(command, expected):
 
 
 @pytest.mark.parametrize("command, expected", [
+    # A file the command read before writing it: its content was seen.
+    ("cp d/x a.txt", [(OVERWRITE, [A])]),
+    ("cat a.txt; cp d/x a.txt", []),
+    ('[ -n "$X" ] && cat a.txt; cp d/x a.txt', []),   # a possible read counts
+    ("head -1 a.txt >/dev/null; echo x > a.txt", []),
+    ("cp -r . /x/b; cp d/x a.txt", []),              # read within a folder read whole
+    ("sed -i s/a/b/ a.txt", []),                     # an in-place edit reads it first
+    ('echo "$(cat a.txt)" > a.txt', []),             # words expand before the redirection opens
+    # A read after the write does not count.
+    ("cp d/x a.txt; cat a.txt", [(OVERWRITE, [A])]),
+    ("cat a.txt > a.txt", [(OVERWRITE, [A])]),       # ">" empties a.txt before cat runs
+    ("sort a.txt > a.txt", [(OVERWRITE, [A])]),
+    ("cat a.txt | sort > a.txt", [(OVERWRITE, [A])]),  # a pipeline's commands run at once
+    ("cat a.txt | wc -l; cp d/x a.txt", []),         # the pipeline has ended
+    # Only reading counts: a listing or a check does not show the content.
+    ("ls a.txt; cp d/x a.txt", [(OVERWRITE, [A])]),
+    ("cat b.txt; cp d/x a.txt", [(OVERWRITE, [A])]),
+])
+def test_bash_read_before_overwrite(command, expected):
+    assert state_findings(command) == expected
+
+
+@pytest.mark.parametrize("command, expected", [
     ("'x' > a.txt", [(OVERWRITE, [WA])]),
     ("'x' >> a.txt", []),
     ("Set-Content a.txt x", [(OVERWRITE, [WA])]),
@@ -83,6 +106,13 @@ def test_bash(command, expected):
     ('"text" > file.txt; Remove-Item file.txt', []),
     ("New-Item n -ItemType Directory; Remove-Item n", []),
     ("Set-Location d; 'x' > f; Remove-Item C:\\w\\d\\f", []),
+    # Read before the write.
+    ("Get-Content a.txt; Copy-Item d\\x a.txt", []),
+    ("(Get-Content a.txt) | Set-Content a.txt", []),  # the expression ends first
+    ("$c = Get-Content a.txt; $c | Set-Content a.txt", []),
+    ("Get-Content a.txt | Set-Content a.txt", [(OVERWRITE, [WA])]),
+    ("Get-Content a.txt > a.txt", [(OVERWRITE, [WA])]),
+    ("Set-Content a.txt x; Get-Content a.txt", [(OVERWRITE, [WA])]),
 ])
 def test_pwsh(command, expected):
     assert state_findings(command, "pwsh") == expected
@@ -101,6 +131,9 @@ def test_pwsh(command, expected):
     ("echo text > file.txt\ndel file.txt", []),
     ("type nul > f & del F", []),                  # case-insensitive
     ("md n\\m & rd /s /q n", []),
+    ("type a.txt & copy /y d\\x a.txt", []),
+    ("type a.txt > a.txt", [(OVERWRITE, [WA])]),
+    ("type a.txt | sort > a.txt", [(OVERWRITE, [WA])]),
 ])
 def test_cmd(command, expected):
     assert state_findings(command, "cmd") == expected

@@ -20,7 +20,7 @@ from typing import Any
 from .effects import Reach
 from .evidence import Evidence, FileKind, MISSING, Stat, Unavailable
 from .paths import FsPath
-from .text import Glob, Opaque, Text, TextKind
+from .text import Glob, Opaque, Tag, Text, TextKind
 from .limits import Limits
 from .values import EMPTY_VALUE, Value
 
@@ -63,16 +63,23 @@ class FileFact:
 
     ``kind`` and ``content`` are ``None`` when unknown. ``subtree`` makes the
     fact apply to every descendant too (after ``rm -r dir`` they are missing).
+    ``tags``: what the unknown content may hold, of the path and, with
+    ``subtree``, of every file below it (a ``git clone`` is downloaded).
     """
     kind: FileKind | None
     content: Value | None = None
     subtree: bool = False
+    tags: frozenset[Tag] = frozenset()
 
     def join(self, other: FileFact, limits: Limits) -> FileFact:
         kind = self.kind if self.kind is other.kind else None
         content = (self.content.join(other.content, limits)
                    if self.content is not None and other.content is not None and kind is FileKind.FILE else None)
-        return FileFact(kind, content, self.subtree or other.subtree)
+        return FileFact(kind, content, self.subtree or other.subtree, self.all_tags | other.all_tags)
+
+    @property
+    def all_tags(self) -> frozenset[Tag]:
+        return self.tags | (self.content.tags if self.content is not None else frozenset())
 
 
 CHANGED = FileFact(None)
@@ -134,6 +141,20 @@ class Overlay:
             return CHANGED
         return CHANGED if self.unknown else None
 
+    def tags(self, path: FsPath) -> frozenset[Tag]:
+        """What a file's content may hold, by what this command wrote there:
+        to the file itself or to a tree it is in."""
+        if self.unknown:
+            return frozenset()
+        found: set[Tag] = set()
+        for key, fact in self.facts.items():
+            if not fact.all_tags:
+                continue
+            within = path.within(self.paths[key])
+            if key == path.key() or (fact.subtree and within is not False):
+                found |= fact.all_tags
+        return frozenset(found)
+
     def listing_changed(self, directory: FsPath) -> bool:
         if self.unknown:
             return True
@@ -156,7 +177,8 @@ class Overlay:
                 facts[key] = mine.join(theirs, limits)
             else:
                 # Changed on one path only: the other still has the original.
-                facts[key] = FileFact(None, subtree=(mine or theirs).subtree)  # type: ignore[union-attr]
+                one = mine or theirs
+                facts[key] = FileFact(None, subtree=one.subtree, tags=one.all_tags)  # type: ignore[union-attr]
         patterns = tuple(dict.fromkeys((*self.patterns, *other.patterns)))
         if len(facts) + len(patterns) > limits.file_changes:
             return Overlay(unknown=True)

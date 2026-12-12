@@ -158,11 +158,34 @@ def test_compiler_quiet(line):
     ("javac Main.java", "bash", []),
     ("javac -d out src/A.java", "bash", []),
     ("javac -processor x.Proc A.java", "bash", ["execution.code-unavailable"]),
+    ("javac @args.txt", "bash", ["execution.code-unavailable"]),
+    ("javac -d /etc/x A.java", "bash", ["file.write.outside-workspace", "file.write.sensitive"]),
+    ("javac Main.java", "cmd", []),
+    ("javac.exe -d out src\\A.java", "cmd", []),
+    ("javac Main.java", "pwsh", []),
+    ("javac -processor x.Proc A.java", "pwsh", ["execution.code-unavailable"]),
+    ("javac -d C:\\Windows\\x A.java", "cmd", ["file.write.outside-workspace", "file.write.sensitive"]),
+    ("javac @args.txt", "cmd", ["execution.code-unavailable"]),
     ("cl /EHsc main.cpp", "cmd", []),
     ("link /OUT:C:\\Windows\\x.exe a.obj", "cmd", ["file.write.outside-workspace", "file.write.sensitive"]),
 ])
 def test_compilers_read_sources_and_write_programs(line, shell, expected):
     assert rules(line, shell) == expected
+
+
+@pytest.mark.parametrize("line, shell, written", [
+    ("javac src/A.java", "bash", "/w/src/A.class"),
+    ("javac src\\A.java", "cmd", "C:\\w\\src\\A.class"),
+    ("javac src\\A.java", "pwsh", "C:\\w\\src\\A.class"),
+])
+def test_javac_writes_the_class_next_to_its_source(line, shell, written):
+    from command_inspector import Analyzer, MemoryEvidence
+    from command_inspector.core.effects import Action
+    from command_inspector.core.paths import PathStyle
+    windows = shell != "bash"
+    evidence = MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS) if windows else MemoryEvidence({"/w": None})
+    trace = Analyzer(evidence=evidence).trace(line, "C:\\w" if windows else "/w", shell=shell)
+    assert [e.target.describe() for e in trace.effects if e.action is Action.WRITE] == [written]
 
 
 @pytest.mark.parametrize("line, shell", [("cmake -S . -B build", "bash"), ("cmake --build build", "bash"),

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -13,7 +13,7 @@ from .bash.parser import BashParser, ParserUnavailable, SourceTooLarge
 from .commands import default_registry
 from .commands.base import CommandRegistry
 from .config import AnalyzerConfig
-from .core.effects import Action, Effect, Reach
+from .core.effects import Action, Effect, Reach, Remote
 from .core.evidence import Effort, Evidence, EvidenceSource, FileKind, LocalEvidence
 from .core.paths import FsPath, PathStyle, parse_absolute
 from .core.state import EXPORTED_FUNCTIONS, State, Status
@@ -27,9 +27,25 @@ from .shell.runtime import (BudgetExceeded, Context, Diagnostic, Io, JumpKind, N
                             TerminalSink)
 from .core.targets import Stream
 from .languages.frontend import CODE_LANGUAGES, file_language, run_code
+from .languages.names import accepted, canonical_language
 
 #: What ``language=`` accepts: the shells, and code analyzed without a shell.
 LANGUAGES = ("bash", "pwsh", "cmd", *CODE_LANGUAGES)
+
+
+def _names(shell: str | None, language: str | None) -> tuple[str | None, str | None]:
+    """``shell`` and ``language`` as canonical names (``powershell`` is
+    pwsh, ``python3`` python, ``sh`` bash...); an unknown one is an error."""
+    found = []
+    for keyword, name in (("shell", shell), ("language", language)):
+        if name is None:
+            found.append(None)
+            continue
+        canonical = canonical_language(name)
+        if canonical is None:
+            raise InputError(f"unsupported {keyword}: {name!r} (one of {accepted()})")
+        found.append(canonical)
+    return found[0], found[1]
 
 
 class InputError(ValueError):
@@ -43,6 +59,8 @@ class Trace:
     effects: tuple[Effect, ...]
     diagnostics: tuple[Diagnostic, ...]
     status: Status
+    # Secrets read from files, for the report's redaction only (never shown).
+    secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {"status": self.status.value,
@@ -71,10 +89,12 @@ class Analyzer:
         ``language`` (or its older name ``shell``) is bash, pwsh, cmd, python,
         javascript or sql; ``dialect`` is the SQL dialect (sqlglot's name:
         postgres, mysql, sqlite, tsql...)."""
+        shell, language = _names(shell, language)
         trace, classifier = self._trace(command, cwd, shell=shell, language=language, dialect=dialect, env=env,
                                         effort=effort, workspace_root=workspace_root)
         source = None if (language or shell) in CODE_LANGUAGES else command
-        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics, source)
+        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics, source,
+                        per_rule=self.config.limits.findings_per_rule, secrets=trace.secrets)
 
     def analyze_file_report(self, path: str, *, cwd: str | None = None, language: str | None = None,
                             dialect: str | None = None, env: dict[str, str] | None = None,
@@ -85,7 +105,8 @@ class Analyzer:
         ``language`` is given."""
         trace, classifier = self._trace_file(path, cwd=cwd, language=language, dialect=dialect, env=env,
                                              effort=effort, workspace_root=workspace_root)
-        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics)
+        return evaluate(trace.effects, classifier, self.config.rule_enabled, trace.diagnostics,
+                        per_rule=self.config.limits.findings_per_rule, secrets=trace.secrets)
 
     def analyze_file(self, path: str, **options: Any) -> dict[str, Any]:
         """The file's report as JSON-ready data."""
@@ -125,7 +146,7 @@ class Analyzer:
         source = evidence.read(location)
         if not isinstance(source, str):
             raise InputError(f"cannot read {path}: {getattr(source, 'name', source)}")
-        language = language or file_language(path, source)
+        language = _names(None, language)[1] if language is not None else file_language(path, source)
         if language is None:
             raise InputError(f"cannot tell the language of {path}: pass language=")
         folder = location.parent.as_text()
@@ -137,11 +158,10 @@ class Analyzer:
                effort: Effort, workspace_root: str | None, language: str | None = None,
                dialect: str | None = None, origin: str | None = None,
                base: Text | None = None) -> tuple[Trace, TargetClassifier]:
+        shell, language = _names(shell, language)
         if shell is not None and language is not None and shell != language:
             raise InputError(f"shell={shell!r} and language={language!r} disagree")
         language = language or shell or self.config.shell
-        if language not in LANGUAGES:
-            raise InputError(f"unsupported language: {language!r} (one of {', '.join(LANGUAGES)})")
         if dialect is not None and language != "sql":
             raise InputError("dialect is for language='sql' only")
         if not isinstance(command, str) or "\x00" in command:
@@ -184,7 +204,8 @@ class Analyzer:
             self._inspect_scripts(shell, ctx, style)
         except (BudgetExceeded, SourceTooLarge, RecursionError):
             pass                     # what the scripts would do is extra: the command's own trace stands
-        return Trace(_deduplicate(ctx.effects), tuple(_unique(ctx.diagnostics)), status), classifier
+        return Trace(_deduplicate(ctx.effects), tuple(_unique(ctx.diagnostics)), status,
+                     tuple(ctx.secrets)), classifier
 
 
     def _inspect_scripts(self, shell: str, ctx: Context, style: PathStyle) -> None:
@@ -194,24 +215,31 @@ class Analyzer:
         is marked ``script`` (findings with ``script: true``)."""
         while ctx.scripts:
             key = next(iter(ctx.scripts))
-            language, path, state, span, depth = ctx.scripts.pop(key)
+            language, path, state, span, depth, remote = ctx.scripts.pop(key)
             if depth > ctx.limits.depth:
                 continue
-            runner, source = _script_runner(language, path.known, style)
+            where = PathStyle.POSIX if remote is not None else style
+            runner, source = _script_runner(language, path.known, where)
             io = Io(Stdin(Value.opaque(TextKind.ANY, "standard input"), ctx.new_id()), {1: NullSink(), 2: NullSink()})
             start = len(ctx.effects)
             saved, ctx.depth = ctx.depth, depth - 1          # running it (bash a.sh) nests once more
             try:
-                child = self._child_state(shell, runner, state, style)
-                with ctx.lowered(span):
-                    self._run(runner, source, ctx, child, io, span)
+                if remote is not None:
+                    # Written there, run there: by that machine's shell, with no evidence.
+                    child = self._child_state("bash", runner, state, where)
+                    with ctx.remote_run(remote, span):
+                        self._run(runner, source, ctx, child, io, span)
+                else:
+                    child = self._child_state(shell, runner, state, style)
+                    with ctx.lowered(span):
+                        self._run(runner, source, ctx, child, io, span)
             finally:
                 ctx.depth = saved
                 # Starting the script (the interpreter's execution, its read of the file) is not its code.
                 run = ctx.effects[start:]
                 if run and run[0].action is Action.EXECUTE:
                     run = run[1:]
-                ctx.effects[start:] = [replace(e, script=True) for e in run
+                ctx.effects[start:] = [replace(e, script=True, script_path=path.describe()) for e in run
                                        if not (e.action in (Action.READ, Action.EXECUTE)
                                                and getattr(e.target, "path", None) == path)]
 
@@ -240,6 +268,26 @@ class Analyzer:
             functions[EXPORTED_FUNCTIONS] = frozenset(functions)
         return replace(state, vars=fresh.vars, functions=functions, options=frozenset(), positional=(), dirstack=())
 
+    def _remote(self, language: str, text: str, ctx: Context, state: State, io: Io, span, remote: Remote,
+                directory: Text | None, positional: tuple[Value, ...], env: dict[str, Value]) -> Outcome:
+        """Code that runs on another machine: a fresh process there, with only
+        the variables the command passes (``docker exec -e``), the working
+        directory it names or an unknown one, and none of this machine's
+        files (the overlay starts empty, and no evidence is used). Its
+        changes stay there: what comes back is this machine's state, with
+        the remote command's status."""
+        variables = self.config.policy.variables
+        cwd = Value.of(directory) if directory is not None else \
+            Value.opaque(TextKind.NONEMPTY, f"the working directory on {remote.describe()}")
+        fresh = _initial_state(cwd, env, variables["bash"], PathStyle.POSIX, "bash")
+        # Its output and input are this machine's (ssh prints here): the buffers they fill stay shared.
+        child = replace(fresh, positional=positional, reach=state.reach, buffers=state.buffers,
+                        consumed=state.consumed)
+        with ctx.remote_run(remote, span):
+            outcome = self._run(language, text, ctx, child, io, span)
+        return outcome.ended(ctx.limits).map(lambda s: replace(state, status=s.status, reach=s.reach,
+                                                               buffers=s.buffers, consumed=s.consumed))
+
     def _run(self, shell: str, source: str, ctx: Context, state: State, io: Io, span, *,
              delayed: bool | None = None, batch: tuple[Value, ...] | None = None,
              code: tuple[str, Text | None, str | None] | None = None) -> Outcome:
@@ -247,17 +295,23 @@ class Analyzer:
         ``cmd /c`` / ``powershell -Command`` invocations, and scripts."""
         def nested(inner: str, text: str, inner_state: State, inner_io: Io, inner_span, *,
                    delayed: bool | None = None, lowered: bool = False, positional: tuple[Value, ...] = (),
-                   env: dict[str, Value] | None = None, batch: tuple[Value, ...] | None = None) -> Outcome:
+                   env: dict[str, Value] | None = None, batch: tuple[Value, ...] | None = None,
+                   remote: Remote | None = None, directory: Text | None = None) -> Outcome:
             """A child process: it inherits the environment and the working
             directory; its variables and directory do not come back.
             ``lowered``: the code was read from a file, so it is analyzed one
             effort lower. ``positional``: $1... of a bash child; ``batch``:
-            %0... of a batch file; ``env``: variables set for the child only."""
+            %0... of a batch file; ``env``: variables set for the child only.
+            ``remote``: the child runs on another machine (``directory``, its
+            working directory there): see :meth:`_remote`."""
             ctx.depth += 1
             try:
                 if ctx.depth > ctx.limits.depth:
                     inner_state = ctx.unknown(inner_state, UnknownReason.BUDGET_EXCEEDED, f"nested {inner}", inner_span)
                     return Outcome.of(inner_state, Status.UNKNOWN)
+                if remote is not None:
+                    return self._remote(inner, text, ctx, inner_state, inner_io, inner_span, remote, directory,
+                                        positional, env or {})
                 child = self._child_state(shell, inner, inner_state, ctx.style, env or {})
                 if positional:
                     child = replace(child, positional=positional)
@@ -269,9 +323,9 @@ class Analyzer:
                     with ctx.anchored(inner_span):
                         outcome = self._run(inner, text, ctx, child, inner_io, inner_span, delayed=delayed,
                                             batch=batch)
-                return outcome.map(lambda s: replace(s, vars=inner_state.vars, cwd=inner_state.cwd,
-                                                     dirstack=inner_state.dirstack, functions=inner_state.functions,
-                                                     options=inner_state.options, positional=inner_state.positional))
+                return outcome.ended(ctx.limits).map(lambda s: replace(
+                    s, vars=inner_state.vars, cwd=inner_state.cwd, dirstack=inner_state.dirstack,
+                    functions=inner_state.functions, options=inner_state.options, positional=inner_state.positional))
             finally:
                 ctx.depth -= 1
 

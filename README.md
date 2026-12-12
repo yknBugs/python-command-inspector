@@ -78,10 +78,12 @@ Three properties keep the report useful rather than noisy:
 | Destructive file operations | `rm -rf /`, `Remove-Item -Recurse -Force C:\`, `shutil.rmtree`, `rd /s /q` |
 | Writes and redirections | `Set-Content`, `> file`, `sed -i`, `chmod`, `chown`, `setfacl`, `attrib` |
 | Execution and privilege | `sudo`, `su`, `Start-Process -Verb RunAs`, interpreter and script invocation |
+| Remote execution | `ssh HOST CMD`, `docker exec C CMD`, `adb shell CMD`, `rish`; downloaded code run by `curl … \| bash` |
+| Android | `pm` install/uninstall/clear, `settings put/delete`, `appops set`, permissions and security settings |
 | Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones, uploads |
 | Credentials | `--password`, `Authorization:` headers, URL userinfo, secret-shaped literals |
 | Git and GitHub | force-push, history rewrites, sensitive config keys, `gh` remote and auth operations |
-| Packages, services, disks, power | installs, `systemctl`, registry, raw devices, shutdown/reboot |
+| Packages, services, disks, power | installs and uninstalls, `systemctl`, registry, raw devices, shutdown/reboot |
 | SQL | DDL and DML blast radius without connecting to a database |
 | Content | prompt-injection text read from files, obfuscated payloads, written scripts |
 | Environment | variables changed or persisted, caller values printed to the terminal |
@@ -94,8 +96,9 @@ The analyzer first parses the text and walks it as a program. The result is a `T
 
 - `effects` — an ordered tuple of `Effect` values. Each one is an `Action` (`read`, `write`,
   `delete`, `execute`, `send`, `database`, …), a target, and facts about how it is reached:
-  recursive or not, forced or not, certain or only `possible`, which command produced it, and
-  what the evidence says the target was before the command ran.
+  recursive or not, forced or not, certain or only `possible`, which command produced it, whether
+  it runs on another machine (`remote`), and what the evidence says the target was before the
+  command ran.
 - `diagnostics` — syntax the parser rejected, or constructs the model does not support. A
   diagnostic is how the analyzer says "I could not inspect this", never a silent pass.
 - `status` — the command's exit status when it can be determined (`success`, `failure`,
@@ -128,10 +131,25 @@ certainty the text does not support.
 ### Scripts and written content
 
 When a command writes a script (`cat > a.sh <<'EOF' …`, `Set-Content x.ps1 …`), that script is
-analysed too, as if it ran. Its effects are reported with `script: true`, and a script that
-would not parse is `content.written-source-syntax-error`. Code passed directly to an interpreter
-is analysed the same way; code that cannot be read is an `execution.code-unavailable` finding,
-not an assumption that it is harmless.
+analysed too, as if it ran. Its effects are reported with `script: true` and `script_path`, and a
+script that would not parse is `content.written-source-syntax-error`. Code passed directly to an
+interpreter is analysed the same way; code that cannot be read is an `execution.code-unavailable`
+finding, not an assumption that it is harmless.
+
+### Remote machines and Android
+
+`ssh HOST CMD`, `adb shell CMD` and `docker exec CONTAINER CMD` run code somewhere else. That
+code is analysed as a fresh process on that machine, with no workspace and no filesystem
+evidence: paths are therefore outside the workspace, and a missing file cannot be claimed. Its
+findings carry `remote_run: true`, `remote_kind` (`ssh`, `container`, `android`) and
+`remote_target` (the host, container, image or device serial), so a report never suggests the
+effect happened locally.
+
+Android's `pm`, `settings` and `appops` services are modelled directly. Installing, uninstalling,
+clearing or disabling an app, granting or revoking a permission, and changing a setting are
+`android.*` findings; whether a changed setting is an ordinary setting, a security protection or a
+permission comes from the policy's Android lists. `adb shell` runs them on the device and adds the
+remote markers above.
 
 ### Bounded working directories
 
@@ -209,7 +227,7 @@ A clean analysis still returns a complete report, with `num_findings` 0 and an e
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.0.0', 'rule_catalog_version': '2.28.2',
+{'schema_version': '2.0', 'analyzer_version': '2.6.1', 'rule_catalog_version': '2.33.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -255,6 +273,21 @@ analyzer.analyze_report("DROP TABLE users", "/work", language="sql", dialect="po
 only and uses `sqlglot`'s names (`postgres`, `mysql`, `sqlite`, `tsql`, …). With `dialect=None`
 the generic dialect is used.
 
+Both `language` and `shell` also accept the names the programs go by: `sh`, `zsh`, `ksh` and
+`dash` for bash, `powershell` for pwsh, `python3` (any version) and `py` for python, `node`,
+`nodejs` and `js` for javascript. Case is ignored, as is a Windows `.exe` suffix.
+
+### Remote commands
+
+```python
+analyzer = Analyzer()
+report = analyzer.analyze_report("ssh prod rm -rf /srv", "/work", shell="bash")
+print([(f.rule, f.data.get("remote_target")) for f in report.findings])
+```
+
+Code after `ssh`, `adb shell` and `docker exec` is judged as what runs on that machine, not here;
+the report marks it with `remote_run` and the machine it applies to.
+
 ### Turn filesystem inspection down
 
 ```python
@@ -271,8 +304,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.0.0",
-  "rule_catalog_version": "2.28.2",
+  "analyzer_version": "2.6.1",
+  "rule_catalog_version": "2.33.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -299,13 +332,17 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 - `level` appears only when there is at least one finding; it is the maximum level.
 - `type` is the rule family (`file`, `execution`, `network`, `git`, …).
 - `data` carries the rule-specific facts: targets, destinations, options, unresolved names,
-  whether the effect is only possible, and so on. Its keys are meant to be read, not to be a
-  stable schema on their own.
+  whether the effect is only possible, and where remote code runs (`remote_run`, `remote_kind`,
+  `remote_target`). Its keys are meant to be read, not to be a stable schema on their own.
+- `omitted_findings` appears only when a rule reached the per-rule report budget
+  (`Limits.findings_per_rule`). It maps each such rule to the number of findings left out, so a
+  bounded list is never mistaken for a complete one.
 - `evidence` records what local inspection contributed, including unavailable or truncated
   evidence, so a low-confidence result stays visible.
-- Credential-shaped values in findings are replaced with `<redacted>`; URL userinfo and query
-  strings are redacted the same way. Redaction is defence in depth, not a guarantee: paths and
-  command text can still be sensitive.
+- Every finding's `title`, `detail`, `data` and `evidence` passes through redaction: secrets
+  matched by the policy's credential patterns, and secrets the command wrote or read from files,
+  become `<redacted>`. URL userinfo and query strings are redacted the same way. Redaction is
+  defence in depth, not a guarantee: paths and command text can still be sensitive.
 
 ## Finding levels and rule families
 
@@ -319,16 +356,17 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 Levels are fixed per rule; a few rules emit different levels depending on context. They express
 review priority, not CVSS-style severity.
 
-The catalog groups rules into twelve families:
+The catalog groups rules into thirteen families:
 
 | Family | What it covers |
 | --- | --- |
 | `file` | reach of reads, listings, searches, writes and deletes; sensitive and critical paths; unresolved targets; overwrites |
 | `syntax` | command text that cannot run as written, such as a failed assignment |
-| `execution` | whether a command resolves, unknown commands and options, budgets, suspicious command names, interpreters and scripts |
-| `system` | processes, power, disks, settings, services, registry, security policy, accounts, packages, privilege escalation |
+| `execution` | whether a command resolves, unknown commands and options, budgets, suspicious command names, interpreters, scripts, downloaded code that is run |
+| `system` | processes, power, disks, settings, services, registry, security policy, accounts, package installs and uninstalls, privilege escalation |
 | `sql` | row, schema, privilege and identity changes; `TRUNCATE`, `DROP`; uninspectable SQL |
 | `container` | Docker and container changes |
+| `android` | app install/uninstall/clear/disable, permissions and app ops, settings and security settings |
 | `credentials` | secrets exposed, read, written, sent, or printed from the caller's environment |
 | `environment` | variables changed or persisted |
 | `content` | prompt injection in read content; scripts that do not parse |
@@ -378,6 +416,7 @@ disabled = ["git.repo.push", "file.list.*"]
 [limits]
 file_bytes = 262144
 possible_values = 8
+findings_per_rule = 128
 ```
 
 ```python
@@ -403,19 +442,20 @@ extend_silent = [["npm", "test"]]
 
 Everything the analyzer uses to classify targets lives in the policy: device names, protected
 and sensitive paths, credential patterns and headers, trusted commands, network allow-lists, Git
-config keys and prompt-injection patterns. Unknown sections and keys are rejected, so a typo
-cannot silently do nothing.
+config keys, Android permission/security settings and prompt-injection patterns. Unknown sections
+and keys are rejected, so a typo cannot silently do nothing.
 
-`AnalyzerConfig(shell=...)` accepts `bash`, `pwsh` or `cmd`; it is the default when a call does
-not pass `language=` or `shell=`.
+`AnalyzerConfig(shell=...)` accepts `bash`, `pwsh` or `cmd`, and the usual aliases (`sh`,
+`powershell`, …). It is the default when a call does not pass `language=` or `shell=`.
 
 ### Limits
 
 All budgets live in one `Limits` record: source bytes and syntax-tree nodes, nesting, control
 flow steps, loop iterations, possible values per variable, effects per analysis, file bytes and
-total bytes read, directory entries, glob matches and distinct evidence paths. They can be
-changed in the `[limits]` table; invalid values raise an error. A budget that is hit becomes a
-coverage finding, never a silent truncation.
+total bytes read, directory entries, glob matches and distinct evidence paths. `findings_per_rule`
+caps how many findings one rule reports; the rest are counted in `Report.omitted` and appear as
+`omitted_findings` in the JSON. Limits can be changed in the `[limits]` table; invalid values
+raise an error. A budget that is hit becomes a coverage finding, never a silent truncation.
 
 ## Evidence and effort
 
@@ -446,7 +486,9 @@ Effort selects how much evidence may be consulted:
 
 Parsing is not affected by effort: the command is always fully parsed and traced. A command
 whose effect depends on unavailable evidence keeps its finding and marks the uncertainty in
-`data` and `evidence` rather than downgrading to "clean".
+`data` and `evidence` rather than downgrading to "clean". Code that runs on another machine
+(`ssh`, `adb shell`, `docker exec`) is traced with no evidence at all: its paths are outside this
+workspace, and no local file fact applies to it.
 
 ## API reference
 
@@ -462,9 +504,9 @@ whose effect depends on unavailable evidence keeps its finding and marks the unc
 | `analyzer.analyze_file(path, **options)` | `dict` |
 | `command_inspector.catalog()` | `{"rule_catalog_version": str, "rules": [...]}` |
 
-`Report` exposes `findings`, `level`, `num_findings` and `to_dict()`. `Trace` exposes `effects`,
-`diagnostics`, `status`, `describe()` and `to_dict()`. `Finding` exposes `rule`, `level`, `type`,
-`title`, `detail`, `data` and `evidence`.
+`Report` exposes `findings`, `level`, `num_findings`, `omitted` and `to_dict()`. `Trace` exposes
+`effects`, `diagnostics`, `status`, `describe()` and `to_dict()`. `Finding` exposes `rule`, `level`,
+`type`, `title`, `detail`, `data` and `evidence`.
 
 `InputError` (a `ValueError`) is raised for input that cannot be analysed: an unsupported
 language, a relative `cwd`, a non-absolute file path, or a command containing a NUL character.
@@ -506,6 +548,15 @@ of the contract:
 - Runtime output is recognised only for a few provably bounded shapes (a formatted timestamp, a
   digest, a numeric counter). Everything else stays unresolved; a constrained scope is a
   containing directory, not an invented filename.
+- Code sent to another machine is analysed with no evidence and no workspace, as a fresh POSIX
+  process there. What that machine already contains, and what its shell does with the result, is
+  not known; code that cannot be read before sending is `execution.code-unavailable`.
+- Downloaded code that is run (`curl URL | bash`, `bash <(curl URL)`) is reported, but its
+  content is not inspected before execution: the point is that it cannot be.
+- Android models the documented forms of `pm`, `settings` and `appops`. Unrecognised subcommands
+  stay unresolved, and the device's current state is not queried.
+- A report keeps at most `Limits.findings_per_rule` findings per rule (256 by default); the rest
+  are counted in `omitted_findings` instead of silently disappearing.
 - CMD `CALL` reparsing and `cmd /v:on` are not supported.
 - Windows command and path models are conservative and are not a substitute for testing on a
   real Windows host.
@@ -555,8 +606,9 @@ tests/                   # offline pytest suite
 - **No network.** URLs are parsed as text; nothing opens a connection.
 - **Read-only evidence.** Local evidence stats, reads and lists. It never writes, renames or
   deletes.
-- **Redaction is defence in depth.** Credential-shaped values and URL userinfo are replaced
-  with `<redacted>`, but the rest of a report can still contain sensitive paths or command text.
-  Treat reports as confidential when they describe production commands.
+- **Redaction is defence in depth.** Every finding's title, detail, data and evidence is passed
+  through redaction: secrets matched by the credential patterns, and secrets the command wrote
+  or read from files, become `<redacted>`. The rest of a report can still contain sensitive paths
+  or command text; treat reports as confidential when they describe production commands.
 - **Untrusted input is data.** Parsing is bounded by source size, syntax-tree size and nesting;
   a malformed or hostile command degrades to a coverage finding instead of being executed.

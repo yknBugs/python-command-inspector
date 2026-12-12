@@ -47,6 +47,23 @@ class Reach(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class Remote:
+    """Another machine code runs on: ``kind`` is "ssh" (a host), "container"
+    (a container, or one made from an image) or "android" (a device through
+    adb); ``target`` names it (the host, the container or image, the device
+    serial), None when the default one is meant."""
+    kind: str
+    target: str | None = None
+
+    def describe(self) -> str:
+        what = {"ssh": "the SSH host", "container": "the container", "android": "the Android device"}[self.kind]
+        if self.target is None:
+            return {"ssh": "an SSH host", "container": "a container",
+                    "android": "the connected Android device"}[self.kind]
+        return f"{what} {self.target}"
+
+
+@dataclass(frozen=True, slots=True)
 class Span:
     """Character offsets in the analyzed source."""
     start: int
@@ -73,7 +90,14 @@ class Effect:
     needs an existing target (``Clear-Content``) or refuses to replace one
     does not clobber.
     ``script`` marks what a script the command wrote would do when run
-    (``echo 'rm -rf /' > a.sh``): its findings carry ``script: true``.
+    (``echo 'rm -rf /' > a.sh``): its findings carry ``script: true``, and
+    ``script_path`` names that script (as the machine it is on writes it:
+    a remote script's path is the one there).
+    ``remote`` marks what runs on another machine (``ssh HOST CMD``,
+    ``docker exec C CMD``, ``adb shell CMD``): its findings carry
+    ``remote_run: true`` and say where; no evidence was used for it.
+    ``read_before`` marks a WRITE to a file the same command read before the
+    write took hold, possibly (``cat f; cp g f``): its content was seen.
     """
     action: Action
     target: Target
@@ -89,6 +113,9 @@ class Effect:
     original: FileKind | None = None
     clobbers: bool = True
     script: bool = False
+    script_path: str | None = None
+    read_before: bool = False
+    remote: Remote | None = None
 
     def describe(self) -> str:
         text = f"{self.action.value} {self.target.describe()}"
@@ -101,5 +128,7 @@ class Effect:
         if self.reach is Reach.POSSIBLE:
             text += " [possible]"
         if self.script:
-            text += " [script]"
+            text += f" [script {self.script_path}]" if self.script_path else " [script]"
+        if self.remote is not None:
+            text += f" [remote: {self.remote.describe()}]"
         return text

@@ -20,6 +20,7 @@ from .report import Finding
 
 def network_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -> list[Finding]:
     found = _Found(enabled)
+    effects = tuple(effects)
     for effect in effects:
         target = effect.target
         if effect.action not in (Action.SEND, Action.RECEIVE) or not isinstance(target, NetworkTarget):
@@ -46,7 +47,7 @@ def network_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) 
                       {**base, "via": list(target.credentials), "secret": REDACTED})
         if target.saved:
             found.add("network.download", effect, command, f"Downloads from {where}",
-                      f"{target.program} saves what {where} sends into a file: its content is not known.", base)
+                      f"{target.program} saves or runs what {where} sends: its content is not known.", base)
         if target.sent:
             found.add("network.upload", effect, command, f"Sends local data to {where}",
                       f"{target.program} sends {', '.join(target.sent)} to {where}.", {**base, "sent": list(target.sent)})

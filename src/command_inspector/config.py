@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.limits import Limits
+from .languages.names import accepted, canonical_language
 from .policy import DEFAULT_POLICY, Policy, load_policy
 
 
@@ -31,8 +32,11 @@ class AnalyzerConfig:
     disabled_rules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.shell not in SHELLS:
-            raise ConfigurationError(f"unsupported shell: {self.shell!r}")
+        # The default shell, by any name it goes by ("powershell" is pwsh, "sh" bash).
+        shell = canonical_language(self.shell)
+        if shell not in SHELLS:
+            raise ConfigurationError(f"unsupported shell: {self.shell!r} (one of {accepted(shells=True)})")
+        object.__setattr__(self, "shell", shell)
         if not isinstance(self.disabled_rules, tuple) or not all(isinstance(r, str) for r in self.disabled_rules):
             raise ConfigurationError("disabled_rules must be a tuple of strings")
         from .rules.catalog import unknown_rule_patterns

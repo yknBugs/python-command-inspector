@@ -9,7 +9,7 @@ from dataclasses import replace
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind
 from ..core.paths import HOME_ROOTS, FsPath, PathStyle
-from ..core.targets import FileTarget, ProgramTarget, TargetClassifier, UnknownReason, UnknownTarget, UsageTarget, VariableTarget
+from ..core.targets import FileTarget, ProgramTarget, RemoteCodeTarget, TargetClassifier, UnknownReason, UnknownTarget, UsageTarget, VariableTarget
 from .catalog import BY_ID, Level
 from .report import Finding
 
@@ -48,6 +48,14 @@ def execution_findings(effects: Iterable[Effect], classifier: TargetClassifier,
             if target.dynamic is not None:
                 _unresolved(found, effect, target.dynamic, [target.name], target.site_certain)
             _program(effect, target, commands, silent[_site(effect)], found, path_silent=by_path[_site(effect)])
+        elif effect.action is Action.EXECUTE and isinstance(target, RemoteCodeTarget):
+            if effect.script:
+                continue        # a script the command wrote, not one it runs
+            origins = ", ".join(target.origins)
+            found.add("execution.remote-code", effect, effect.command or target.consumer,
+                      f"Runs code that may be downloaded: {origins}",
+                      f"{target.consumer} runs code that may be what {origins} sent: whoever controls it, or "
+                      "the connection, decides what runs.", {"consumer": target.consumer, "values": list(target.origins)})
         elif effect.action is Action.EXECUTE and isinstance(target, FileTarget) \
                 and effect.original is FileKind.MISSING:
             # A script a shell runs (bash nope.sh, source nope, powershell -File nope.ps1).

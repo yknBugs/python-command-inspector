@@ -115,6 +115,10 @@ class CredentialPolicy:
     def secret_in(self, text: str) -> bool:
         return any(pattern.search(text) for pattern in self.patterns)
 
+    def secrets_in(self, text: str) -> list[str]:
+        """Every secret in ``text``, as it is written there."""
+        return [m.group() for pattern in self.patterns for m in pattern.finditer(text) if m.group()]
+
     def secret_span(self, text: str) -> tuple[int, int] | None:
         """Where the first secret in ``text`` is, or None."""
         found = [m.span() for pattern in self.patterns if (m := pattern.search(text)) is not None]
@@ -135,6 +139,26 @@ class GitPolicy:
 
     def sensitive(self, key: str) -> bool:
         return any(pattern.fullmatch(key) for pattern in self.sensitive_config)
+
+
+@dataclass(frozen=True, slots=True)
+class AndroidPolicy:
+    """Android settings (``settings put NAMESPACE KEY VALUE``) by what they
+    do, as regular expressions matching the whole name, case-insensitively,
+    in any namespace (settings move between namespaces across versions).
+    ``permission_settings`` give an app a special permission (an
+    accessibility service, a notification listener, the keyboard):
+    android.permission-change, whatever the new value.
+    ``security_settings`` turn protections off or on (developer options,
+    USB debugging, app verification, a proxy): android.security-policy-change."""
+    permission_settings: tuple[re.Pattern[str], ...] = ()
+    security_settings: tuple[re.Pattern[str], ...] = ()
+
+    def permission(self, key: str) -> bool:
+        return any(pattern.fullmatch(key) for pattern in self.permission_settings)
+
+    def security(self, key: str) -> bool:
+        return any(pattern.fullmatch(key) for pattern in self.security_settings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +270,7 @@ class Policy:
     network: NetworkPolicy = NetworkPolicy()
     credentials: CredentialPolicy = CredentialPolicy()
     git: GitPolicy = GitPolicy()
+    android: AndroidPolicy = AndroidPolicy()
     environment: EnvironmentPolicy = EnvironmentPolicy()
     content: ContentPolicy = ContentPolicy()
 
@@ -350,6 +375,15 @@ def _build(document: Mapping[str, Any]) -> Policy:
         sensitive = tuple(re.compile(p, re.IGNORECASE) for p in dict.fromkeys(section["sensitive_config"]))
     except re.error as error:
         raise PolicyError(f"invalid git.sensitive_config entry: {error}") from None
+    section = document["android"]
+    if set(section) != {"permission_settings", "security_settings"}:
+        raise PolicyError("android needs exactly permission_settings, security_settings")
+    android = {}
+    for key in ("permission_settings", "security_settings"):
+        try:
+            android[key] = tuple(re.compile(p, re.IGNORECASE) for p in dict.fromkeys(section[key]))
+        except re.error as error:
+            raise PolicyError(f"invalid android.{key} entry: {error}") from None
     section = document["environment"]
     if set(section) != {"quiet_changed", "quiet_output"}:
         raise PolicyError("environment needs exactly quiet_changed, quiet_output")
@@ -368,7 +402,8 @@ def _build(document: Mapping[str, Any]) -> Policy:
         raise PolicyError(f"invalid content.prompt_injection entry: {error}") from None
     # Read-only views: one Policy can be shared by many analyzers safely.
     return Policy(MappingProxyType(devices), MappingProxyType(variables), PathPolicy(**lists), commands,
-                  network, credentials, GitPolicy(sensitive), environment, ContentPolicy(injection))
+                  network, credentials, GitPolicy(sensitive), AndroidPolicy(**android), environment,
+                  ContentPolicy(injection))
 
 
 _COMMAND_KEYS = ("file_operations", "silent", "tools", "windows_executable_extensions", "windows_binary_extensions",

@@ -356,7 +356,7 @@ class Msiexec(_Windows):
         result = CommandResult(status=Status.UNKNOWN)
         for name, kind in (("I", "package-install"), ("PACKAGE", "package-install"), ("A", "package-install"),
                            ("P", "package-change"), ("UPDATE", "package-change"), ("F", "package-change"),
-                           ("X", "package-change"), ("UNINSTALL", "package-change")):
+                           ("X", "package-uninstall"), ("UNINSTALL", "package-uninstall")):
             for value in parsed.options.get(name, []):
                 if value is None:
                     continue
@@ -412,7 +412,8 @@ class Dism(_Windows):
         if not modifying:
             return CommandResult([Effect(Action.READ, SystemTarget("Windows components"))], stdout=_out(call),
                                  status=Status.UNKNOWN)
-        kind = "package-install" if any(a.startswith(("ENABLE-", "ADD-")) for a in modifying) else "package-change"
+        kind = "package-install" if any(a.startswith(("ENABLE-", "ADD-")) for a in modifying) else \
+            "package-uninstall" if any(a.startswith("REMOVE-") for a in modifying) else "package-change"
         return CommandResult([Effect(Action.CONFIGURE, SystemTarget("Windows components",
                                                                     Text.literal(" ".join(modifying).lower()),
                                                                     kind))],

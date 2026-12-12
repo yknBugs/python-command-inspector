@@ -712,23 +712,32 @@ def invoke_web(call: Call) -> Result:
             sent.append(text.describe())
             if tools is not None and tools.credential_file(target):            # type: ignore[attr-defined]
                 credentials.append(f"the credential file {text.describe()}")
+            elif tools is not None and tools.file_holds_secret(target):         # type: ignore[attr-defined]
+                credentials.append(f"a secret in {text.describe()}")
     body = call.bound.text("Body")
     if body is not None:
-        if tools is not None and tools.secret(body):                             # type: ignore[attr-defined]
+        if tools is not None and (tools.secret(body) or tools.holds_secret(Value.of(body))):  # type: ignore[attr-defined]
             credentials.append("a secret in -Body")
-            visible.append("-Body")
-        if body.known is None:
+            if tools.written_secret(body):                                       # type: ignore[attr-defined]
+                visible.append("-Body")
+        if body.known is None or tools is not None and tools.holds_secret(Value.of(body)):  # type: ignore[attr-defined]
             sent.append(f"-Body ({body.describe()})")
+    elif call.piped is not None:
+        # Pipeline input is the body: Get-Content .env | Invoke-WebRequest URI -Method Post.
+        sent.append("the pipeline input")
+        if tools is not None and tools.holds_secret(call.piped):                  # type: ignore[attr-defined]
+            credentials.append("a secret in the pipeline input")
     headers = call.bound.text("Headers")
     for key, value in (call.hashtable(headers) or ()) if headers is not None and tools is not None else ():
         if key.known is not None and tools.credential_header(key.known):         # type: ignore[union-attr]
             credentials.append(f"the {key.known} header")
             shown = value.known.split(None, 1)[-1] if value.known and len(value.known.split()) > 1 else value.known
-            if shown and not shown.casefold() in ("bearer", "basic", "token"):
+            if shown and not shown.casefold() in ("bearer", "basic", "token") and tools.written(shown):  # type: ignore[union-attr]
                 visible.append(f"the {key.known} header")
-        elif tools.secret(value):                                                # type: ignore[union-attr]
+        elif tools.secret(value) or tools.holds_secret(Value.of(value)):         # type: ignore[union-attr]
             credentials.append("a secret in a header")
-            visible.append("a header")
+            if tools.written_secret(value):                                      # type: ignore[union-attr]
+                visible.append("a header")
     if endpoint.password is not None:
         credentials.append("the password in the URI")
     if tools is not None and tools.secret(uri):                                 # type: ignore[attr-defined]

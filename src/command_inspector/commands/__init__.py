@@ -23,7 +23,7 @@ from .admin import (Certutil, Cipher, Diskpart, Fdisk, Format, Javap, Journalctl
                     NvidiaSmi, Reg, Sc, Schtasks, Setx, Systemctl, Vssadmin, Wevtutil, Wipefs, WindowsJavap)
 from .find import Find
 from .network import Curl, Netcat, Rsync, Scp, Socat, WindowsCurl, WindowsNcat, WindowsScp, Wget
-from . import attributes
+from . import android, attributes, remote
 from .git import Git, WindowsGit
 from .github import GitHub, WindowsGitHub
 from .sed import Sed
@@ -48,7 +48,7 @@ def default_models() -> list[CommandModel]:
             Schtasks(), Systemctl(), Journalctl(), Fdisk(), Wipefs(), NvidiaSmi(), Javap(), WindowsJavap(),
             *packages.POSIX, *packages.WINDOWS, Python(), WindowsPython(),
             Node(), WindowsNode(), Java(), WindowsJava(), Compiler(), WindowsCompiler(), SqlClient(), WindowsSqlClient(), Docker(), WindowsDocker(), *filters.MODELS, *tools.MODELS, *windows_tools.MODELS,
-            *attributes.MODELS]
+            *attributes.MODELS, *android.MODELS, *remote.MODELS]
 
 
 def default_registry() -> CommandRegistry:

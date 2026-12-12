@@ -186,6 +186,8 @@ _NPM_INSTALL = {"install", "i", "in", "ins", "inst", "insta", "instal", "isnt", 
                 "sit", "install-test", "it", "link", "ln"}
 _NPM_CHANGE = {"uninstall", "unlink", "remove", "rm", "r", "un", "update", "up", "upgrade", "udpate", "prune",
                "dedupe", "ddp", "rebuild", "rb", "shrinkwrap", "version", "init", "create", "innit"}
+# Changes that remove packages: system.package-uninstall.
+_NPM_UNINSTALL = {"uninstall", "unlink", "remove", "rm", "r", "un", "prune"}
 _NPM_SCRIPTS = {"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"}
 _NPM_QUIET = {"ls", "list", "la", "ll", "view", "v", "info", "show", "outdated", "search", "s", "se", "find",
               "help", "root", "bin", "prefix", "get", "whoami", "doctor", "fund", "explain", "why", "query",
@@ -340,7 +342,8 @@ class Npm:
             if sub in ("init", "create", "innit") and rest:
                 # npm init foo runs create-foo: a package's program.
                 effects.append(_unreadable(call, f"the initializer {rest[0].describe()}", possible=False))
-            effects.append(_package("package-change", "npm packages", rest if sub not in ("init", "create", "innit",
+            effects.append(_package("package-uninstall" if sub in _NPM_UNINSTALL else "package-change",
+                                    "npm packages", rest if sub not in ("init", "create", "innit",
                                                                                          "version") else [],
                                     "package.json" if sub in ("init", "create", "innit", "version") else None))
             return _done(call, effects)
@@ -546,7 +549,7 @@ class Pip:
             effects.append(_package("package-install", "Python packages", rest + editable, "from requirements"))
             return _done(call, effects)
         if sub in ("uninstall", "remove"):
-            effects.append(_package("package-change", "Python packages", rest, "from requirements"))
+            effects.append(_package("package-uninstall", "Python packages", rest, "from requirements"))
             return _done(call, effects)
         if sub in ("download", "wheel"):
             effects += _downloads(call, rest, runs_code=sub == "wheel")
@@ -773,7 +776,13 @@ class Conda:
                 operation == "env" and "remove" in rest:
             if dry:
                 return _done(call, effects)
-            effects.append(_package("package-change", "conda packages, environments or configuration", names[:3]))
+            if operation in ("remove", "uninstall") or operation == "env":
+                environment = [v for v in options.get("-n", []) + options.get("--name", []) if v is not None]
+                effects.append(_package("package-uninstall", "conda packages or environments",
+                                        ([n for n in names if n.known not in ("env", "remove")] + environment)[:3]))
+            else:
+                effects.append(_package("package-change", "conda packages, environments or configuration",
+                                        names[:3]))
             return _done(call, effects)
         return unmodeled_options(call, [f"conda {operation}"])
 
@@ -851,8 +860,9 @@ class Dotnet:
             return _done(call, [])
         if operation == "sln":
             return _done(call, [] if "list" in rest else [_package("package-change", "solution membership", [])])
-        if operation in ("restore", "add", "remove") or operation == "tool" and set(rest) & {
-                "install", "update", "uninstall", "restore"}:
+        if operation == "remove" or operation == "tool" and "uninstall" in rest:
+            return _done(call, [_package("package-uninstall", ".NET packages or tools", operands[1:4])])
+        if operation in ("restore", "add") or operation == "tool" and set(rest) & {"install", "update", "restore"}:
             return _done(call, [_package("package-change", ".NET packages or tools", operands[1:4])])
         if operation in ("tool", "nuget", "workload") and set(rest) & {"list", "search", "locals"} and not \
                 set(rest) & {"clear"}:
@@ -869,6 +879,8 @@ class Dotnet:
                 request.credentials.append("the API key option")
                 request.visible.append("the API key option")
             return _done(call, holder.effects + request.effects(call, destination, url(destination)))
+        if operation == "workload" and "uninstall" in rest:
+            return _done(call, [_package("package-uninstall", ".NET workloads", operands[2:4])])
         if operation == "nuget" and set(rest) & {"add", "remove", "update", "enable", "disable", "delete",
                                                  "locals"} or operation == "workload" and set(rest) & {
                 "install", "uninstall", "update", "restore", "repair", "clean"}:
@@ -930,9 +942,10 @@ class Pacman:
         if "--print" in options or "p" in flags and ("S" in flags or "U" in flags):
             return _done(call, [])
         packages = [a for a in operands]
-        if "R" in flags or "S" in flags and "c" in flags:
-            return _done(call, [_package("package-change", "packages", packages,
-                                         "cached packages" if "c" in flags and "R" not in flags else None)])
+        if "R" in flags:
+            return _done(call, [_package("package-uninstall", "packages", packages)])
+        if "S" in flags and "c" in flags:
+            return _done(call, [_package("package-change", "packages", packages, "cached packages")])
         if "U" in flags or "S" in flags and (not set(flags) & {"s", "i", "l", "g"} or "y" in flags or "u" in flags):
             effects = [Effect(Action.READ, call.paths.target(a.text)) for a in packages if "U" in flags and not (
                 a.known or "").startswith(("http://", "https://"))]

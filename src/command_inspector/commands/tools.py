@@ -10,6 +10,7 @@ Output computed from text is unresolved, as with awk.
 """
 from __future__ import annotations
 
+import ntpath
 import posixpath
 import re
 
@@ -886,7 +887,7 @@ class Editor:
                 value = word.split("=", 1)[1] if "=" in word else (args.pop(0).known if args else "")
                 result.effects.append(Effect(Action.CONFIGURE, SystemTarget(
                     "editor extension", Text.literal(value or "an extension"),
-                    "package-install" if name == "--install-extension" else "package-change")))
+                    "package-install" if name == "--install-extension" else "package-uninstall")))
                 continue
             if name in _EDITOR_VALUED:
                 value = word if "=" in word else (args.pop(0).known if args else None)
@@ -1098,8 +1099,11 @@ class Javac:
     """``javac [-d DIR] FILE.java``: reads the sources, writes the classes
     (next to them, or below ``-d``). Annotation processors (``-processor``,
     ``-processorpath``, or found on the class path) run code that is not
-    read; ``-proc:none`` turns them off."""
+    read; ``-proc:none`` turns them off. ``@FILE`` reads more options and
+    sources from FILE, which are not analyzed (as gcc's response files)."""
     names = frozenset({"javac", "javac.exe"})
+    _path = posixpath
+    _separator = "/"
     _VALUED = {"-d", "-s", "-h", "-cp", "-classpath", "--class-path", "-sourcepath", "--source-path",
                "-encoding", "-source", "--source", "-target", "--target", "--release", "-bootclasspath",
                "--module-path", "-p", "--module", "-m", "--add-modules", "--limit-modules", "--system",
@@ -1112,6 +1116,7 @@ class Javac:
         result = CommandResult(status=Status.UNKNOWN)
         options: dict[str, Arg | None] = {}
         sources: list[Arg] = []
+        responses = False
         while args:
             arg = args.pop(0)
             word = arg.known
@@ -1120,8 +1125,10 @@ class Javac:
                 continue
             if word in ("-help", "--help", "-?", "-version", "--version", "-X", "--help-extra"):
                 return information(call)
-            if word.startswith("@"):
-                result.effects.append(_unknown(call, "arguments from a file"))
+            if word.startswith("@") and len(word) > 1:
+                responses = True
+                result.effects.append(Effect(Action.READ, call.paths.target(Text.literal(word[1:]))))
+                result.effects.append(_unknown(call, f"the arguments in the response file {word[1:]}"))
                 continue
             if word.startswith("-J"):
                 continue
@@ -1132,7 +1139,7 @@ class Javac:
                 options[word.split(":", 1)[0] if word.startswith("-proc") else word] = Arg(Text.literal(word))
                 continue
             sources.append(arg)
-        if not sources:
+        if not sources and not responses:
             return broken(call, "no source files")
         processors = any(n in options for n in ("-processor", "-processorpath", "--processor-path",
                                                  "--processor-module-path"))
@@ -1143,17 +1150,27 @@ class Javac:
         for source in sources:
             read_target(call, source.text, result)
             known = source.known
-            name = Text.literal(posixpath.splitext(posixpath.basename(known))[0] + ".class") if known else \
+            path, separator = self._path, Text.literal(self._separator)
+            name = Text.literal(path.splitext(path.basename(known))[0] + ".class") if known else \
                 Text.opaque(TextKind.SAFE, "a class file")
             if folder is not None:
-                destination = _join(folder.text, Text.opaque(TextKind.SAFE, "a package folder") +
-                                    Text.literal("/") + name)
-            elif known is not None and posixpath.dirname(known):
-                destination = Text.literal(posixpath.dirname(known)) + Text.literal("/") + name
+                known_folder = folder.known
+                between = Text.literal("") if known_folder is not None and known_folder.endswith(("/", "\\")) \
+                    else separator
+                destination = folder.text + between + Text.opaque(TextKind.SAFE, "a package folder") + separator + name
+            elif known is not None and path.dirname(known):
+                destination = Text.literal(path.dirname(known)) + separator + name
             else:
                 destination = name
             result.effects.append(Effect(Action.WRITE, call.paths.target(destination), _out(call, "compiled classes")))
         return result
+
+
+class WindowsJavac(Javac):
+    """javac on Windows: the same program, with Windows paths."""
+    platform = "windows"
+    _path = ntpath
+    _separator = "\\"
 
 
 # jq, yq, xxd, printenv -------------------------------------------------------------------------
@@ -1395,4 +1412,4 @@ class Printenv:
 
 MODELS = (Ln(), Rmdir(), Install(), Compressor(), Zip(), Patch(), Split(), Nohup(), Watch(), Parallel(), Fd(),
           Terminal(), SshAdd(), SshAgent(), Lookup(), Dig(), Opener(), Editor(), Interpreter(), BuildTool(), Rustc(),
-          Javac(), Jq(), Yq(), Xxd(), Printenv(), Pyright(), WindowsPyright())
+          Javac(), WindowsJavac(), Jq(), Yq(), Xxd(), Printenv(), Pyright(), WindowsPyright())

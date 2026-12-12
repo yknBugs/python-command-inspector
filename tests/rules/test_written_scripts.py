@@ -38,6 +38,23 @@ def test_script_findings_are_labeled():
     assert finding.data["script"] is True and "script" in finding.data["labels"]
 
 
+@pytest.mark.parametrize("command, shell, path", [
+    ("echo 'rm -rf /etc' > a.sh", "bash", "/w/a.sh"),
+    ("mkdir -p t && cd t && echo 'rm -rf /etc' > ../b.sh", "bash", "/w/b.sh"),
+    ("echo rd /s /q C:\\Windows > x.cmd", "cmd", "C:\\w\\x.cmd"),
+])
+def test_a_script_finding_names_its_script(command, shell, path):
+    paths = {f.data["script_path"] for f in report(command, shell).findings if f.data.get("script")}
+    assert paths == {path}
+    assert all("script_path" not in f.data for f in report(command, shell).findings if not f.data.get("script"))
+
+
+def test_each_script_is_reported_with_its_own_path():
+    found = {f.data["script_path"] for f in report("echo 'rm -rf /etc' > a.sh; echo 'rm -rf /etc' > b.sh").findings
+             if f.rule == "file.delete.critical"}
+    assert found == {"/w/a.sh", "/w/b.sh"}
+
+
 def test_a_script_the_command_also_runs_is_reported_once():
     findings = [f for f in report("echo 'rm -rf /etc' > a.sh && bash a.sh").findings
                 if f.rule == "file.delete.critical"]

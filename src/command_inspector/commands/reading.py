@@ -22,7 +22,7 @@ from ..core.paths import FsPath
 from ..core.state import Status
 from ..core.targets import ProgramTarget
 from ..core.text import EMPTY, Text, TextKind
-from ..core.values import Value
+from ..core.values import EMPTY_VALUE, Value
 from .base import Arg, CommandResult, Invocation, decide, information, unmodeled_options
 from .cat import read_target
 from .options import OptionSpec, informational, parse
@@ -163,7 +163,9 @@ class Grep:
         statuses = _search(call, result, operands, recursive, default_here=bool(recursive))
         result.status = Status.UNKNOWN if Status.SUCCESS in statuses or Status.UNKNOWN in statuses \
             else _combine(statuses)
-        result.stdout = Value.opaque(TextKind.ANY, "matching lines")
+        # -q prints nothing: only the status says whether a line matched.
+        quiet = parsed.has("-q", "--quiet", "--silent")
+        result.stdout = EMPTY_VALUE if quiet else Value.opaque(TextKind.ANY, "matching lines")
         return result
 
 
@@ -205,7 +207,8 @@ class Rg:
         statuses = _search(call, result, operands, True, default_here=here)
         result.status = Status.UNKNOWN if Status.FAILURE not in statuses or len(set(statuses)) > 1 \
             else Status.FAILURE
-        result.stdout = Value.opaque(TextKind.ANY, "matching lines")
+        quiet = parsed.has("-q", "--quiet")
+        result.stdout = EMPTY_VALUE if quiet else Value.opaque(TextKind.ANY, "matching lines")
         return result
 
 

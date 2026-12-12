@@ -15,12 +15,17 @@ A :class:`Text` is a sequence of segments:
   - ``ANY``: anything, including empty text, separators, whitespace and ``..``.
 
 Values never borrow anything from the host: unknown is always explicit.
+
+An unknown piece may carry :class:`Tag` s: what it may hold, whatever it
+turned into (a file's secret through ``base64``, a download through
+``tee``). Known text carries none: it is judged by what it is. Tags only
+spread: no command removes them, only known content or dropped output.
 """
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 SAFE_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
@@ -49,6 +54,27 @@ class TextKind(Enum):
         return TextKind.ANY if TextKind.ANY in (self, other) else TextKind.NONEMPTY
 
 
+SECRET = "secret"            # may contain secrets: origin, the file they came from
+DOWNLOADED = "downloaded"    # may contain downloaded content: origin, the destination
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Tag:
+    """What an unknown piece may hold. ``site`` identifies the request a
+    download came from (0: none), so the rules can tie its use back to it."""
+    kind: str
+    origin: str
+    site: int = 0
+
+    def describe(self) -> str:
+        what = "may contain secrets" if self.kind == SECRET else "may contain downloaded content"
+        return f"{what} ({self.origin})"
+
+
+def tags_of(texts: Iterable[Text]) -> frozenset[Tag]:
+    return frozenset(tag for text in texts for opaque in text.opaques for tag in opaque.tags)
+
+
 @dataclass(frozen=True, slots=True)
 class Opaque:
     """Unknown text.
@@ -61,12 +87,14 @@ class Opaque:
     when the text is that file's content, so that later consumers can ask the
     evidence provider for it. ``candidates`` lists the texts it stands for
     when it was widened from known alternatives (empty when not known).
+    ``tags`` say what it may hold (:class:`Tag`).
     """
     kind: TextKind
     origin: str
     source: str | None = None
     candidates: tuple[str, ...] = ()
     variable: str | None = None      # the caller's environment variable this is the value of
+    tags: frozenset[Tag] = frozenset()
 
     def may_contain(self, character: str) -> bool:
         return self.kind is not TextKind.SAFE or character in SAFE_CHARACTERS
@@ -121,8 +149,9 @@ class Text:
         return Text((text,))
 
     @staticmethod
-    def opaque(kind: TextKind, origin: str, source: str | None = None, *, variable: str | None = None) -> Text:
-        return Text((Opaque(kind, origin, source, variable=variable),))
+    def opaque(kind: TextKind, origin: str, source: str | None = None, *, variable: str | None = None,
+               tags: frozenset[Tag] = frozenset()) -> Text:
+        return Text((Opaque(kind, origin, source, variable=variable, tags=tags),))
 
     @staticmethod
     def pattern(text: str) -> Text:
@@ -158,6 +187,17 @@ class Text:
     @property
     def opaques(self) -> tuple[Opaque, ...]:
         return tuple(s for s in self.segments if isinstance(s, Opaque))
+
+    @property
+    def tags(self) -> frozenset[Tag]:
+        return tags_of((self,))
+
+    def tagged(self, tags: frozenset[Tag]) -> Text:
+        """Every unknown piece also carries ``tags``; known text is left as it is."""
+        if not tags or not self.opaques:
+            return self
+        return Text(replace(s, tags=s.tags | tags) if isinstance(s, Opaque) and not tags <= s.tags else s
+                    for s in self.segments)
 
     @property
     def kind(self) -> TextKind:

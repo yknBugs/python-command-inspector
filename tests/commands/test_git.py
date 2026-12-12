@@ -279,15 +279,24 @@ def test_init_in_the_workspace_is_quiet():
 
 @pytest.mark.parametrize("line, shell", [
     ("git ls-remote origin", "bash"), ("git ls-remote https://github.com/a/b.git", "bash"),
-    ("git credential fill", "bash"), ("cat .env", "bash"), ("cat .env > /dev/null", "bash"),
-    ("grep -q x keys/id", "bash"), ("head -1 .env | wc -c", "bash"),
-    ("type .env", "cmd"), ("Get-Content .env | Out-Null", "pwsh"),
+    ("git credential fill", "bash"), ("cat .env", "bash"), ("grep x keys/id", "bash"),
+    ("cat .env | base64", "bash"), ("type .env", "cmd"), ("Get-Content .env", "pwsh"),
 ])
 def test_credentials_read(line, shell):
     found = [f for f in findings(line, shell) if f.rule == "credentials.read"]
     assert found and all(f.level.name == "LOW" and f.data["secret"] == "<redacted>" for f in found)
     for finding in found:
         assert "abcdef12345" not in str(finding.data) and "AKIA" not in str(finding.data)
+
+
+@pytest.mark.parametrize("line, shell", [
+    ("cat .env > /dev/null", "bash"), ("cat .env > copy", "bash"), ("grep -q x keys/id", "bash"),
+    ("head -1 .env | wc -c", "bash"),       # its output is known: a count
+    ("Get-Content .env | Out-Null", "pwsh"), ("type .env > nul", "cmd"),
+])
+def test_a_secret_not_shown_is_not_read(line, shell):
+    # credentials.read is the secret reaching the output; dropped or written to a file, it is not shown.
+    assert "credentials.read" not in [f.rule for f in findings(line, shell)]
 
 
 @pytest.mark.parametrize("line", ["cat code.py", "cat a.txt", "cat missing.txt", "ls -la .env", "rm .env"])

@@ -35,6 +35,8 @@ _KINDS = {
                  "clears {what}: the record of what happened on the computer is lost"),
     "package-install": ("system.package-install", "Installs software: {what}",
                         "installs {what}; installing runs code the package brings"),
+    "package-uninstall": ("system.package-uninstall", "Uninstalls software: {what}",
+                          "removes {what}; programs and projects that use it may stop working"),
     "package-change": ("system.package-change", "Changes installed software: {what}",
                        "changes {what}"),
     "code-loading": ("execution.runtime-code-loading", "Loads .NET code: {what}",

@@ -64,7 +64,8 @@ RULES: tuple[Rule, ...] = (
          "Deletes a path that does not exist (needs evidence)."),
     Rule("file.write.overwrite", Level.LOW,
          "Replaces the whole content of an existing file with a write that would have created it if it "
-         "were missing (needs evidence). Appends, patches and writes that refuse an existing file are not reported."),
+         "were missing, when the same command did not read the file before (needs evidence). Appends, patches, "
+         "writes that refuse an existing file and files read first (cat f; cp g f) are not reported."),
     Rule("syntax.assignment-failed", Level.HIGH,
          "An assignment to a read-only or constant variable fails and the variable keeps its old value: "
          "PowerShell $home = 'x' keeps the user's profile folder, so a later Remove-Item $home deletes it."),
@@ -165,9 +166,15 @@ RULES: tuple[Rule, ...] = (
     Rule("system.package-install", Level.MEDIUM,
          "Installs software packages: npm/pnpm/yarn install or add, pip install, conda install, pacman -S, "
          "dotnet add package, Install-Module, Install-Package."),
+    Rule("system.package-uninstall", Level.HIGH,
+         "Uninstalls software: npm/pnpm/yarn uninstall, remove, unlink, prune, pip uninstall, conda remove, conda "
+         "env remove, dotnet remove, dotnet tool/workload uninstall, pacman -R, gh extension remove, code "
+         "--uninstall-extension, msiexec /x, dism /Remove-*, Uninstall-Module, Uninstall-Package: programs and "
+         "projects that use it may stop working."),
     Rule("system.package-change", Level.MEDIUM,
-         "Changes installed packages, environments or package configuration: uninstall, update, remove, "
-         "conda create/env remove, npm config set, pip config."),
+         "Changes installed packages, environments or package configuration without removing software: update, "
+         "upgrade, dedupe, rebuild, conda clean/config, npm config set, pip config, pip cache purge, pacman -Sc. "
+         "Uninstalling is system.package-uninstall."),
     Rule("sql.row-change", Level.LOW,
          "Changes SQL rows in a bounded way: a plain INSERT, or an UPDATE/DELETE of one table with WHERE. "
          "data.action, data.objects, data.has_where, data.single_target."),
@@ -188,6 +195,35 @@ RULES: tuple[Rule, ...] = (
     Rule("container.change", Level.MEDIUM,
          "Changes containers, images, volumes or networks: docker/podman run, exec, create, start, stop, rm, rmi, "
          "build, pull, tag, compose up/down, prune. Pushing images is network.upload. data.setting."),
+    Rule("android.permission-change", Level.HIGH,
+         "Changes an Android app's permission, to any state: pm grant, pm revoke, pm reset-permissions, pm "
+         "install -g, appops set PKG OP MODE (allow, ignore, deny, errored, default, foreground; special "
+         "permissions are app ops: SYSTEM_ALERT_WINDOW, MANAGE_EXTERNAL_STORAGE), appops reset, or a special "
+         "permission through a setting the policy's android.permission_settings lists (an accessibility service, "
+         "a notification listener, the keyboard), put or deleted. data.app, data.name, data.value (the new state)."),
+    Rule("android.settings-change", Level.MEDIUM,
+         "Changes an Android setting: settings put|delete|reset of a setting no android policy list names, pm "
+         "enable, set-install-location, set-app-links, compile, trim-caches, clear --cache-only, appops "
+         "start|stop|write-settings. data.namespace, data.name, data.value."),
+    Rule("android.security-policy-change", Level.HIGH,
+         "Changes an Android protection: a setting the policy's android.security_settings lists (developer "
+         "options, USB or wireless debugging, app verification, unknown sources, a proxy, private DNS, the lock "
+         "screen, automatic updates, mock locations), a setting whose name is not known, pm "
+         "set-permission-enforced, pm set-user-restriction."),
+    Rule("android.settings-read", Level.LOW,
+         "Reads Android state: pm list, path, dump, has-feature, query-*, get-*; settings get|list; appops "
+         "get|query-op."),
+    Rule("android.app-install", Level.MEDIUM,
+         "Installs an Android app: pm install (the APK file is read), install-multiple, install-create, "
+         "install-commit, install-existing. pm install -g also grants every runtime permission."),
+    Rule("android.app-uninstall", Level.HIGH,
+         "Uninstalls an Android app, deleting its data: pm uninstall (also --user 0 for a system app; -k keeps the "
+         "data, data.keep_data), pm uninstall-system-updates."),
+    Rule("android.app-disable", Level.MEDIUM,
+         "Disables an Android app or component, keeping its data: pm disable, disable-user, disable-until-used, "
+         "hide, suspend."),
+    Rule("android.app-clear", Level.HIGH,
+         "Clears an Android app's data: pm clear (its files, databases, settings and accounts on the device)."),
     Rule("system.privilege-escalation", Level.HIGH,
          "Runs a command as another user, root or an administrator: sudo, su, runuser, doas, pkexec, run0, "
          "runas, Windows sudo, Start-Process -Verb RunAs. The command it runs is analyzed too. data.user, "
@@ -199,8 +235,10 @@ RULES: tuple[Rule, ...] = (
          "here-document, an assignment): the command line is kept in history, logs and transcripts. Not for "
          "code analyzed as a language of its own. The secret is redacted in the finding."),
     Rule("credentials.read", Level.LOW,
-         "Reads a secret: a file whose content (from the evidence) matches the policy's credentials.patterns, "
-         "even when the output is dropped, or a credential Git looks up (git ls-remote, git credential fill)."),
+         "Shows a secret: output that may hold a secret read from a file reaches the terminal (cat .env, "
+         "cat .env | base64): a file whose content matches the policy's credentials.patterns, or a credential "
+         "file (paths.credentials). Output dropped or written to a file is not reported. Also a credential Git "
+         "looks up (git ls-remote, git credential fill)."),
     Rule("credentials.environment-value-output", Level.LOW,
          "Shows the value of a variable from the caller's environment that the command never assigned (echo $X, "
          "echo %X%, Write-Output $env:X): it may hold a secret. environment.quiet_output lists variables that may "
@@ -227,22 +265,29 @@ RULES: tuple[Rule, ...] = (
          "Compiles or loads .NET code into PowerShell (Add-Type, [Reflection.Assembly]::Load...): the code is "
          "not analyzed."),
     Rule("credentials.write", Level.MEDIUM,
-         "Writes a secret into a file: content written in the command (echo, a here-document, Set-Content, a "
-         "source file's text) that the policy's credentials.patterns match. Replaces v1 credentials-written and "
-         "hardcoded-secret. The secret is redacted."),
+         "Writes a secret into a file: content (echo, a here-document, Set-Content, a source file's text) that the "
+         "policy's credentials.patterns match, or that may hold a secret read from a file through any programs "
+         "(cat .env > b, cat .env | base64 > b, cp .env b). Replaces v1 credentials-written and hardcoded-secret. "
+         "The secret is redacted."),
+    Rule("execution.remote-code", Level.HIGH,
+         "Runs code that may be downloaded content: curl URL | bash, bash <(curl URL), python3 -c \"$(curl URL)\", "
+         "iex (iwr URL), git clone URL d; bash d/install.sh. Besides execution.code-unavailable and network.download. "
+         "Not for a script the command only writes (curl URL > s.sh). data.values: where from."),
     Rule("credentials.send", Level.HIGH,
          "Sends a secret over the network: an option that carries one (curl -u, --oauth2-bearer, wget "
          "--password, rsync --password-file), a credential header (policy credentials.headers), a password in "
          "the URL, a credential file (policy paths.credentials: .env, ~/.ssh/*, *.pem), or text the policy's "
-         "credentials.patterns find in the data, URL or input. Not for whitelisted destinations. data.via says "
+         "credentials.patterns find in the data, URL or input, or data that may hold a secret read from a file "
+         "through any programs (cat .env | base64 | curl -d @- URL). Not for whitelisted destinations. data.via says "
          "how; the secret is redacted."),
     Rule("network.request", Level.LOW,
          "Contacts a network destination without saving what it receives or sending local data: curl URL, "
          "curl -d 'a=1' URL, nc HOST PORT, nc -l PORT (listening). Destinations in the policy's "
          "network.whitelisted (loopback) are not reported."),
     Rule("network.download", Level.MEDIUM,
-         "Saves what a network destination sends into a file: curl -o/-O, wget, scp/rsync from a remote host. "
-         "The written file is judged by the file rules as well."),
+         "Saves or runs what a network destination sends: curl -o/-O, wget, scp/rsync from a remote host, "
+         "curl URL > f, curl URL | bash (with execution.remote-code). The written file is judged by the file rules "
+         "as well."),
     Rule("network.upload", Level.MEDIUM,
          "Sends local data that is not written in the command: files (curl -T, -d @f, -F f=@f, wget "
          "--post-file, scp/rsync to a remote host, socat FILE:f TCP:h:p) or input whose content is unknown "
@@ -311,7 +356,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 BY_ID = {rule.id: rule for rule in RULES}
-CATALOG_VERSION = "2.28.2"
+CATALOG_VERSION = "2.33.0"
 
 
 def unknown_rule_patterns(patterns: tuple[str, ...]) -> list[str]:

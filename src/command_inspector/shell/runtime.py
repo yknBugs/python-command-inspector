@@ -22,15 +22,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
-from ..core.effects import Action, Effect, Reach, Span
+from ..core.effects import Action, Effect, Reach, Remote, Span
 from ..core.evidence import Effort, Evidence, FileKind, Stat, Unavailable
 from ..core.limits import Limits
 from ..core.paths import FsPath, PathStyle, ResolvedPath, UnresolvedPath, UnresolvedReason, resolve
 from ..core.state import FileFact, FsView, State, Status, join_states
 from ..core.processes import selects_own
-from ..core.targets import (ContentTarget, CredentialTarget, FileTarget, DeviceTarget, ProcessTarget, ProgramTarget, Stream, Target, TargetClassifier,
-                            TerminalTarget, UnknownReason, UnknownTarget)
-from ..core.text import Text, TextKind
+from ..core.targets import (ContentTarget, CredentialTarget, FileTarget, DeviceTarget, NetworkTarget, ProcessTarget, ProgramTarget,
+                            RemoteCodeTarget, Stream, Target, TargetClassifier, TerminalTarget, UnknownReason, UnknownTarget)
+from ..core.text import DOWNLOADED, SECRET, Tag, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, join_values
 
 
@@ -91,6 +91,19 @@ class Outcome:
         return Outcome(None if self.ok is None else function(self.ok),
                        None if self.fail is None else function(self.fail),
                        tuple(replace(j, state=function(j.state)) for j in self.jumps))
+
+    def ended(self, limits: Limits) -> Outcome:
+        """The outcome of a whole process (``bash -c CODE``, a script, a
+        remote command): its ``exit`` (or a ``return``, ``break`` left over)
+        ends that process only, with that status; the caller goes on."""
+        if not self.jumps:
+            return self
+        ok, fail = self.ok, self.fail
+        for jump in self.jumps:
+            split = Outcome.of(jump.state, jump.status)
+            ok = join_states(ok, split.ok, limits)
+            fail = join_states(fail, split.fail, limits)
+        return Outcome(ok, fail)
 
     def after(self, entry: State, limits: Limits) -> State | None:
         """The state where the next command starts, whatever this one returned.
@@ -163,6 +176,10 @@ def _run_code(ctx: Context, nested, run, state: State, io: Io, span: Span | None
         extra["positional"] = run.positional
     if run.env:
         extra["env"] = dict(run.env)
+    if run.remote is not None:
+        extra["remote"] = run.remote
+        if run.directory is not None:
+            extra["directory"] = run.directory
     return nested(language, run.code, state, io, span, **extra)
 
 
@@ -250,6 +267,7 @@ class OpenFile:
     before: FileKind | None = None
     original: FileKind | None = None
     clobbers: bool = True
+    read_before: bool = False        # the file was read before the redirection truncated it
 
 
 # Diagnostics ------------------------------------------------------------------------
@@ -279,13 +297,55 @@ class Context:
     depth: int = 0
     # Scripts the command wrote, to inspect after it (path key -> language, path, state, span, depth).
     scripts: dict = field(default_factory=dict)
+    # The machine the code being analyzed runs on, when it is not this one.
+    remote: Remote | None = None
     anchor: Span | None = None       # the command running code read from a file: its effects point there
     source: str = ""                  # the command's own text, as the shell wrapping it sees it
+    # Files read so far, possibly, in the order the command runs: (path, recursive).
+    reads: list = field(default_factory=list)
+    # Secrets read from files, as written there (never in the command's own text) -> the file.
+    secrets: dict = field(default_factory=dict)
+    # Files whose content is known by its path only: path text -> FsPath (for Opaque.source).
+    sources: dict = field(default_factory=dict)
+    # Sites of the requests a downloaded tag may point to, and those whose download was saved or run.
+    requests: set[int] = field(default_factory=set)
+    used_downloads: set = field(default_factory=set)
     _next_id: int = 1
 
     def new_id(self) -> int:
         self._next_id += 1
         return self._next_id
+
+    def was_read(self, target: Target) -> bool:
+        """``target``'s file was read, possibly, earlier in the command: by
+        itself, or within a folder read recursively (``cp -r d e``)."""
+        path = getattr(target, "path", None)
+        if not isinstance(path, FsPath) or path.key() is None:
+            return False
+        key = path.key()
+        return any(read.key() == key or recursive and path.within(read) is True for read, recursive in self.reads)
+
+    @contextmanager
+    def pipeline(self) -> Iterator[Callable[[], None]]:
+        """The commands of a pipeline run at once: a read in one of them is not
+        before another's write (``cat f | sort > f`` empties f first). Each
+        starts from the reads before the pipeline; afterwards all count. The
+        callable starts the next command; reads so far then count for it too
+        when the command before has finished (``(Get-Content f) | ...``)."""
+        start = list(self.reads)
+        seen: list = []
+
+        def next_command(finished: bool = False) -> None:
+            nonlocal start
+            seen.extend(self.reads[len(start):])
+            if finished:
+                start = list(self.reads)
+            self.reads[:] = start
+        try:
+            yield next_command
+        finally:
+            seen.extend(self.reads[len(start):])
+            self.reads[:] = start + [read for read in seen if read not in start]
 
     def step(self) -> None:
         self.steps += 1
@@ -345,30 +405,179 @@ class Context:
                          command=effect.command or command,
                          span=self.anchor if self.anchor is not None else effect.span or span,
                          before=effect.before or self.observe(state, effect.target), original=original)
+        if effect.action is Action.WRITE and not effect.read_before and self.was_read(effect.target):
+            effect = replace(effect, read_before=True)
+        if effect.action in (Action.WRITE, Action.APPEND) and effect.content is not None:
+            effect = replace(effect, content=effect.content.tagged(self.taint(effect.content, state)))
+        if effect.action is Action.READ and isinstance(effect.target, FileTarget) \
+                and isinstance(effect.target.path, FsPath) and effect.target.path.key() is not None:
+            self.reads.append((effect.target.path, bool(effect.recursive)))
         self.effects.append(effect)
+        if isinstance(effect.target, NetworkTarget) and effect.target.site:
+            self.requests.add(effect.target.site)
         state = apply_effect(self, state, effect)
         if effect.action is Action.READ and isinstance(effect.target, FileTarget) and not effect.recursive:
             self.secret_read(state, effect)
         else:
             self.check_written(effect, state)
+        if effect.action in (Action.WRITE, Action.APPEND) and effect.content is not None:
+            self.use_downloads(effect.content.tags)
+        if effect.action is Action.EXECUTE and isinstance(effect.target, (ProgramTarget, FileTarget)) \
+                and isinstance(effect.target.path, FsPath):
+            # A program or script file whose content may be downloaded runs.
+            tags = state.files.tags(effect.target.path)
+            state = self.remote_code(state, tags, effect.command or "", effect.span)
         return state
 
     def secret_read(self, state: State, effect: Effect) -> None:
-        """credentials.read: a file read whose content, as the evidence (or an
-        earlier write) shows it, holds a secret by ``credentials.patterns``.
-        The read is what counts, wherever its output goes. Only the content
-        decides: neither the file's name nor a header name in code does.
+        """A file read: the secrets its content holds, as the evidence (or an
+        earlier write) shows it, are remembered, so its content is known to
+        hold them wherever it goes (credentials.read when it is shown).
         content.prompt-injection: the content holds instructions aimed at a
         model by ``content.prompt_injection``."""
-        content, _ = self.read_code(effect.target.path, state)               # type: ignore[union-attr]
+        path = effect.target.path                                            # type: ignore[union-attr]
+        if isinstance(path, FsPath) and path.known is not None:
+            self.sources[path.known] = path
+        content, _ = self.read_code(path, state)
         if content is None:
             return
-        if self.classifier.policy.credentials.secret_in(content):
-            self.effects.append(replace(effect, target=CredentialTarget(
-                effect.command or "", "file", False, effect.target.describe()), content=None))
+        self.remember_secrets(content, path)
         if self.classifier.policy.content.injection_in(content):
             self.effects.append(replace(effect, target=ContentTarget(effect.target.describe(), "prompt-injection"),
                                         content=None))
+
+    # What values may hold ----------------------------------------------------------
+    def remember_secrets(self, content: str, path: FsPath) -> None:
+        for secret in self.classifier.policy.credentials.secrets_in(content):
+            if secret not in self.source:      # written in the command: credentials.exposed, not read
+                self.secrets.setdefault(secret, path.describe())
+
+    def taint(self, value: Value, state: State | None = None) -> frozenset[Tag]:
+        """What ``value`` may hold: the tags of its unknown parts, a secret
+        read from a file in its known parts, and the content of a credential
+        file (``paths.credentials``) or of a file this command tagged."""
+        tags = set(value.tags)
+        for option in value:
+            for opaque in option.opaques:
+                path = self.sources.get(opaque.source) if opaque.source is not None else None
+                if path is not None:
+                    tags |= self.path_tags(path, state)
+            known = "".join(s for s in option.segments if isinstance(s, str))
+            if known and self.secrets:
+                tags.update(Tag(SECRET, origin) for secret, origin in self.secrets.items() if secret in known)
+        return frozenset(tags)
+
+    def path_tags(self, path: FsPath, state: State | None, *, recursive: bool = False) -> frozenset[Tag]:
+        """What a file holds by where it is: a credential file, or one this
+        command wrote tagged content to (a download, a copy of a secret)."""
+        tags = set(state.files.tags(path)) if state is not None else set()
+        if self.classifier.credential_file(path, recursive=recursive):
+            tags.add(Tag(SECRET, path.describe()))
+        return frozenset(tags)
+
+    def file_tags(self, path: FsPath, state: State, *, recursive: bool = False) -> frozenset[Tag]:
+        """What a file's content may hold, as this point of the command sees it."""
+        tags = set(self.path_tags(path, state, recursive=recursive))
+        if not recursive and path.key() is not None:
+            content = self.fs(state).read(path)
+            if isinstance(content, Value):
+                tags |= self.taint(content, state)
+                for option in content:
+                    known = "".join(s for s in option.segments if isinstance(s, str))
+                    tags.update(Tag(SECRET, path.describe()) for s in self.classifier.policy.credentials.secrets_in(known)
+                                if s not in self.source)
+        return frozenset(tags)
+
+    def taint_result(self, call, result, state: State):  # type: ignore[no-untyped-def]
+        """What a modeled command's output and written files may hold (:meth:`spread`)."""
+        inputs = ([call.stdin] if call.piped or call.stdin_read else []) + [Value.of(a.text) for a in call.args]
+        effects, tags = self.spread(call.name, result.effects, inputs, state)
+        if not tags:
+            return replace(result, effects=effects) if effects != result.effects else result
+        # Error messages say what went wrong, not what the program read.
+        return replace(result, effects=effects, stdout=result.stdout.tagged(tags))
+
+    def spread(self, name: str, effects: Iterable[Effect], inputs: Iterable[Value],
+               state: State) -> tuple[list[Effect], frozenset[Tag]]:
+        """What a command's output and written files may hold. A network
+        command's are downloaded (each request gets a site the tag points back
+        to); any other command's hold what its input (from a pipe or a file:
+        tr, base64 and jq do not say they read it), its arguments and the
+        files it reads hold: no command removes a tag. Returns the effects,
+        with tagged written content, and the tags of its output."""
+        effects = list(effects)
+        tags: set[Tag] = set()
+        network = False
+        for index, effect in enumerate(effects):
+            target = effect.target
+            if isinstance(target, NetworkTarget) and effect.action in (Action.SEND, Action.RECEIVE):
+                network = True
+                if not target.whitelisted:
+                    site = self.new_id()
+                    effects[index] = replace(effect, target=replace(target, site=site))
+                    tags.add(Tag(DOWNLOADED, target.describe(), site))
+        if not network:
+            for value in inputs:
+                tags |= self.taint(value, state)
+            for effect in effects:
+                path = getattr(effect.target, "path", None)
+                if effect.action is Action.READ and isinstance(effect.target, FileTarget) and isinstance(path, FsPath):
+                    tags |= self.file_tags(path, state, recursive=bool(effect.recursive))
+        if not tags:
+            return effects, frozenset()
+        found = frozenset(tags)
+        for index, effect in enumerate(effects):
+            if effect.action in (Action.WRITE, Action.APPEND) and isinstance(effect.target, FileTarget):
+                content = effect.content if effect.content is not None else \
+                    Value.opaque(TextKind.ANY, f"what {name} wrote", tags=found)
+                effects[index] = replace(effect, content=content.tagged(found))
+        if not network and any(t.kind == DOWNLOADED for t in found) and any(
+                e.action is Action.UNKNOWN and isinstance(e.target, UnknownTarget)
+                and e.target.reason is UnknownReason.CODE_UNAVAILABLE for e in effects):
+            # Code it cannot read, from downloaded input: python3 - < <(curl URL).
+            effects.append(Effect(Action.EXECUTE, RemoteCodeTarget(name, _origins(found, DOWNLOADED))))
+            self.use_downloads(found)
+        return effects, found
+
+    def redirected(self, effect: Effect, state: State | None) -> Effect:
+        """A redirection's write, recorded when it closes: what its content
+        may hold, and a download it saves."""
+        if effect.content is None:
+            return effect
+        effect = replace(effect, content=effect.content.tagged(self.taint(effect.content, state)))
+        self.use_downloads(effect.content.tags)
+        return effect
+
+    def inherited(self, state: State, stdin: Value | None, args: Iterable = ()) -> frozenset[Tag]:
+        """What the output of a program that is not modeled may hold: whatever
+        its input and arguments hold. Nothing is dropped by default."""
+        tags = set(self.taint(stdin, state)) if stdin is not None else set()
+        for arg in args:
+            tags |= self.taint(Value.of(arg.text), state)
+        return frozenset(tags)
+
+    def remote_code(self, state: State, tags: frozenset[Tag], command: str, span: Span | None) -> State:
+        """execution.remote-code: code that may be downloaded content runs."""
+        if not any(t.kind == DOWNLOADED for t in tags):
+            return state
+        self.use_downloads(tags)
+        return self.emit(state, Effect(Action.EXECUTE, RemoteCodeTarget(command, _origins(tags, DOWNLOADED))),
+                         command=command, span=span)
+
+    def use_downloads(self, tags: frozenset[Tag]) -> None:
+        """A download that is saved or run: its request is network.download.
+        The request's effect, recorded before anyone knew, is marked saved in
+        place (the trace holds one request, not two). It is found by its site:
+        written-script analysis replaces effects, so no reference is kept."""
+        sites = {tag.site for tag in tags if tag.kind == DOWNLOADED and tag.site in self.requests
+                 and tag.site not in self.used_downloads}
+        if not sites:
+            return
+        self.used_downloads |= sites
+        for index, effect in enumerate(self.effects):
+            target = effect.target
+            if isinstance(target, NetworkTarget) and target.site in sites and not target.saved:
+                self.effects[index] = replace(effect, target=replace(target, saved=True))
 
     def check_written(self, effect: Effect, state: State | None) -> None:
         """content.written-source-syntax-error: after the write (``state``),
@@ -389,8 +598,10 @@ class Context:
         language = script_language(known, content)
         if language is not None and path.key() is not None:
             # Inspected after the command (api), as if it ran: the last write decides its content.
-            self.scripts.pop(path.key(), None)
-            self.scripts[path.key()] = (language, path, state, effect.span, self.depth + 1)
+            # A script written on another machine runs there; its path is that machine's.
+            key = (self.remote, path.key())
+            self.scripts.pop(key, None)
+            self.scripts[key] = (language, path, state, effect.span, self.depth + 1, self.remote)
         if not may_be_source(known):
             return
         found = syntax_error(known, content, self.limits)
@@ -430,6 +641,24 @@ class Context:
             yield
         finally:
             self.anchor = saved
+
+    @contextmanager
+    def remote_run(self, remote: Remote, span: Span | None) -> Iterator[None]:
+        """Run code on another machine (``ssh HOST CMD``, ``docker exec``,
+        ``adb shell``): a POSIX system whose files the evidence does not
+        describe, so none is used. What it does is marked ``remote`` (the
+        innermost machine, for ``ssh a ssh b CMD``) and placed at the command
+        that sends it."""
+        saved = self.remote, self.style, self.classifier
+        start = len(self.effects)
+        self.remote, self.style, self.classifier = remote, PathStyle.POSIX, self.classifier.remote()
+        try:
+            with self.anchored(span), self.evidence.disabled():
+                yield
+        finally:
+            self.remote, self.style, self.classifier = saved
+            self.effects[start:] = [e if e.remote is not None else replace(e, remote=remote)
+                                    for e in self.effects[start:]]
 
     @contextmanager
     def lowered(self, span: Span | None) -> Iterator[None]:
@@ -490,21 +719,38 @@ class Context:
         return None if isinstance(head, Unavailable) else _is_binary(head)
 
     def unknown(self, state: State, reason: UnknownReason, subject: str, span: Span | None,
-                *, command: str | None = None, candidates: tuple[str, ...] = (), site_certain: bool = False) -> State:
-        """Anything may happen here: record it and stop trusting the filesystem."""
+                *, command: str | None = None, candidates: tuple[str, ...] = (), site_certain: bool = False,
+                code: Value | None = None) -> State:
+        """Anything may happen here: record it and stop trusting the filesystem.
+        ``code``: the code that cannot be read, when it is a value (input,
+        an argument, a file's content): downloaded, it is remote code."""
         self.diagnostics.append(Diagnostic(reason, subject, self.anchor if self.anchor is not None else span))
-        return self.emit(state, Effect(Action.UNKNOWN, UnknownTarget(reason, subject, candidates, site_certain)),
-                         command=command, span=span)
+        state = self.emit(state, Effect(Action.UNKNOWN, UnknownTarget(reason, subject, candidates, site_certain)),
+                          command=command, span=span)
+        if code is not None:
+            tags = self.taint(code, state)
+            state = self.remote_code(state, tags, command or "", span)
+            self.use_downloads(tags)
+        return state
 
     def write_output(self, state: State, sink: Sink, data: Value, *, command: str | None, span: Span | None,
                      stream: Stream = Stream.STDOUT) -> State:
         if data.known == ("",):
             return state
         if isinstance(sink, TerminalSink):
-            return self.emit(state, Effect(Action.OUTPUT, TerminalTarget(sink.stream), data), command=command, span=span)
+            state = self.emit(state, Effect(Action.OUTPUT, TerminalTarget(sink.stream), data), command=command, span=span)
+            # credentials.read: what is shown may hold a secret read from a file.
+            for origin in _origins(self.taint(data, state), SECRET):
+                state = self.emit(state, Effect(Action.READ, CredentialTarget(command or "", "output", False, origin)),
+                                  command=command, span=span)
+            return state
         if isinstance(sink, BufferSink):
             return state.with_buffer(sink.buffer, data, self.limits)
         return state
+
+
+def _origins(tags: Iterable[Tag], kind: str) -> tuple[str, ...]:
+    return tuple(sorted({t.origin for t in tags if t.kind == kind}))
 
 
 def literal_file_name(text: Text, separators: str) -> str | None:
@@ -549,7 +795,8 @@ def apply_effect(context: Context, state: State, effect: Effect) -> State:
         return state
     if action is Action.WRITE and effect.recursive is not False and effect.recursive is not None:
         # A tree written (git clone, cp -r): the path and everything below it changed.
-        return replace(state, files=state.files.record(path, FileFact(None, subtree=True), context.limits))
+        tags = effect.content.tags if effect.content is not None else frozenset()
+        return replace(state, files=state.files.record(path, FileFact(None, subtree=True, tags=tags), context.limits))
     if action is Action.WRITE:
         content = effect.content if path.key() is not None else None
         return replace(state, files=state.files.record(path, FileFact(FileKind.FILE, content), context.limits))

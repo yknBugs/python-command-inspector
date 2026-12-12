@@ -49,9 +49,10 @@ class _Request:
     def literal(self, call: Invocation, text: Text, where: str, *, unknown_is_upload: bool = True) -> None:
         """Data written in the command: a secret in it is sent (and
         visible); an unknown part may be local data (v1: an upload)."""
-        if call.paths.secret(text):                          # type: ignore[attr-defined]
+        if call.paths.secret(text) or call.paths.holds_secret(Value.of(text)):  # type: ignore[attr-defined]
             self.credentials.append(f"a secret in {where}")
-            self.visible.append(where)
+            if call.paths.written_secret(text):              # type: ignore[attr-defined]
+                self.visible.append(where)
         if unknown_is_upload and text.known is None:
             self.sent.append(f"{where} ({text.describe()})")
 
@@ -68,8 +69,8 @@ class _Request:
         self.sent.append(text.describe())
         if call.paths.credential_file(target, recursive=recursive):  # type: ignore[attr-defined]
             self.credentials.append(f"the credential file {text.describe()}")
-        elif content.single is not None and content.single.known is not None and \
-                call.paths.secret(content.single.known):      # type: ignore[attr-defined]
+        elif call.paths.holds_secret(content) or call.paths.file_holds_secret(target):  # type: ignore[attr-defined]
+            # A secret in its content, or what this command put there (cp .env b; curl -d @b).
             self.credentials.append(f"a secret in {text.describe()}")
 
     def stdin(self, call: Invocation, where: str = "standard input") -> None:
@@ -79,7 +80,8 @@ class _Request:
             return
         self.sent.append(where)
         known = call.stdin.single.known if call.stdin.single is not None else None
-        if known is not None and call.paths.secret(known):   # type: ignore[attr-defined]
+        if known is not None and call.paths.secret(known) or call.paths.holds_secret(call.stdin):  # type: ignore[attr-defined]
+            # Even through base64 or sha256sum: what came from a secret may still be one.
             self.credentials.append(f"a secret in {where}")
 
     def effects(self, call: Invocation, destination: Text, endpoint: Endpoint, *, saved: bool = False,
@@ -387,11 +389,12 @@ def _header_value(call: Invocation, name: Text, value: Text, request: _Request) 
         request.credentials.append(f"the {name.known.strip()} header")
         # "Bearer " alone (an empty variable after it) shows no secret.
         shown = re.sub(r"(?i)^\s*(?:bearer|basic|token|digest|negotiate|ntlm)\b", "", value.known or "").strip()
-        if value.known is not None and shown:
+        if value.known is not None and shown and call.paths.written(shown):  # type: ignore[attr-defined]
             request.visible.append(f"the {name.known.strip()} header")
-    elif call.paths.secret(value):                                          # type: ignore[attr-defined]
+    elif call.paths.secret(value) or call.paths.holds_secret(Value.of(value)):  # type: ignore[attr-defined]
         request.credentials.append("a secret in a header")
-        request.visible.append("a header")
+        if call.paths.written_secret(value):                                # type: ignore[attr-defined]
+            request.visible.append("a header")
 
 
 def _cert_file(text: Text) -> Text:

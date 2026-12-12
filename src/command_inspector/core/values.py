@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 from .limits import Limits
-from .text import EMPTY, Opaque, Text, TextKind, join_kind
+from .text import EMPTY, Opaque, Tag, Text, TextKind, join_kind, tags_of
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -48,8 +48,9 @@ class Value:
         return Value((text,))
 
     @staticmethod
-    def opaque(kind: TextKind, origin: str, source: str | None = None, *, variable: str | None = None) -> Value:
-        return Value((Text.opaque(kind, origin, source, variable=variable),))
+    def opaque(kind: TextKind, origin: str, source: str | None = None, *, variable: str | None = None,
+               tags: frozenset[Tag] = frozenset()) -> Value:
+        return Value((Text.opaque(kind, origin, source, variable=variable, tags=tags),))
 
     def __iter__(self) -> Iterator[Text]:
         return iter(self.options)
@@ -79,6 +80,18 @@ class Value:
 
     def concat(self, other: Value, limits: Limits) -> Value:
         return Value((a + b for a in self.options for b in other.options), limits)
+
+    @property
+    def tags(self) -> frozenset[Tag]:
+        """What the unknown parts of any alternative may hold."""
+        return tags_of(self.options)
+
+    def tagged(self, tags: frozenset[Tag]) -> Value:
+        if not tags or all(not o.opaques for o in self.options):
+            return self
+        tagged = Value.__new__(Value)
+        object.__setattr__(tagged, "options", tuple(o.tagged(tags) for o in self.options))
+        return tagged
 
     def describe(self) -> str:
         if len(self.options) == 1:
@@ -123,7 +136,8 @@ def widen(texts: Iterable[Text], origin: str, keep: int | None = None) -> Text:
     candidates = tuple(dict.fromkeys(expanded))
     if len(candidates) > _CANDIDATES:
         candidates = ()
-    return Text((common,)) + Text((Opaque(join_kind(remainders), origin, None, candidates),))  # type: ignore[arg-type]
+    return Text((common,)) + Text((Opaque(join_kind(remainders), origin, None, candidates,  # type: ignore[arg-type]
+                                          tags=tags_of(texts)),))
 
 
 #: Widened values remember at most this many alternatives, for explanations
@@ -168,7 +182,7 @@ def split_empty(value: Value, limits: Limits) -> Value:
         for segment in option.segments:
             if isinstance(segment, Opaque) and segment.kind is TextKind.ANY:
                 filled = Opaque(TextKind.NONEMPTY, segment.origin, segment.source,
-                                tuple(c for c in segment.candidates if c), segment.variable)
+                                tuple(c for c in segment.candidates if c), segment.variable, segment.tags)
                 variants = [v for base in variants for v in (base, [*base, filled])]
             else:
                 variants = [[*base, segment] for base in variants]

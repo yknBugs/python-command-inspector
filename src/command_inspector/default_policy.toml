@@ -411,6 +411,34 @@ sensitive_config = [
   'web\.browser', 'browser\..*\.(cmd|path)', 'man\..*\.(cmd|path)', 'core\.sshcommand',
 ]
 
+[android]
+# Android settings (settings put NAMESPACE KEY VALUE), as regular expressions
+# matching the whole name, case-insensitive, in any namespace.
+# Settings that give an app a special permission: what it may see or do on
+# the user's behalf. Putting or deleting one is android.permission-change
+# (HIGH), whatever the new value.
+permission_settings = [
+  'enabled_accessibility_services', 'accessibility_enabled', 'accessibility_shortcut_target_service',
+  'accessibility_button_targets', 'touch_exploration_granted_accessibility_services',
+  'enabled_notification_listeners', 'enabled_notification_assistant',
+  'enabled_notification_policy_access_packages', 'enabled_input_methods', 'default_input_method',
+  'autofill_service', 'credential_service', 'credential_service_primary', 'voice_interaction_service',
+  'voice_recognition_service', 'assistant', 'enabled_vr_listeners', 'sms_default_application',
+  'dialer_default_application',
+]
+# Settings that turn protections off or on: developer options, debugging,
+# app verification and sources, traffic routing, the lock screen, updates.
+# Changing one is android.security-policy-change (HIGH).
+security_settings = [
+  'development_settings_enabled', 'adb_enabled', 'adb_wifi_enabled', 'adb_allowed_connection_time',
+  'install_non_market_apps', 'package_verifier_.*', 'verifier_verify_adb_installs', 'upload_apk_enable',
+  'hidden_api_policy.*', 'private_dns_(mode|specifier)', 'http_proxy', 'global_http_proxy_.*',
+  'ota_disable_automatic_update', 'lockscreen\..*', 'lock_screen_.*', 'mock_location', 'allow_mock_location',
+  'mock_location_app', 'location_mode', 'location_providers_allowed', 'debug_app', 'wait_for_debugger',
+  'enable_gpu_debug_layers', 'gpu_debug_app', 'gpu_debug_layers.*',
+  'secure_frp_mode', 'require_password_to_decrypt', 'bluetooth_hci_log',
+]
+
 [credentials]
 # Regular expressions (Python syntax) that find a secret in literal text: the
 # data a command sends, a URL, a header value, input whose content is known.

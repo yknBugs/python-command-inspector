@@ -261,7 +261,7 @@ class _Run:
         if name == "extension" and sub in ("install", "upgrade"):
             self.add(_package("package-install", "gh extensions", operands, "every gh extension"))
         if name == "extension" and sub == "remove":
-            self.add(_package("package-change", "gh extensions", operands))
+            self.add(_package("package-uninstall", "gh extensions", operands))
         if name == "extension" and sub == "exec":
             what = operands[0].describe() if operands else "an extension"
             self.add(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.CODE_UNAVAILABLE, f"gh extension {what}")))

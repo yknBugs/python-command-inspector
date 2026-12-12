@@ -16,7 +16,7 @@ def rules(line, shell="bash"):
 
 
 @pytest.mark.parametrize("line, shell, expected", [
-    ("vim a.txt", "bash", ["file.write.overwrite"]),
+    ("vim a.txt", "bash", []),                          # it reads the file it writes back
     ("nano new.txt", "bash", []),
     ("view a.txt", "bash", []),
     ("vim /etc/hosts", "bash", ["file.read.outside-workspace", "file.write.outside-workspace", "file.write.sensitive"]),
@@ -24,7 +24,7 @@ def rules(line, shell="bash"):
     ("emacs --eval '(shell-command \"x\")'", "bash", ["execution.code-unavailable"]),
     ("code .", "bash", []),
     ("code --install-extension ms-python.python", "bash", ["system.package-install"]),
-    ("notepad a.txt", "cmd", ["file.write.overwrite"]),
+    ("notepad a.txt", "cmd", []),
 ])
 def test_editors(line, shell, expected):
     assert rules(line, shell) == expected

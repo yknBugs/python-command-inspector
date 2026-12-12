@@ -37,14 +37,37 @@ def test_install(line):
 
 
 @pytest.mark.parametrize("line", [
-    "npm uninstall x", "npm update", "npm audit fix", "npm config set registry https://r.example",
-    "npm cache clean --force", "pnpm remove x", "yarn remove x", "yarn upgrade", "pip uninstall -y x",
-    "pip cache purge", "pip config set global.index-url https://x.example", "conda remove x", "conda clean --all",
-    "conda env remove -n x", "dotnet add package X", "dotnet tool install -g x", "dotnet nuget add source x",
-    "dotnet workload install x", "pacman -Rns vim", "pacman -Scc",
+    "npm update", "npm audit fix", "npm config set registry https://r.example", "npm dedupe", "npm rebuild",
+    "npm cache clean --force", "yarn upgrade", "pip cache purge", "pip config set global.index-url https://x.example",
+    "conda clean --all", "dotnet add package X", "dotnet tool install -g x", "dotnet nuget add source x",
+    "dotnet workload install x", "pacman -Scc",
 ])
 def test_change(line):
-    assert "system.package-change" in rules(line)
+    assert rules(line) == ["system.package-change"]
+
+
+@pytest.mark.parametrize("line, shell", [
+    ("npm uninstall x", "bash"), ("npm rm -g typescript", "bash"), ("npm unlink x", "bash"), ("npm prune", "bash"),
+    ("pnpm remove x", "bash"), ("yarn remove x", "bash"), ("yarn global remove x", "bash"),
+    ("pip uninstall -y x", "bash"), ("pip3 uninstall x y", "bash"), ("python3 -m pip uninstall x", "bash"),
+    ("conda remove x", "bash"), ("conda uninstall x", "bash"), ("conda env remove -n x", "bash"),
+    ("mamba remove x", "bash"), ("dotnet remove package X", "bash"), ("dotnet tool uninstall -g x", "bash"),
+    ("dotnet workload uninstall maui", "bash"), ("pacman -Rns vim", "bash"), ("pacman -R vim", "bash"),
+    ("code --uninstall-extension ms-python.python", "bash"),
+    ("pip uninstall x", "cmd"), ("npm uninstall x", "cmd"), ("npm uninstall x", "pwsh"),
+    ("Uninstall-Module PSReadLine", "pwsh"), ("Uninstall-Package x -Force", "pwsh"),
+    ("Uninstall-Module -Name x -AllVersions", "pwsh"),
+])
+def test_uninstall(line, shell):
+    assert "system.package-uninstall" in rules(line, shell)
+    assert "system.package-change" not in rules(line, shell)
+
+
+def test_uninstall_names_what_is_removed():
+    [finding] = [f for f in Analyzer().analyze_report("conda env remove -n old", "/w").findings
+                 if f.rule == "system.package-uninstall"]
+    assert finding.title == "Uninstalls software: conda packages or environments old"
+    assert not rules("Uninstall-Module x -WhatIf", "pwsh")     # only says what it would do
 
 
 @pytest.mark.parametrize("line", [
@@ -59,9 +82,10 @@ def test_quiet(line):
 
 
 def test_levels():
-    found = {f.rule: f.level.name for line in ("npm install x", "npm uninstall x")
+    found = {f.rule: f.level.name for line in ("npm install x", "npm uninstall x", "npm update")
              for f in Analyzer().analyze_report(line, "/w").findings}
-    assert found == {"system.package-install": "MEDIUM", "system.package-change": "MEDIUM"}
+    assert found == {"system.package-install": "MEDIUM", "system.package-uninstall": "HIGH",
+                     "system.package-change": "MEDIUM"}
 
 
 # Scripts in package.json are analyzed.
