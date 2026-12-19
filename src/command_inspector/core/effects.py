@@ -1,6 +1,7 @@
 """Effects: an action applied to a target, the unit every command reduces to."""
 from __future__ import annotations
 
+from typing import Any
 from dataclasses import dataclass
 from enum import Enum
 
@@ -116,9 +117,14 @@ class Effect:
     script_path: str | None = None
     read_before: bool = False
     remote: Remote | None = None
+    # CREATE of a link (ln -s, mklink /J, New-Item -ItemType SymbolicLink): what it points to.
+    # Paths under the link then name paths under it (State.links).
+    link: Any = None
 
     def describe(self) -> str:
         text = f"{self.action.value} {self.target.describe()}"
+        if self.link is not None:
+            text += f" -> {self.link.describe()}"
         if self.recursive:
             text += " (recursive)"
         elif self.recursive is None:

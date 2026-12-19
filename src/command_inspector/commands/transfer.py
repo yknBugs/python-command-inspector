@@ -15,12 +15,19 @@ directory with everything in it) and writes it at the destination.
 A write that may replace an existing file clobbers it unless ``-n``
 (``--no-clobber``, ``--update=none``), ``-i`` (asks first) or ``-b``
 (``--backup``, which keeps the old file) is given.
+
+``cp -s`` (``--symbolic-link``) and ``cp -l`` (``--link``) copy nothing:
+they make links, as ``ln -s`` and ``ln`` do (a symbolic link's relative
+source only in the working directory, else cp fails). With ``-r`` a
+directory becomes directories of links, one per file: the files the
+evidence lists, or, when it cannot list them, the copied directory stands
+for the source (paths under it are the source's).
 """
 from __future__ import annotations
 
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind, Stat
-from ..core.paths import FsPath
+from ..core.paths import FsPath, link_destination
 from ..core.state import Status
 from ..core.text import Text, TextKind
 from ..core.values import Value
@@ -88,9 +95,14 @@ def _transfer(call: Invocation, *, move: bool) -> CommandResult:
     into = False if no_target else True if directory is not None or len(sources) > 1 or parents \
         else _into(call, destination)
     statuses: list[Status] = []
+    symbolic = not move and bool(parsed.has("-s", "--symbolic-link"))
+    linking = symbolic or (not move and bool(parsed.has("-l", "--link")))
     for source in sources:
         target = call.paths.target(source.text)
         info = _stat(call, target)
+        if linking:
+            statuses.append(_link(call, source, destination, into, info, recursive, symbolic, parents, result))
+            continue
         if move:
             result.effects.append(Effect(Action.DELETE, target, recursive=True, force=True))
         else:
@@ -115,6 +127,65 @@ def _transfer(call: Invocation, *, move: bool) -> CommandResult:
     if parsed.has("-v", "--verbose"):
         result.stdout = Value.opaque(TextKind.ANY, f"{call.name} progress")
     return result
+
+
+def _link(call: Invocation, source: Arg, destination: Arg, into: bool | None, info: Stat | None,
+          recursive: bool | None, symbolic: bool, parents: bool, result: CommandResult) -> Status:
+    """``cp -s`` / ``cp -l`` of one source: links, not copies."""
+    if info is not None and info.kind is FileKind.MISSING:
+        return Status.FAILURE
+    directory = info is not None and info.kind is FileKind.DIRECTORY
+    if directory and recursive is False:
+        return Status.FAILURE                       # cp: -r not specified; omitting directory
+    known = source.known
+    relative = known is not None and not known.startswith("/")
+    name = source.text if parents else _last_name(source)
+    status = Status.UNKNOWN if info is None else Status.SUCCESS
+    for reading in ((True,) if into is True else (False,) if into is False else (True, False)):
+        link = _join(destination.text, name) if reading else destination.text
+        reach = Reach.POSSIBLE if into is None else Reach.CERTAIN
+        if symbolic and relative and "/" in (link.known or "/"):
+            # cp: can make relative symbolic links only in current directory
+            status = Status.FAILURE if into is not None else Status.UNKNOWN
+            continue
+        pointed = call.paths.resolve(link_destination(link, source.text, symbolic, "/") if symbolic else source.text)
+        if not isinstance(pointed, FsPath):
+            result.effects.append(Effect(Action.WRITE, call.paths.target(link), recursive=directory or None,
+                                         reach=reach))
+            continue
+        if directory:
+            _link_tree(call, pointed, link, result, reach)
+        else:
+            result.effects.append(Effect(Action.CREATE, call.paths.target(link), created=FileKind.FILE,
+                                         link=pointed, reach=reach))
+    return status
+
+
+def _link_tree(call: Invocation, source: FsPath, link: Text, result: CommandResult, reach: Reach) -> None:
+    """A directory copied as links: its directories are made, each file
+    is a link to the source's (as many as ``glob_matches``)."""
+    result.effects.append(Effect(Action.LIST, call.paths.target(Text.literal(source.known or "")), recursive=True)
+                          if source.known is not None else Effect(Action.LIST, call.paths.target(link)))
+    pending, made = [(source, link)], 0
+    while pending:
+        folder, copy = pending.pop()
+        names = call.fs.list(folder)
+        if not isinstance(names, tuple) or made + len(names) > call.limits.glob_matches:
+            # Not listed: the copy stands for the source, every path under it.
+            result.effects.append(Effect(Action.CREATE, call.paths.target(copy), created=FileKind.DIRECTORY,
+                                         link=folder, reach=reach))
+            continue
+        result.effects.append(Effect(Action.CREATE, call.paths.target(copy), created=FileKind.DIRECTORY,
+                                     reach=reach))
+        for name in names:
+            made += 1
+            path, inside = folder.child(name), _join(copy, Text.literal(name))
+            info = call.fs.stat(path)
+            if isinstance(info, Stat) and info.kind is FileKind.DIRECTORY:
+                pending.append((path, inside))
+            else:
+                result.effects.append(Effect(Action.CREATE, call.paths.target(inside), created=FileKind.FILE,
+                                             link=path, reach=reach))
 
 
 def _into(call: Invocation, destination: Arg) -> bool | None:

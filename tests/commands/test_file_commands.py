@@ -8,7 +8,8 @@ from command_inspector.core.effects import Action, Reach
 from command_inspector.core.evidence import Effort
 from command_inspector.core.text import Arg, Text
 
-FILES = {"/w/a.txt": "one two\nthree\n", "/w/b.txt": "b", "/w/d/x": "x", "/w/pats": "x\n", "/etc/passwd": "root"}
+FILES = {"/w/a.txt": "one two\nthree\n", "/w/b.txt": "b", "/w/d/x": "x", "/w/pats": "x\n", "/etc/passwd": "root",
+         "/w/names": "a.txt\0/etc/passwd\0"}
 
 
 def analyzer():
@@ -207,10 +208,17 @@ def test_mv_of_a_system_folder_deletes_it():
     ("less +G -N a.txt", [("read", "/w/a.txt")]),
     ("more +/three a.txt", [("read", "/w/a.txt")]),
     ("wc a.txt b.txt", [("read", "/w/a.txt"), ("read", "/w/b.txt")]),
-    ("wc --files0-from=pats", [("read", "/w/pats")]),
+    ("wc --files0-from=names", [("read", "/w/names"), ("read", "/w/a.txt"), ("read", "/etc/passwd")]),
+    ("printf 'b.txt\\0' | wc --files0-from=-", [("read", "/w/b.txt")]),
+    ("sort --files0-from=names", [("read", "/w/names"), ("read", "/w/a.txt"), ("read", "/etc/passwd")]),
+    ("du --files0-from=names", [("read", "/w/names"), ("list", "/w/a.txt"), ("list", "/etc/passwd")]),
 ])
 def test_reading_commands(command, expected):
     assert effects(command) == expected
+
+
+def test_files_named_in_an_unknown_list_are_unresolved():
+    assert "file.read.unresolved" in rules("wc --files0-from=$LIST")
 
 
 def test_rg_reads_a_piped_input_instead_of_the_folder():

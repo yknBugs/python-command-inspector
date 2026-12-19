@@ -35,7 +35,7 @@ def evaluate(effects: Iterable[Effect], classifier: TargetClassifier, enabled: C
     finding's text shows them (rules/redaction.py)."""
     effects = tuple(effects)
     outer = tuple(e for e in effects if not e.script and e.remote is None)
-    findings = _findings(outer, classifier, enabled, tuple(diagnostics))
+    findings = _findings(outer, classifier, enabled, tuple(diagnostics), source)
     if source is not None:
         findings += command_secret_findings(source, findings, classifier, enabled)
     # What runs on another machine: judged per machine, with no workspace there.
@@ -62,9 +62,10 @@ def evaluate(effects: Iterable[Effect], classifier: TargetClassifier, enabled: C
                 seen.add((finding.rule, finding.title))
                 findings.append(_labeled(finding, "script", {"script": True, "script_path": path}))
     # Last: no finding's text holds a secret, whichever rule wrote it.
-    credentials = classifier.policy.credentials
-    known = known_secrets(credentials, (*secrets, *((source,) if source is not None else ())))
-    findings = [redacted(f, credentials, known) for f in findings]
+    # The secrets come from what the command is made of: its text, the files read, its effects' values.
+    inputs = [*secrets, *((source,) if source is not None else ()), *(e.describe() for e in effects)]
+    known = known_secrets(classifier.policy.credentials, inputs)
+    findings = [redacted(f, known) for f in findings]
     return _bounded(sorted(findings, key=lambda f: -f.level), per_rule)
 
 
@@ -113,8 +114,8 @@ def _bounded(findings: list[Finding], per_rule: int | None) -> Report:
 
 
 def _findings(effects: tuple[Effect, ...], classifier: TargetClassifier, enabled: Callable[[str], bool],
-              diagnostics: tuple) -> list[Finding]:
-    return file_findings(effects, classifier, enabled) \
+              diagnostics: tuple, source: str | None = None) -> list[Finding]:
+    return file_findings(effects, classifier, enabled, source) \
         + execution_findings(effects, classifier, enabled, tuple(diagnostics)) \
         + assignment_findings(effects, enabled) \
         + process_findings(effects, enabled) \

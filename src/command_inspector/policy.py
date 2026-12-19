@@ -261,6 +261,141 @@ class ContentPolicy:
         return any(pattern.search(text) for pattern in self.prompt_injection)
 
 
+BEHAVIOR_ACTIONS = ("none", "read", "write", "append", "delete", "list", "execute", "accepts")
+
+
+@dataclass(frozen=True, slots=True)
+class Behavior:
+    """What a call does with one argument (code.<language>_behaviors)."""
+    action: str                     # one of BEHAVIOR_ACTIONS
+    index: int                      # the positional index; -1: keyword only
+    keyword: str | None
+    type: str | None = None         # accepts: the type label the argument may have
+    when: object = None             # the behavior applies when the argument equals this...
+    conditional: bool = False       # ...(when given at all)
+    when_missing: bool = False      # and whether it applies when the argument is not given
+    rest: bool = False              # index and every position after it (f(*paths))
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionSpec:
+    """A function of a package as the policy describes it (code.<language>_functions):
+    what it returns (a type label, or "void") and whether using it is reported."""
+    name: str
+    returns: str
+    report: bool
+    behaviors: tuple[Behavior, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CodePolicy:
+    """What Python and JavaScript code may use without a finding
+    (languages/python.py, languages/javascript.py): modules (an entry covers
+    its submodules), and functions with their return types and behaviors."""
+    python_safe_modules: frozenset[str] = frozenset()
+    javascript_safe_modules: frozenset[str] = frozenset()
+    functions: Mapping[str, Mapping[str, FunctionSpec]] = field(default_factory=dict)
+    scopes: Mapping[str, frozenset[str]] = field(default_factory=dict)   # see described()
+    hooks: Mapping[str, tuple[re.Pattern[str], ...]] = field(default_factory=dict)   # see hook()
+
+    def hook(self, language: str, name: str) -> bool:
+        """Whether the language itself may call a function named ``name``
+        (``__init_subclass__``, a JavaScript ``set x``): it runs, possibly,
+        even when nothing in the code calls it."""
+        return any(pattern.search(name) for pattern in self.hooks.get(language, ()))
+
+    def safe_module(self, language: str, module: str) -> bool:
+        listed = self.python_safe_modules if language == "python" else self.javascript_safe_modules
+        parts = module.split(".") if language == "python" else [module.removeprefix("node:")]
+        return any(".".join(parts[:index]) in listed for index in range(1, len(parts) + 1))
+
+    def function(self, language: str, name: str) -> FunctionSpec | None:
+        """The entry for ``name``: an exact one, else the wildcard (``X.*``)
+        with the longest ``X`` that ``name`` lies under."""
+        specs = self.functions.get(language, {})
+        if name in specs:
+            return specs[name]
+        parts = name.split(".")
+        for cut in range(len(parts) - 1, 0, -1):
+            found = specs.get(".".join(parts[:cut]) + ".*")
+            if found is not None:
+                return found
+        return None
+
+    def described(self, language: str, name: str) -> bool:
+        """Whether ``name`` lies in a package or type the functions list
+        describes: its import is not reported, its functions are judged one
+        by one."""
+        prefixes = self.scopes.get(language, frozenset())
+        return any(name == p or name.startswith(p + ".") or name.startswith(p + "/") for p in prefixes)
+
+
+def _name(value: object, where: str, *, wildcard: bool = False) -> str:
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value) or \
+            ("*" in value and not (wildcard and value.endswith(".*") and value.count("*") == 1)):
+        raise PolicyError(f"{where}: invalid name {value!r}")
+    return value
+
+
+def _code_functions(section: Mapping[str, Any], language: str) -> MappingProxyType:
+    """code.<language>_functions and code.<language>_behaviors, checked."""
+    where = f"code.{language}_functions"
+    specs: dict[str, FunctionSpec] = {}
+    for entry in section[f"{language}_functions"]:
+        if not isinstance(entry, Mapping) or set(entry) != {"function", "returns", "report"}:
+            raise PolicyError(f"{where}: each entry needs exactly function, returns, report (got {entry!r})")
+        name = _name(entry["function"], where, wildcard=True)
+        returns = _name(entry["returns"], f"{where} {name}.returns")
+        if not isinstance(entry["report"], bool):
+            raise PolicyError(f"{where} {name}.report must be true or false")
+        if name in specs:
+            raise PolicyError(f"{where}: {name} is listed twice")
+        specs[name] = FunctionSpec(name, returns, entry["report"])
+    where = f"code.{language}_behaviors"
+    behaviors: dict[str, list[Behavior]] = {}
+    for entry in section[f"{language}_behaviors"]:
+        if not isinstance(entry, Mapping) or not {"function", "action", "index"} <= set(entry) or \
+                set(entry) - {"function", "action", "index", "keyword", "type", "when", "when_missing", "rest"}:
+            raise PolicyError(f"{where}: each entry needs function, action, index and may have keyword, type, "
+                              f"when, when_missing, rest (got {entry!r})")
+        name = _name(entry["function"], where, wildcard=True)
+        if name not in specs:
+            raise PolicyError(f"{where}: {name} is not in code.{language}_functions")
+        action, index, keyword = entry["action"], entry["index"], entry.get("keyword")
+        if action not in BEHAVIOR_ACTIONS:
+            raise PolicyError(f"{where} {name}: action must be one of {', '.join(BEHAVIOR_ACTIONS)}")
+        if not isinstance(index, int) or isinstance(index, bool) or index < -1:
+            raise PolicyError(f"{where} {name}: index must be a position from 0, or -1 for keyword only")
+        if keyword is not None and not (isinstance(keyword, str) and keyword.isidentifier()):
+            raise PolicyError(f"{where} {name}: invalid keyword {keyword!r}")
+        if index == -1 and keyword is None and action not in ("none", "execute"):
+            raise PolicyError(f"{where} {name}: an argument needs an index or a keyword")
+        if (action == "accepts") != ("type" in entry):
+            raise PolicyError(f"{where} {name}: type is for accepts, and accepts needs it")
+        if "when" in entry and not isinstance(entry["when"], (bool, int, float, str)):
+            raise PolicyError(f"{where} {name}: when must be a boolean, number or string")
+        if "when_missing" in entry and ("when" not in entry or not isinstance(entry["when_missing"], bool)):
+            raise PolicyError(f"{where} {name}: when_missing must be true or false, next to when")
+        if "rest" in entry and (not isinstance(entry["rest"], bool) or index < 0):
+            raise PolicyError(f"{where} {name}: rest must be true or false, with an index from 0")
+        behaviors.setdefault(name, []).append(Behavior(
+            action, index, keyword, _name(entry["type"], f"{where} {name}.type") if "type" in entry else None,
+            entry.get("when"), "when" in entry, bool(entry.get("when_missing", False)), bool(entry.get("rest", False))))
+    for name, listed in behaviors.items():
+        spec = specs[name]
+        specs[name] = FunctionSpec(spec.name, spec.returns, spec.report, tuple(listed))
+    return MappingProxyType(specs)
+
+
+def _scopes(specs: Mapping[str, FunctionSpec]) -> frozenset[str]:
+    out = set()
+    for spec in specs.values():
+        out.add(spec.name.split(".")[0])
+        if spec.returns != "void":
+            out.add(spec.returns)
+    return frozenset(out)
+
+
 @dataclass(frozen=True, slots=True)
 class Policy:
     devices: Mapping[PathStyle, DevicePolicy]
@@ -273,6 +408,7 @@ class Policy:
     android: AndroidPolicy = AndroidPolicy()
     environment: EnvironmentPolicy = EnvironmentPolicy()
     content: ContentPolicy = ContentPolicy()
+    code: CodePolicy = CodePolicy()
 
 
 _DEVICE_KEYS = ("null", "terminal", "generators", "raw_disk_patterns")
@@ -283,7 +419,8 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 # Lists whose entries are not plain strings; their own builder checks them.
-_STRUCTURED_KEYS = frozenset({"silent", "tools"})
+_STRUCTURED_KEYS = frozenset({"silent", "tools", "python_functions", "python_behaviors", "javascript_functions",
+                              "javascript_behaviors"})
 
 
 def _default_document() -> dict[str, Any]:
@@ -317,7 +454,9 @@ def _build(document: Mapping[str, Any]) -> Policy:
         if set(section) != set(_DEVICE_KEYS):
             raise PolicyError(f"devices.{style.value} needs exactly {', '.join(_DEVICE_KEYS)}")
         try:
-            patterns = tuple(re.compile(p) for p in section["raw_disk_patterns"])
+            # Windows names devices case-insensitively (\\.\physicaldrive0 is \\.\PhysicalDrive0).
+            flags = re.IGNORECASE if style is PathStyle.WINDOWS else 0
+            patterns = tuple(re.compile(p, flags) for p in section["raw_disk_patterns"])
         except re.error as error:
             raise PolicyError(f"invalid raw_disk_patterns entry: {error}") from None
         devices[style] = DevicePolicy(tuple(section["null"]), tuple(section["terminal"]),
@@ -400,10 +539,30 @@ def _build(document: Mapping[str, Any]) -> Policy:
         injection = tuple(re.compile(p) for p in dict.fromkeys(section["prompt_injection"]))
     except re.error as error:
         raise PolicyError(f"invalid content.prompt_injection entry: {error}") from None
+    section = document["code"]
+    keys = {f"{language}_{kind}" for language in ("python", "javascript")
+            for kind in ("safe_modules", "functions", "behaviors", "hooks")}
+    if set(section) != keys:
+        raise PolicyError(f"code needs exactly {', '.join(sorted(keys))}")
+    for key in ("python_safe_modules", "javascript_safe_modules"):
+        for name in section[key]:
+            if not isinstance(name, str) or not name or any(c.isspace() for c in name):
+                raise PolicyError(f"code.{key}: invalid module name {name!r}")
+    functions = {language: _code_functions(section, language) for language in ("python", "javascript")}
+    hooks = {}
+    for language in ("python", "javascript"):
+        try:
+            hooks[language] = tuple(re.compile(p) for p in dict.fromkeys(section[f"{language}_hooks"]))
+        except re.error as error:
+            raise PolicyError(f"invalid code.{language}_hooks entry: {error}") from None
+    code = CodePolicy(frozenset(section["python_safe_modules"]), frozenset(section["javascript_safe_modules"]),
+                      MappingProxyType(functions),
+                      MappingProxyType({language: _scopes(specs) for language, specs in functions.items()}),
+                      MappingProxyType(hooks))
     # Read-only views: one Policy can be shared by many analyzers safely.
     return Policy(MappingProxyType(devices), MappingProxyType(variables), PathPolicy(**lists), commands,
                   network, credentials, GitPolicy(sensitive), AndroidPolicy(**android), environment,
-                  ContentPolicy(injection))
+                  ContentPolicy(injection), code)
 
 
 _COMMAND_KEYS = ("file_operations", "silent", "tools", "windows_executable_extensions", "windows_binary_extensions",

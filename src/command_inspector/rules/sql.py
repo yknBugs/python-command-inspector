@@ -7,8 +7,9 @@ an overwriting INSERT, MERGE)."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 
-from ..core.effects import Action, Effect
+from ..core.effects import Action, Effect, Reach
 from ..core.targets import SqlTarget
 from .execution import _Found
 from .report import Finding
@@ -32,12 +33,32 @@ def _targeted(flags: frozenset[str]) -> bool:
     return "insert" in flags and "overwrite" not in flags or {"has_where", "single_target"} <= flags
 
 
-def sql_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -> list[Finding]:
-    found = _Found(enabled)
+def _grouped(effects: Iterable[Effect]) -> list[Effect]:
+    """One effect per kind of change and command (``DROP TABLE a; DROP TABLE
+    b`` is one finding): the objects of each, together; possible only when
+    every one is."""
+    groups: dict[tuple, Effect] = {}
     for effect in effects:
         target = effect.target
         if effect.action is not Action.DATABASE or not isinstance(target, SqlTarget):
             continue
+        key = (effect.span, effect.command, target.operation, target.client, target.kind, target.flags,
+               target.database, target.reason)
+        previous = groups.get(key)
+        if previous is None:
+            groups[key] = effect
+            continue
+        objects = tuple(dict.fromkeys([*previous.target.objects, *target.objects]))  # type: ignore[attr-defined]
+        reach = Reach.POSSIBLE if previous.reach is effect.reach is Reach.POSSIBLE else Reach.CERTAIN
+        groups[key] = replace(previous, target=replace(previous.target, objects=objects), reach=reach)
+    return list(groups.values())
+
+
+def sql_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -> list[Finding]:
+    found = _Found(enabled)
+    for effect in _grouped(effects):
+        target = effect.target
+        assert isinstance(target, SqlTarget)
         command = effect.command or ""
         objects = ", ".join(target.objects)
         where = f" ({target.database.describe()})" if target.database is not None else ""

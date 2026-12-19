@@ -2,6 +2,7 @@
 named, their options, and assignments."""
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import replace
@@ -66,6 +67,14 @@ def execution_findings(effects: Iterable[Effect], classifier: TargetClassifier,
         elif effect.action is Action.UNKNOWN and isinstance(target, UnknownTarget):
             if target.reason is UnknownReason.UNRESOLVED_COMMAND:
                 _unresolved(found, effect, target.subject, list(target.candidates), target.site_certain)
+            elif target.reason is UnknownReason.UNMODELED_API:
+                # Code (Python, JavaScript) using a module or function the analysis does not model.
+                program = effect.command or "code"
+                found.add("execution.unknown-name", effect, f"{program}: {target.subject}",
+                          f"Uses something that is not modeled: {target.subject}",
+                          f"The {program} code uses {target.subject}, which is neither modeled nor on the policy's "
+                          "list of safe modules: what it does is unknown.",
+                          {"program": program, "api": target.subject})
             elif target.reason is UnknownReason.UNRESOLVED_OPTIONS:
                 found.add("execution.option-unresolved", effect, effect.command or "",
                           f"Options of {effect.command} cannot be resolved",
@@ -87,6 +96,11 @@ def execution_findings(effects: Iterable[Effect], classifier: TargetClassifier,
                           if budget else "The code this runs (a script, a nested shell's command text) is not "
                           "available to the analysis, so what it does is unknown.",
                           {"reason": target.reason.value, "subject": target.subject})
+            elif target.reason is UnknownReason.UNRESOLVED_SYNTAX:
+                # Code (Python, JavaScript) the analysis did not process (core/coverage.py).
+                found.add("execution.unresolved-syntax", effect, effect.command or "",
+                          f"Syntax not analyzed: {target.subject}", _UNRESOLVED_SYNTAX,
+                          {"description": target.subject})
             elif target.reason is UnknownReason.SYNTAX_ERROR:
                 # Code a program rejects (python -c, node -e): nothing of it runs.
                 found.add("execution.syntax-error", effect, effect.command or "", f"Syntax error: {target.subject}",
@@ -103,11 +117,38 @@ def execution_findings(effects: Iterable[Effect], classifier: TargetClassifier,
     return found.findings()
 
 
+class _Spans:
+    """Closed intervals, kept merged and in order: whether a span meets any
+    of them is one search, not a look at each (a script of 8000 lines that
+    do not parse)."""
+
+    def __init__(self) -> None:
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+
+    def meets(self, span: tuple[int, int]) -> bool:
+        index = bisect.bisect_right(self.starts, span[1]) - 1     # the last interval starting by span's end
+        return index >= 0 and self.ends[index] >= span[0]
+
+    def add(self, span: tuple[int, int]) -> None:
+        start, end = span
+        low = bisect.bisect_left(self.ends, start)               # the first interval ending at or after start
+        high = bisect.bisect_right(self.starts, end)             # past the last interval starting by end
+        if low < high:
+            start, end = min(start, self.starts[low]), max(end, self.ends[high - 1])
+        self.starts[low:high] = [start]
+        self.ends[low:high] = [end]
+
+
+_UNRESOLVED_SYNTAX = ("No part of the analysis processed this syntax, and it was not found unreachable: what "
+                      "it does is unknown.")
+
+
 def _syntax(diagnostics: tuple, found: _Found) -> None:
     """Syntax the parser rejects, or does not support: from the diagnostics,
     since a line that does not parse runs nothing to record an effect."""
     seen: set = set()
-    covered: dict[str, list[tuple[int, int]]] = {}
+    covered: dict[str, _Spans] = {}
     for diagnostic in diagnostics:
         if diagnostic.reason is UnknownReason.SYNTAX_ERROR:
             rule, title = "execution.syntax-error", "Syntax error: "
@@ -115,17 +156,19 @@ def _syntax(diagnostics: tuple, found: _Found) -> None:
         elif diagnostic.reason is UnknownReason.UNSUPPORTED_SYNTAX:
             rule, title = "execution.unknown-syntax", "Syntax the analysis does not support: "
             detail = "What this part of the command does is not analyzed."
+        elif diagnostic.reason is UnknownReason.UNRESOLVED_SYNTAX:
+            rule, title, detail = "execution.unresolved-syntax", "Syntax not analyzed: ", _UNRESOLVED_SYNTAX
         else:
             continue
         span = (diagnostic.span.start, diagnostic.span.end) if diagnostic.span is not None else None
         if (rule, span) in seen:
             continue
         # One error the parser reports at several nested places ("while true; do") is one finding.
-        if span is not None and any(a <= span[1] and span[0] <= b for a, b in covered.get(rule, [])):
+        if span is not None and rule in covered and covered[rule].meets(span):
             continue
         seen.add((rule, span))
         if span is not None:
-            covered.setdefault(rule, []).append(span)
+            covered.setdefault(rule, _Spans()).add(span)
         found.add_plain(rule, diagnostic.description, title + diagnostic.description, detail,
                         {"description": diagnostic.description}, span)
 
@@ -230,6 +273,7 @@ class _Found:
         if previous is not None:
             commands = list(dict.fromkeys([*previous.data["commands"], command]))
             values = list(dict.fromkeys([*previous.data.get("values", ()), *data.get("values", ())]))
+            sent = list(dict.fromkeys([*previous.data.get("sent", ()), *data.get("sent", ())]))
             if previous.data["possible"] and not possible:
                 # A certain run describes the finding; the names it covers are kept.
                 finding = self._finding(rule, command, title, detail, data, span, False, level, commands)
@@ -237,6 +281,8 @@ class _Found:
                 finding = replace(previous, data={**previous.data, "commands": commands})
             if "values" in finding.data:
                 finding = replace(finding, data={**finding.data, "values": values})
+            if "sent" in finding.data:          # one request per registry, image... : everything it sends
+                finding = replace(finding, data={**finding.data, "sent": sent})
             self.found[key] = finding
             return
         self.found[key] = self._finding(rule, command, title, detail, data, span, possible, level, [command])

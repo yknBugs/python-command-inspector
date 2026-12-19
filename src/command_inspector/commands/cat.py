@@ -6,7 +6,7 @@ from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath
 from ..core.state import Status
 from ..core.targets import DeviceKind, DeviceTarget
-from ..core.text import EMPTY, Text, TextKind
+from ..core.text import EMPTY, Arg, Text, TextKind
 from ..core.values import Value
 from .base import CommandResult, Invocation, unmodeled_options, unsupported, information
 from .options import OptionSpec, parse, informational
@@ -77,3 +77,17 @@ def read_target(call: Invocation, text: Text, result: CommandResult) -> tuple[Va
         return content, Status.SUCCESS
     status = Status.SUCCESS if isinstance(info, Stat) and info.kind is FileKind.FILE else Status.UNKNOWN
     return Value.opaque(TextKind.ANY, "content of " + path.describe(), path.known), status
+
+
+def listed_names(call: Invocation, source: Arg, result: CommandResult, limit: int) -> list[Text]:
+    """``--files0-from FILE`` (``-``: standard input): the NUL-separated file
+    names it lists. The list is read; when its content is not known, one
+    name stands for every name in it (a path that is not resolved)."""
+    content = call.stdin if source.known == "-" else read_target(call, source.text, result)[0]
+    texts = content.known
+    if texts is None or len(texts) != 1:
+        return [Text.opaque(TextKind.ANY, f"the files named in {source.describe()}")]
+    names = [name for name in texts[0].split("\0") if name]
+    if len(names) > limit:
+        return [Text.opaque(TextKind.ANY, f"the files named in {source.describe()}")]
+    return [Text.literal(name) for name in names]

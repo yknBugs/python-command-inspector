@@ -314,8 +314,9 @@ _OPERATORS = ("**=", "|&", "||", "&&", "==", "!=", "<=", ">=", "++", "--", "+=",
               "!~", "**", *"{}()[];,<>|!~?:=+-*/%^$")
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "/": "/", "a": "\a", "b": "\b", "f": "\f",
             "v": "\v"}
-_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?")
+_DIGITS = "0123456789"
 
 
 def _operand(token: Token | None) -> bool:
@@ -357,12 +358,12 @@ def tokenize(source: str) -> list[Token]:
                 raise Unresolved()
             tokens.append(Token("num", c))
             i += 1
-        elif c.isdigit() or (c == "." and source[i + 1:i + 2].isdigit()):
+        elif c in _DIGITS or (c == "." and source[i + 1:i + 2] in _DIGITS and source[i + 1:i + 2]):
             match = _NUMBER.match(source, i)
             assert match is not None
             tokens.append(Token("num", match.group(0)))
             i = match.end()
-        elif c.isalpha() or c == "_":
+        elif (c.isascii() and c.isalpha()) or c == "_":     # é, ² : not awk (an error, as in gawk)
             match = _NAME.match(source, i)
             assert match is not None
             tokens.append(Token("name", match.group(0)))

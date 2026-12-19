@@ -7,25 +7,30 @@ the state that reached them.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 from dataclasses import replace
 
+from ..core.numbers import parse_int
+from .aliases import AliasedBody, alias_name, blocked, parse_value, splice, with_active_aliases
+from .braces import expand_braces
 from ..commands.base import Arg, CommandRegistry, CommandResult, Invocation, broken, run_model
 from ..core.effects import Action, Effect, Reach, Span
 from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath, PathStyle, ResolvedPath, UnresolvedPath
-from ..core.state import FileFact, ShellOption, State, Status, join_states
+from ..core.state import Aliases, FileFact, ShellOption, State, Status, join_states
 from ..core.targets import (DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProgramTarget, Stream, TerminalTarget,
                             UnknownReason, VariableTarget)
-from ..core.text import EMPTY, SECRET, Text, TextKind
+from ..core.text import EMPTY, SECRET, Text, TextKind, tags_of
 from ..core.values import EMPTY_VALUE, Value, join_values
 from ..shell import ast
 from ..shell.patterns import matches
-from ..shell.runtime import (run_handed_code, run_in_place, literal_file_name, Diagnostic, BufferSink, BudgetExceeded, Context, Io, Jump, JumpKind, NullSink, OpenFile,
+from ..shell.runtime import (ShellStream, with_streams, run_handed_code, run_in_place, literal_file_name, Diagnostic, BufferSink, BudgetExceeded, Context, Io, Jump, JumpKind, NullSink, OpenFile,
                              Outcome, Sink, Stdin, TerminalSink, apply_effect, join_outcomes, opaque_output)
 from ..shell.loops import fixpoint, join_states_all, loop_continue
 from ..shell.scripts import POSIX_SHELLS, posix_language
 from .expand import Expander, Mode
 from .parser import BashParser
+from ..shell.coverage import register
 
 Handler = Callable[["BashInterpreter", object, State, Io, bool], Outcome]
 
@@ -42,10 +47,16 @@ class BashInterpreter:
         # The prefix assignments of the running builtin: in effect while it runs,
         # so the command that time or command starts gets them ("X=1 command cmd").
         self.prefix: list = []
+        # bash/aliases.py: the code being read (its lines take the aliases defined
+        # before them), and the aliases being expanded (not expanded again).
+        self._unit: ast.Node | None = None
+        self._expanding: frozenset[str] = frozenset()
+        self._alias_values: dict[str, ast.Node | None] = {}
 
     # Entry ------------------------------------------------------------------------
     def run(self, node: ast.Node, state: State, io: Io, condition: bool = False) -> Outcome:
         self.ctx.step()
+        self.ctx.coverage.visit(node)
         handler = _HANDLERS.get(type(node))
         if handler is None:
             # Same as the PowerShell and CMD interpreters: a node no handler
@@ -54,6 +65,19 @@ class BashInterpreter:
                                      getattr(node, "span", None))
             return Outcome.of(state, Status.UNKNOWN)
         return handler(self, node, state, io, condition)
+
+    def run_unit(self, root: ast.Node, state: State, io: Io) -> Outcome:
+        """Run code the shell reads now (the command, ``eval``, ``source``):
+        the aliases defined so far apply to it."""
+        saved = self._unit, self._expanding
+        self._unit, self._expanding = root, frozenset()
+        aliases = state.aliases.committed()
+        if aliases is not state.aliases:
+            state = replace(state, aliases=aliases)
+        try:
+            return self.run(root, state, io)
+        finally:
+            self._unit, self._expanding = saved
 
     def run_source(self, source: str, state: State, io: Io, span: Span | None) -> Outcome:
         """Parse and run nested code (eval, source, trap), within the depth budget."""
@@ -71,12 +95,15 @@ class BashInterpreter:
             self.ctx.diagnostics.append(Diagnostic(
                 UnknownReason.SYNTAX_ERROR if error.error else UnknownReason.UNSUPPORTED_SYNTAX,
                 error.description, anchor))
+        register(self.ctx, bash_tree(parsed, anchor))
         self.ctx.depth += 1
         try:
             with self.ctx.anchored(span):
-                return self.run(parsed.root, state, io)
+                outcome = self.run_unit(parsed.root, state, io)
         finally:
             self.ctx.depth -= 1
+        # The line that ran it was read before: what it defined applies from the next line on.
+        return outcome.map(lambda s: with_active_aliases(s, state.aliases))
 
     # Fan-out over working directories -------------------------------------------------
     def per_cwd(self, state: State, function: Callable[[State], Outcome]) -> Outcome:
@@ -94,6 +121,10 @@ class BashInterpreter:
         current: State | None = state
         for index, (item, background) in enumerate(zip(node.items, node.background)):
             assert current is not None
+            if node is self._unit and index and node.lines and node.lines[index]:
+                aliases = current.aliases.committed()       # a new line is read
+                if aliases is not current.aliases:
+                    current = replace(current, aliases=aliases)
             last = index == len(node.items) - 1
             if background:
                 outcome = self._background(item, current, io)
@@ -106,6 +137,7 @@ class BashInterpreter:
                 return Outcome(outcome.ok, outcome.fail, tuple(jumps))
             current = outcome.after(current, self.ctx.limits)
             if current is None:
+                self.ctx.coverage.skip(node.items[index + 1:])      # after exit, return, break
                 return Outcome.unreachable(tuple(jumps))
             if outcome.jumps:
                 current = current.possible()
@@ -121,6 +153,7 @@ class BashInterpreter:
         left = self.run(node.left, state, io, True)
         start = left.ok if node.connector is ast.Connector.AND else left.fail
         if start is None:
+            self.ctx.coverage.skip([node.right])
             return left
         right = self.run(node.right, start, io, condition)
         if not condition:
@@ -139,6 +172,13 @@ class BashInterpreter:
     # Pipelines and subshells ------------------------------------------------------------
     def _pipeline(self, node: ast.Pipeline, state: State, io: Io, condition: bool) -> Outcome:
         limits = self.ctx.limits
+        if len(node.commands) == 1:
+            # "! cmd": one command is no pipeline; it runs in this shell (! x=/etc assigns x).
+            result = self.run(node.commands[0], state, io, True)
+            if node.negated:
+                result = Outcome(_status(result.fail, Status.SUCCESS), _status(result.ok, Status.FAILURE),
+                                 result.jumps)
+            return result
         stdin = io.stdin
         current = state
         may_fail = False
@@ -244,6 +284,7 @@ class BashInterpreter:
         def run(state: State) -> Outcome:
             opened = self.open_redirects(node.redirects, state, io, node.span)
             if opened.outcome is not None:
+                self.ctx.coverage.skip([node.body])             # a redirection failed: the body does not run
                 return opened.outcome
             outcome = self.run(node.body, opened.state, opened.io, condition)
             return self.close_redirects(outcome, opened.files)
@@ -253,14 +294,19 @@ class BashInterpreter:
         outcomes: list[Outcome] = []
         current: State | None = state
         jumps: list[Jump] = []
-        for test, body in node.clauses:
+        for position, (test, body) in enumerate(node.clauses):
             if current is None:
+                self.ctx.coverage.skip([part for clause in node.clauses[position:] for part in clause])
                 break
             tested = self.run(test, current, io, True)
             jumps.extend(tested.jumps)
             if tested.ok is not None:
                 outcomes.append(self.run(body, tested.ok, io, condition))
+            else:
+                self.ctx.coverage.skip([body])
             current = tested.fail
+        if current is None:
+            self.ctx.coverage.skip([node.otherwise])
         if current is not None:
             if node.otherwise is not None:
                 outcomes.append(self.run(node.otherwise, current, io, condition))
@@ -284,9 +330,17 @@ class BashInterpreter:
                 jumps.extend(updated.jumps)
                 following = updated.after(following, self.ctx.limits)
             return following, stop, jumps
-        return self._loop(state, iteration)
+        outcome = self._loop(state, iteration)
+        if not self.ctx.coverage.visited(node.body):
+            self.ctx.coverage.skip([node.body, node.update])         # the condition never held
+        elif node.update is not None and not self.ctx.coverage.visited(node.update):
+            self.ctx.coverage.skip([node.update])                    # every pass of the body leaves the loop
+        return outcome
 
     def _for(self, node: ast.ForIn, state: State, io: Io, condition: bool) -> Outcome:
+        if node.select:
+            return self.per_cwd(state, lambda s: self._select(node, s, io, condition))
+
         def run(state: State) -> Outcome:
             if node.items is None:
                 items: list[tuple[Arg, ...]] = [tuple(Arg(t) for t in _positional_texts(state))]
@@ -329,6 +383,8 @@ class BashInterpreter:
                 return self._loop_continue(body, body_jumps), s.possible(), body_jumps
             tail = self._loop(current, iteration)
             return Outcome(join_states(tail.ok, join_states_all(exits, limits), limits), tail.fail, (*jumps, *tail.jumps))
+        if not known and not unknown_tail:
+            self.ctx.coverage.skip([node.body])                      # no items: the body does not run
         if current is not None:
             exits.append(current)
         after = join_states_all(exits, limits)
@@ -342,6 +398,37 @@ class BashInterpreter:
                        entry: State | None = None) -> State | None:
         return loop_continue(self.ctx, body, jumps, exits, entry)
 
+    def _select(self, node: ast.ForIn, state: State, io: Io, condition: bool) -> Outcome:
+        """``select x in a b``: prints a menu on stderr, then reads lines until
+        the input ends or the body breaks. Each line runs the body with ``x``
+        the item it numbers, or empty for any other line, and ``REPLY`` the
+        line: the body runs any number of times, with any item."""
+        if node.items is None:
+            vectors: list[tuple[Arg, ...]] = [tuple(Arg(t) for t in _positional_texts(state))]
+        else:
+            vectors, state, _ = self.expander.fields(node.items, state, io, node.span)
+        texts: list[Text] = [EMPTY]
+        spread = False
+        for vector in vectors:
+            for arg in vector:
+                spread = spread or arg.spread
+                texts.append(arg.text)
+        if len(texts) == 1 and not spread:
+            return Outcome.of(state, Status.SUCCESS)        # no items: no menu, nothing is read
+        choice = Value.opaque(TextKind.ANY, f"item chosen in select {node.variable}") if spread else \
+            Value(texts, self.ctx.limits, f"item chosen in select {node.variable}")
+        state = self.ctx.write_output(state, io.stderr, Value.opaque(TextKind.ANY, f"menu of select {node.variable}"),
+                                      command=None, span=node.span, stream=Stream.STDERR)
+        reply = Value.opaque(TextKind.ANY, "line read by select")
+
+        def iteration(s: State) -> tuple[State | None, State | None, list[Jump]]:
+            body_jumps: list[Jump] = []
+            entry = s.possible().assign(node.variable, choice).assign("REPLY", reply)
+            body = self.run(node.body, entry, io, condition)
+            return self._loop_continue(body, body_jumps), s.possible(), body_jumps
+        tail = self._loop(state, iteration)
+        return Outcome(tail.ok, tail.fail, tail.jumps)
+
     def _loop(self, state: State, iteration: Callable[[State], tuple[State | None, State | None, list[Jump]]]) -> Outcome:
         return fixpoint(self.ctx, state, iteration)
 
@@ -350,18 +437,24 @@ class BashInterpreter:
         outcomes: list[Outcome] = []
         current: State | None = state
         forced: State | None = None     # reached by ;& from the previous arm
-        for arm in node.arms:
+        for position, arm in enumerate(node.arms):
             if current is None and forced is None:
+                self.ctx.coverage.skip([part for later in node.arms[position:]
+                                        for part in (*later.patterns, later.body)])
                 break
             entered: State | None = forced
             tested: State | None = current
-            if current is not None:
+            before = current
+            if current is None:
+                self.ctx.coverage.skip(arm.patterns)        # entered by ;& only: its patterns are not tested
+            else:
                 verdict: bool | None = False
                 for pattern_word in arm.patterns:
                     pattern, current, _ = self.expander.single(pattern_word, current, io, Mode.PATTERN)
                     results = {matches(s, p) for s in subject for p in pattern}
                     verdict = True if results == {True} else (None if True in results or None in results else verdict)
                     if verdict is True:
+                        self.ctx.coverage.skip(arm.patterns[arm.patterns.index(pattern_word) + 1:])
                         break
                 if verdict is True:
                     entered = join_states(entered, current, self.ctx.limits)
@@ -371,6 +464,7 @@ class BashInterpreter:
                     tested = current.possible()
             forced = None
             if entered is None:
+                self.ctx.coverage.skip([arm.body])
                 current = tested
                 continue
             outcome = self.run(arm.body, entered, io, condition) if arm.body is not None else Outcome.of(entered, Status.SUCCESS)
@@ -380,7 +474,12 @@ class BashInterpreter:
             elif arm.terminator is ast.CaseTerminator.CONTINUE_MATCHING:
                 outcomes.append(Outcome(None, None, outcome.jumps))
                 resumed = outcome.after(entered, self.ctx.limits)
-                tested = join_states(tested, resumed.possible() if resumed is not None else None, self.ctx.limits)
+                # ;;& tests the next patterns whether this arm ran or not: as surely as this one was tested,
+                # unless the arm may leave (exit, return, break).
+                tested = join_states(tested, resumed, self.ctx.limits)
+                if tested is not None and before is not None and not outcome.jumps and forced is None \
+                        and entered is not None and resumed is not None:
+                    tested = replace(tested, reach=before.reach)
             else:
                 outcomes.append(outcome)
             current = tested
@@ -391,7 +490,10 @@ class BashInterpreter:
         return join_outcomes(outcomes, self.ctx.limits)
 
     def _function_def(self, node: ast.FunctionDef, state: State, io: Io, condition: bool) -> Outcome:
-        return Outcome.of(replace(state, functions={**state.functions, node.name: node.body}), Status.SUCCESS)
+        # Its body was read here: it keeps the aliases there are now.
+        body = node.body if not state.aliases.active or state.aliases.active_enabled is False else \
+            AliasedBody(node.body, state.aliases.active, state.aliases.active_enabled)
+        return Outcome.of(replace(state, functions={**state.functions, node.name: body}), Status.SUCCESS)
 
     def _test(self, node: ast.TestCommand, state: State, io: Io, condition: bool) -> Outcome:
         from .builtins import evaluate_test_expr
@@ -419,7 +521,104 @@ class BashInterpreter:
 
     # Simple commands -----------------------------------------------------------------------
     def _simple(self, node: ast.SimpleCommand, state: State, io: Io, condition: bool) -> Outcome:
-        return self.per_cwd(state, lambda s: self._simple_in(node, s, io))
+        if node.words and state.aliases.active and state.aliases.active_enabled is not False:
+            expanded = self._alias(node, state, io, condition)
+            if expanded is not None:
+                return expanded
+        return self._flush_streams(self.per_cwd(state, lambda s: self._simple_in(node, s, with_streams(io, s))))
+
+    # Aliases (bash/aliases.py) ----------------------------------------------------------
+    def _alias(self, node: ast.SimpleCommand, state: State, io: Io, condition: bool) -> Outcome | None:
+        """The command, its first word an alias: each value it may have, and
+        the command itself when the alias, or its expansion, may not apply."""
+        aliases = state.aliases
+        name = alias_name(node.words[0])
+        if name is None or name in self._expanding or name not in aliases.active:
+            return None
+        value, certain = aliases.active[name]
+        names = self._expanding | {name}
+        readings: list[tuple[ast.Node | None, Text]] = []
+        for text in value:
+            known = text.known
+            root = self._alias_root(known) if known is not None else None
+            spliced = None if root is None else \
+                splice(root, node, self._alias_rest(known or "", node.words[1:], aliases, names), names)
+            readings.append((spliced, text))
+        plain = not certain or aliases.active_enabled is None
+        branch = state.possible() if plain or len(readings) > 1 else state
+        outcomes = []
+        for spliced, text in readings:
+            if spliced is None:
+                unknown = self.ctx.unknown(branch, UnknownReason.UNRESOLVED_COMMAND, f"alias {name}={text.describe()}",
+                                           node.span, command=name)
+                outcomes.append(Outcome.of(unknown, Status.UNKNOWN))
+                continue
+            saved, self._expanding = self._expanding, names
+            try:
+                outcomes.append(self.run(spliced, branch, io, condition))
+            finally:
+                self._expanding = saved
+        if plain:
+            unexpanded = replace(node, words=(blocked(node.words[0]), *node.words[1:]))
+            outcomes.append(self._simple(unexpanded, branch, io, condition))
+        return join_outcomes(outcomes, self.ctx.limits)
+
+    def _alias_root(self, text: str) -> ast.Node | None:
+        if text not in self._alias_values:
+            self._alias_values[text] = parse_value(text, self.parser.parse)
+        return self._alias_values[text]
+
+    def _alias_rest(self, text: str, rest: tuple[ast.Word, ...], aliases: Aliases,
+                    names: frozenset[str]) -> tuple[ast.Word, ...]:
+        """The words after an alias; a value that ends in a blank makes the
+        next one an alias too (``alias sudo='sudo '``)."""
+        if not text or text[-1] not in " \t" or not rest:
+            return rest
+        name = alias_name(rest[0])
+        if name is None or name in names or name not in aliases.active:
+            return rest
+        value, certain = aliases.active[name]
+        single = value.single
+        known = single.known if single is not None and certain else None
+        root = self._alias_root(known) if known is not None else None
+        if not isinstance(root, ast.SimpleCommand) or root.assignments or root.redirects:
+            return rest     # left as a plain word (an approximation)
+        tail = self._alias_rest(known or "", rest[1:], aliases, names | {name})
+        spliced = splice(root, ast.SimpleCommand((), rest, (), rest[0].span), tail, names | {name})
+        return spliced.words if isinstance(spliced, ast.SimpleCommand) else rest
+
+    def _flush_streams(self, outcome: Outcome) -> Outcome:
+        """What the command wrote through a descriptor "exec >file" changed
+        reaches the file now, as bash writes at once: a later read sees it."""
+        files: dict[int, tuple[OpenFile, bool]] = {}
+        for state in outcome.states():
+            for stream in state.streams:
+                if stream.file is not None and state.buffers.get(stream.file.buffer, EMPTY_VALUE) != EMPTY_VALUE:
+                    files[stream.file.buffer] = (stream.file, stream.possible)
+        if not files:
+            return outcome
+        return self.close_redirects(outcome, [replace(file, reach=Reach.POSSIBLE) if possible else file
+                                              for file, possible in files.values()])
+
+    def _exec_redirects(self, state: State, before: Io, after: Io, files: list[OpenFile]) -> State:
+        """``exec`` with only redirections: the shell's own descriptors change
+        for every later command (:class:`ShellStream`)."""
+        streams = {stream.fd: stream for stream in state.streams}
+        by_buffer = {file.buffer: file for file in files}
+        changed = {fd for fd in before.fds.keys() | after.fds.keys() if before.fds.get(fd) != after.fds.get(fd)}
+        for fd in sorted(changed):
+            sink = after.fds.get(fd, NullSink())
+            old = streams.get(fd)
+            file = by_buffer.get(sink.buffer) if isinstance(sink, BufferSink) else None
+            if file is None and isinstance(sink, BufferSink):
+                # A duplicate of a descriptor exec changed before (exec >log; exec 2>&1).
+                file = next((s.file for s in streams.values() if s.sink == sink), None)
+            streams[fd] = ShellStream(fd, old.replaced if old is not None else before.fds.get(fd), sink,
+                                      replace(file, append=True) if file is not None else None)
+        if after.stdin != before.stdin:
+            old = streams.get(0)
+            streams[0] = ShellStream(0, old.replaced if old is not None else before.stdin, after.stdin)
+        return replace(state, streams=tuple(streams.values()))
 
     def _simple_in(self, node: ast.SimpleCommand, state: State, io: Io) -> Outcome:
         limits = self.ctx.limits
@@ -437,6 +636,7 @@ class BashInterpreter:
         aborts = _either(aborts, word_aborts)
         jumps: tuple[Jump, ...] = ()
         if aborts is True:
+            self.ctx.coverage.skip(node.redirects)                   # an expansion error: nothing is opened
             return Outcome.unreachable((Jump(JumpKind.EXIT, state, Status.FAILURE),))
         if aborts is None:
             jumps = (Jump(JumpKind.EXIT, state.possible(), Status.FAILURE),)
@@ -444,6 +644,11 @@ class BashInterpreter:
         opened = self.open_redirects(node.redirects, state, io, node.span)
         if opened.outcome is not None:
             return Outcome(opened.outcome.ok, opened.outcome.fail, (*jumps, *opened.outcome.jumps))
+        if node.redirects and vectors and all(_bare_exec(v) for v in vectors) and "exec" not in state.functions:
+            # "exec >log": the files are opened (">" empties them now) and stay open for the rest of the shell.
+            outcome = self.close_redirects(Outcome.of(opened.state, Status.SUCCESS), opened.files)
+            outcome = outcome.map(lambda s: self._exec_redirects(s, io, opened.io, opened.files))
+            return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
         state, io = opened.state, opened.io
         protected = [a.name for a, _, _ in assignments if (var := state.var(a.name)) is not None and var.readonly]
         if protected and any(vectors):
@@ -519,6 +724,7 @@ class BashInterpreter:
 
     def assignment_value(self, assignment: ast.Assignment, state: State, io: Io
                          ) -> tuple[Value, tuple[Value, ...] | None, State, bool | None]:
+        self.ctx.coverage.visit(assignment)
         limits = self.ctx.limits
         if assignment.array is not None:
             vectors, state, aborts = self.expander.fields(assignment.array, state, io, assignment.span)
@@ -534,6 +740,7 @@ class BashInterpreter:
             return Value.opaque(TextKind.ANY, f"${assignment.name}"), None, state, aborts
         if assignment.index is not None:
             # a[i]=v changes one element; the array's shape is not tracked further.
+            _, state, _ = self.expander.single(assignment.index, state, io)     # a[$(cmd)]=v runs cmd
             if assignment.value is not None:
                 _, state, _ = self.expander.single(assignment.value, state, io)
             return Value.opaque(TextKind.ANY, f"${assignment.name}"), None, state, False
@@ -555,6 +762,9 @@ class BashInterpreter:
 
     def open_redirects(self, redirects: tuple[ast.Redirect, ...], state: State, io: Io, span: Span) -> Opened:
         opened = self._open_redirects(redirects, state, io, span)
+        if opened.outcome is not None:
+            # One failed (an ambiguous or unopenable target): the ones after it are not opened.
+            self.ctx.coverage.skip(r for r in redirects if not self.ctx.coverage.visited(r))
         # Error output that reached somewhere and now goes nowhere: 2>/dev/null, &>/dev/null, 2>&-.
         if opened.outcome is None and isinstance(opened.io.stderr, NullSink) and \
                 not isinstance(io.stderr, NullSink) and any(_touches_stderr(r) for r in redirects):
@@ -565,7 +775,9 @@ class BashInterpreter:
 
     def _open_redirects(self, redirects: tuple[ast.Redirect, ...], state: State, io: Io, span: Span) -> Opened:
         files: list[OpenFile] = []
+        inputs: list[tuple[Value, int]] = []      # "< f": read when the command runs, after every redirection
         for redirect in redirects:
+            self.ctx.coverage.visit(redirect)
             op = redirect.op
             if op in {ast.RedirectOp.HEREDOC, ast.RedirectOp.HERESTRING}:
                 body, state, _ = self.expander.single(redirect.body or ast.Word((), span), state, io)
@@ -576,12 +788,34 @@ class BashInterpreter:
                 continue
             fd = redirect.fd if redirect.fd is not None else (0 if op in {ast.RedirectOp.READ, ast.RedirectOp.READ_WRITE,
                                                                           ast.RedirectOp.DUPLICATE_INPUT} else 1)
+            if redirect.fd_var is not None:
+                target = redirect.target.literal if redirect.target is not None else None
+                if target is not None:
+                    self.ctx.coverage.visit(redirect.target)
+                if target == "-":
+                    # {fd}>&-: close the descriptor whose number $fd holds.
+                    var = state.var(redirect.fd_var)
+                    number = var.value.single.known if var is not None and var.value.single is not None else None
+                    if number is not None and number.isdigit():
+                        io = io.with_fd(parse_int(number), NullSink())
+                    continue
+                # {fd}>file: a new descriptor (bash takes the lowest free one from 10); its number goes to $fd.
+                fd = max((n for n in io.fds if n >= 10), default=9) + 1
+                state = state.assign(redirect.fd_var, Value.literal(str(fd)))
             if redirect.target is None:
                 # <&- and >&-: the descriptor is closed. Reads get nothing; writes go nowhere.
                 io = io.with_stdin(Stdin(EMPTY_VALUE, self.ctx.new_id())) if fd == 0 else io.with_fd(fd, NullSink())
                 continue
             if op in {ast.RedirectOp.DUPLICATE_OUTPUT, ast.RedirectOp.DUPLICATE_INPUT}:
                 word = redirect.target.literal
+                if word is not None:
+                    self.ctx.coverage.visit(redirect.target)     # >&2: a descriptor, as written
+                else:
+                    # >&$fd: a descriptor when the expansion is a number (or -), a file otherwise.
+                    expanded, state, _ = self.expander.single(redirect.target, state, io)
+                    known = expanded.single.known if expanded.single is not None else None
+                    if known is not None and (known.isdigit() or known == "-"):
+                        word = known
                 if word is not None and (word.isdigit() or word == "-"):
                     if op is ast.RedirectOp.DUPLICATE_INPUT:
                         if word == "-":
@@ -589,20 +823,38 @@ class BashInterpreter:
                         elif word != "0":
                             io = io.with_stdin(Stdin(Value.opaque(TextKind.ANY, f"descriptor {word}"), self.ctx.new_id()))
                         continue
-                    io = io.with_fd(fd, NullSink() if word == "-" else io.fds.get(int(word), NullSink()))
+                    io = io.with_fd(fd, NullSink() if word == "-" else io.fds.get(parse_int(word), NullSink()))
                     continue
                 if op is ast.RedirectOp.DUPLICATE_INPUT:
                     io = io.with_stdin(Stdin(Value.opaque(TextKind.ANY, "duplicated input"), self.ctx.new_id()))
                     continue
                 if redirect.fd is None:
                     op = ast.RedirectOp.WRITE_BOTH   # ">&file" is "&>file"
-            targets, state, _ = self.expander.single(redirect.target, state, io)
-            if op in {ast.RedirectOp.READ, ast.RedirectOp.READ_WRITE}:
-                content, state, missing = self._read_redirect(targets, state, span)
-                if missing is True:
-                    return self.Opened(state, io, files, Outcome.of(state, Status.FAILURE))
+            target_words, _ = expand_braces(redirect.target, 2)
+            self.ctx.coverage.visit(redirect.target)
+            if len(target_words) != 1:
+                # "> {a,b}" or "> {,}": an ambiguous redirect; the command fails and writes nothing.
+                return self.Opened(state, io, files, Outcome.of(state, Status.FAILURE))
+            targets, state, _ = self.expander.single(target_words[0], state, io)
+            if op is ast.RedirectOp.READ_WRITE:
+                # <>: opened for reading and writing, created when missing, never truncated.
+                content, state, _ = self._read_redirect(targets, state, span)
+                sink, state = self._write_redirect(targets, True, state, span, files, clobbers=False)
                 if fd == 0:
                     io = io.with_stdin(Stdin(content, self.ctx.new_id()))
+                else:
+                    io = io.with_fd(fd, sink)
+                continue
+            if op is ast.RedirectOp.READ:
+                # Bash opens the file here (a missing one fails at once) but the command reads it only
+                # when it runs: "cat < f > f" reads f after ">" emptied it.
+                opened_targets = [self.ctx.file_target(text, state) for text in targets]
+                missing = {False if isinstance(t, DeviceTarget) and t.kind is DeviceKind.NULL else self.read_file(t, state)[1]
+                           for t in opened_targets}
+                if missing == {True}:
+                    content, state, _ = self._read_redirect(targets, state, span)
+                    return self.Opened(state, io, files, Outcome.of(state, Status.FAILURE))
+                inputs = [entry for entry in inputs if entry[1] != fd] + [(targets, fd)]
                 continue
             append = op in {ast.RedirectOp.APPEND, ast.RedirectOp.APPEND_BOTH}
             # Under set -C, ">" fails on an existing file instead of replacing it.
@@ -613,6 +865,10 @@ class BashInterpreter:
             io = io.with_fd(fd, sink)
             if op in {ast.RedirectOp.WRITE_BOTH, ast.RedirectOp.APPEND_BOTH}:
                 io = io.with_fd(2, sink)
+        for targets, fd in inputs:
+            content, state, _ = self._read_redirect(targets, state, span)
+            if fd == 0:
+                io = io.with_stdin(Stdin(content, self.ctx.new_id()))
         return self.Opened(state, io, files)
 
     def _read_redirect(self, targets: Value, state: State, span: Span) -> tuple[Value, State, bool | None]:
@@ -657,7 +913,8 @@ class BashInterpreter:
 
     def _write_redirect(self, targets: Value, append: bool, state: State, span: Span,
                         files: list[OpenFile], *, clobbers: bool = True) -> tuple[Sink, State]:
-        resolved = [self.ctx.file_target(text, state) for text in targets]
+        # "> link" writes what the link points to.
+        resolved = [self.ctx.follow_link(self.ctx.file_target(text, state), state) for text in targets]
         if len(resolved) == 1 and isinstance(resolved[0], TerminalTarget):
             return TerminalSink(resolved[0].stream), state
         if len(resolved) == 1 and isinstance(resolved[0], DeviceTarget) and resolved[0].kind is DeviceKind.NULL:
@@ -667,6 +924,7 @@ class BashInterpreter:
         reach = state.reach if len(resolved) == 1 else Reach.POSSIBLE
         for target in resolved:
             path = target.path if isinstance(target, (FileTarget, DeviceTarget)) and isinstance(target.path, FsPath) else None
+            self.ctx.spend_effect(pending=len(files))
             files.append(OpenFile(buffer, target, path, append, reach, span, self.ctx.observe(state, target),
                                   None if append else self.ctx.original(state, target), clobbers,
                                   self.ctx.was_read(target)))
@@ -687,6 +945,7 @@ class BashInterpreter:
             effect = Effect(action, opened.target, content, reach=opened.reach, span=opened.span, before=opened.before,
                             original=opened.original, clobbers=opened.clobbers, read_before=opened.read_before)
             effect = self.ctx.redirected(effect, ends[0] if ends else None)
+            self.ctx.spend_effect(effect)
             self.ctx.effects.append(effect)
 
             def apply(state: State, opened: OpenFile = opened, action: Action = action) -> State:
@@ -722,22 +981,98 @@ class BashInterpreter:
         from .builtins import BUILTINS
         function = functions and name in state.functions
         builtin = BUILTINS.get(name)
+        if not function and name in state.hashed and "/" not in name and \
+                (builtin is None or state.hashed[name][0].single is None
+                 or state.hashed[name][0].single.known is None):
+            return self._hashed(name, vector, assignments, state, io, span, site_certain=site_certain)
         if dynamic is not None and (function or builtin is not None):
             # Functions and builtins run no program; record the dynamic name.
             state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(name, None, True, args, written=name,
                                                                              dynamic=dynamic, site_certain=site_certain)),
                                   command=name, span=span)
+        if (function or builtin is not None) and assignments:
+            # "IFS=: read a b", "X=1 f": in effect while the builtin or function runs, then as before.
+            before = {assignment.name: state.vars.get(assignment.name) for assignment, _, _ in assignments}
+            for assignment, value, elements in assignments:
+                state = state.assign(assignment.name, value, elements=elements)
+
+            def restore(after: State) -> State:
+                variables = dict(after.vars)
+                for variable, old in before.items():
+                    if old is None:
+                        variables.pop(variable, None)
+                    else:
+                        variables[variable] = old
+                return replace(after, vars=variables)
+        else:
+            restore = None
         if function:
-            return self.call_function(name, state.functions[name], args, state, io, span)
+            outcome = self.call_function(name, state.functions[name], args, state, io, span)
+            return outcome.map(restore) if restore is not None else outcome
         if builtin is not None:
             saved, self.prefix = self.prefix, assignments
             try:
-                return builtin(self, name, args, state, io, span)
+                outcome = self.run_builtin(builtin, name, args, state, io, span)
             finally:
                 self.prefix = saved
+            return outcome.map(restore) if restore is not None else outcome
         return self.external(name, args, assignments, state, io, span, dynamic=dynamic, site_certain=site_certain)
 
-    def call_function(self, name: str, body: ast.Node, args: tuple[Arg, ...], state: State, io: Io, span: Span) -> Outcome:
+    def _hashed(self, name: str, vector: tuple[Arg, ...], assignments: list, state: State, io: Io, span: Span,
+                *, site_certain: bool) -> Outcome:
+        """A name ``hash -p`` gave a path (or ``enable -f`` a builtin): that
+        runs, or the name itself where the path may not be set."""
+        value, certain = state.hashed[name]
+        hashed = {k: v for k, v in state.hashed.items() if k != name}
+        branch = state.possible() if not certain or len(value) > 1 else state
+        outcomes = []
+        for text in value:
+            outcome = self.command((Arg(text), *vector[1:]), assignments, replace(branch, hashed=hashed), io, span,
+                                   site_certain=site_certain)
+            outcomes.append(outcome.map(lambda s: replace(s, hashed={**s.hashed, name: state.hashed[name]})
+                                        if name not in s.hashed else s))
+        if not certain:
+            outcomes.append(self.command(vector, assignments, replace(branch, hashed=hashed), io, span,
+                                         site_certain=site_certain).map(
+                lambda s: replace(s, hashed={**s.hashed, name: state.hashed[name]}) if name not in s.hashed else s))
+        return join_outcomes(outcomes, self.ctx.limits)
+
+    def run_builtin(self, builtin, name: str, args: tuple[Arg, ...], state: State, io: Io,  # type: ignore[no-untyped-def]
+                    span: Span) -> Outcome:
+        """A builtin that only prints or tests (_OUTPUT_BUILTINS) does not run
+        over ``limits.arguments``, as a modeled command: what it prints
+        depends on every argument, so leaving some out would give a wrong
+        output as a known one; it may print anything its arguments hold.
+        Builtins that change the shell's state (``set --``, ``declare``) run
+        with all of them: their cost is linear, bounded by ``variables`` and
+        ``value_bytes``, and skipping them would keep old values as known."""
+        if len(args) <= self.ctx.limits.arguments or name not in _OUTPUT_BUILTINS or (
+                name == "printf" and args and args[0].known == "-v"):
+            return builtin(self, name, args, state, io, span)
+        state = self.ctx.unknown(state, UnknownReason.BUDGET_EXCEEDED, f"{name} with {len(args)} arguments", span,
+                                 command=name)
+        output = Value.opaque(TextKind.ANY, f"output of {name}", tags=tags_of(a.text for a in args))
+        state = self.ctx.write_output(state, io.stdout, output, command=name, span=span)
+        return Outcome.of(state, Status.UNKNOWN)
+
+    def call_function(self, name: str, body: Any, args: tuple[Arg, ...], state: State, io: Io, span: Span) -> Outcome:
+        caller = state.aliases
+        if isinstance(body, AliasedBody) or caller.active:
+            # The body runs with the aliases of its definition; the caller's line goes on with its own.
+            defined = body if isinstance(body, AliasedBody) else None
+            body = defined.body if defined is not None else body
+            state = replace(state, aliases=Aliases(caller.defined, defined.active if defined else {},
+                                                   caller.enabled, defined.enabled if defined else False))
+            saved, self._expanding = self._expanding, frozenset()
+            try:
+                outcome = self._call_function(name, body, args, state, io, span)
+            finally:
+                self._expanding = saved
+            return outcome.map(lambda s: with_active_aliases(s, caller))
+        return self._call_function(name, body, args, state, io, span)
+
+    def _call_function(self, name: str, body: ast.Node, args: tuple[Arg, ...], state: State, io: Io,
+                       span: Span) -> Outcome:
         from ..shell.recursion import Frame, endless_effect, recursion
         arguments = tuple("<spread>" if a.spread else a.text.describe() for a in args)
         found = recursion(self.frames, name, arguments)
@@ -810,7 +1145,7 @@ class BashInterpreter:
             state = self.ctx.write_output(state, io.stderr, message, command=basename, span=span, stream=Stream.STDERR)
             return Outcome.of(state, Status.FAILURE)
         if builtin is not None:
-            return builtin(self, basename, args, state, io, span)
+            return self.run_builtin(builtin, basename, args, state, io, span)
         if shell:
             return self.posix_shell(basename, args, assignments, state, io, span)
         if model is None and program_path is not None and self.nested is not None:
@@ -833,6 +1168,13 @@ class BashInterpreter:
             call = Invocation(basename, args, stdin, cwd, env, self.ctx.fs(state), _PathTools(self.ctx, state), self.ctx.limits,
                               piped=io.stdin.source != 0)
             result = self.ctx.taint_result(call, run_model(model, call), state)
+            if assignments:
+                # X=1 env CMD, X=1 sudo -E CMD: what the program runs inherits X too (not on another machine).
+                prefix = tuple((assignment.name, value) for assignment, value, _ in assignments)
+                inherit = lambda run: run if run.remote is not None else replace(run, env=(*prefix, *run.env))  # noqa: E731
+                result.runs = [inherit(run) for run in result.runs]
+                if result.then is not None:
+                    result.then = inherit(result.then)
             for effect in result.effects:
                 state = self.ctx.emit(state, effect, command=basename, span=span)
             state = run_handed_code(self.ctx, self.nested, result.runs, state, basename, span)
@@ -852,7 +1194,7 @@ class BashInterpreter:
         assert self.nested is not None
         env = {assignment.name: value for assignment, value, _ in assignments}
         words = list(args)
-        command = from_input = False
+        command = from_input = interactive = posix = False
         while words:
             text = words[0].known
             if words[0].spread or text is None:
@@ -864,6 +1206,8 @@ class BashInterpreter:
                 break
             if text.startswith("--"):
                 words.pop(0)
+                posix = posix or text == "--posix"
+                interactive = interactive or text == "--interactive"
                 if text in ("--rcfile", "--init-file") and words:
                     words.pop(0)
                 continue
@@ -872,7 +1216,9 @@ class BashInterpreter:
                 letters = text[1:]
                 command = command or "c" in letters
                 from_input = from_input or "s" in letters
+                interactive = interactive or (text[0] == "-" and "i" in letters)
                 if ("o" in letters or "O" in letters) and words:
+                    posix = posix or (text[0] == "-" and "o" in letters and words[0].known == "posix")
                     words.pop(0)
                 continue
             break
@@ -887,6 +1233,7 @@ class BashInterpreter:
                 return self.code_unavailable(name, f"{name} -c {words[0].text.describe()}", state, io, span,
                                              code=Value.of(words[0].text))
             # bash -c CODE NAME ARGS: NAME is $0 and ARGS are $1...
+            code = self.startup(name if not (interactive or posix) else "sh", env, state) + code
             return self.nested("bash", code, state, io, span, positional=_positional(words[2:]), env=env)
         if words and not from_input:
             target = self.ctx.file_target(words[0].text, state)
@@ -899,12 +1246,15 @@ class BashInterpreter:
                 return Outcome.of(state, Status.FAILURE)
             if code is None:
                 return self.code_unavailable(name, target.describe(), state, io, span)
+            code = self.startup(name if not (interactive or posix) else "sh", env, state, lowered=True) + code
             return self.nested("bash", code, state, io, span, lowered=True,
                                positional=_positional(words[1:]), env=env)
         stdin = self.remaining_stdin(state, io.stdin)
         code = stdin.known[0] if stdin.known is not None and len(stdin.known) == 1 else None
         if code is None:
             return self.code_unavailable(name, f"{name} reading {stdin.describe()}", state, io, span, code=stdin)
+        if not sys_stdin_terminal(io):
+            code = self.startup(name if not (interactive or posix) else "sh", env, state, lowered=True) + code
         return self.nested("bash", code, state, io, span, lowered=True, positional=_positional(words), env=env)
 
     def script(self, name: str, program: ProgramTarget, args: tuple[Arg, ...],
@@ -928,9 +1278,41 @@ class BashInterpreter:
             # A script for another interpreter (Python, Perl): readable, not analyzed.
             return self.code_unavailable(name, program.path.describe(), state, io, span)
         env = {assignment.name: value for assignment, value, _ in assignments}
+        if language == "bash":
+            # A script without #! is run by a new bash too.
+            code = self.startup(_shebang_program(code) or "bash", env, state, lowered=True) + code
         return self.nested(language, code, state, io, span, lowered=True,
                            positional=_positional(args) if language == "bash" else (),
                            env=env)
+
+    def startup(self, program: str, env: dict[str, Value], state: State, *, lowered: bool = False) -> str:
+        """What a non-interactive bash runs before its code: the file
+        ``BASH_ENV`` names, after parameter, command and arithmetic
+        expansion (no splitting, globbing or ~), when the command set it
+        (an exported variable, or one set for this command only). ``sh``,
+        ``bash --posix`` and ``bash -i`` do not read it; a missing file is
+        skipped without a message."""
+        if program != "bash":
+            # sh, bash --posix and -i (and dash, ksh, zsh) expand aliases; they do not read BASH_ENV.
+            from .builtins import ALIASES_ON
+            return ALIASES_ON + "\n" if program in POSIX_SHELLS else ""
+        value = env.get("BASH_ENV")
+        if value is None:
+            var = state.vars.get("BASH_ENV")
+            if var is None or not var.exported or var.is_set is not True:
+                return ""
+            value = var.value
+        from .builtins import STARTUP
+        flag = " -l" if lowered else ""
+        text = value.single
+        if text is None or text.known is None:
+            return STARTUP + flag + ' "$BASH_ENV"\n'    # unknown: the child reads its own BASH_ENV
+        known = text.known
+        if known == "":
+            return ""
+        # In double quotes: $X, $(...) and $((...)) expand; no splitting, globbing or ~.
+        return STARTUP + flag + ' "' + known.replace("\\", "\\\\").replace('"', '\\"') + '"\n'
+
 
     def code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span, *,
                          code: Value | None = None) -> Outcome:
@@ -991,6 +1373,10 @@ class _PathTools:
     def target(self, text: Text):  # type: ignore[no-untyped-def]
         return self.ctx.file_target(text, self.state)
 
+    def code_policy(self):  # type: ignore[no-untyped-def]
+        """What the policy says about Python and JavaScript code (CodePolicy)."""
+        return self.ctx.classifier.policy.code
+
     def remote_target(self, text: Text, cwd: Text):  # type: ignore[no-untyped-def]
         """A path on another machine (``adb push`` to the device), from
         ``cwd`` there: classified as that machine's (no workspace)."""
@@ -1032,6 +1418,40 @@ class _PathTools:
     def credential_file(self, target, *, recursive: bool = False) -> bool:  # type: ignore[no-untyped-def]
         path = getattr(target, "path", None)
         return isinstance(path, FsPath) and self.ctx.classifier.credential_file(path, recursive=recursive)
+
+    def credentials_below(self, target) -> tuple[list[str], bool]:  # type: ignore[no-untyped-def]
+        """The credential files a folder holds, at any depth (``scp -r dir``):
+        files of the policy's ``paths.credentials`` and files holding a
+        secret this analysis put there, as the evidence shows them. Second:
+        whether the whole folder was seen (False when the evidence could not
+        list a part of it, or the path is not known)."""
+        path = getattr(target, "path", None)
+        if not isinstance(path, FsPath) or path.known is None:
+            return [], False
+        fs = self.ctx.fs(self.state)
+        found: list[str] = []
+        complete = True
+        folders = [path]
+        while folders:
+            folder = folders.pop()
+            names = fs.list(folder)
+            if not isinstance(names, tuple):
+                info = fs.stat(folder)
+                if not (isinstance(info, Stat) and info.kind in (FileKind.FILE, FileKind.MISSING)):
+                    complete = False       # a folder not listed (no evidence, budget): it may hold any
+                continue
+            for name in names:
+                child = folder.child(name)
+                if self.ctx.classifier.credential_file(child) or \
+                        any(tag.kind == SECRET for tag in self.ctx.file_tags(child, self.state)):
+                    found.append(child.describe())
+                    continue
+                info = fs.stat(child)
+                if isinstance(info, Stat) and info.kind is FileKind.DIRECTORY:
+                    folders.append(child)
+                elif not isinstance(info, Stat):
+                    complete = False
+        return sorted(found), complete
 
     def whitelisted(self, host: str | None, url: str | None) -> bool:
         return self.ctx.classifier.policy.network.is_whitelisted(host, url)
@@ -1096,6 +1516,10 @@ def _part_text(part) -> str:
         return "~" + (part.user or "")
     return "..."
 
+
+#: Builtins that only print, test or signal: they leave the shell's state alone.
+_OUTPUT_BUILTINS = frozenset({"echo", "printf", "test", "[", "true", "false", ":", "pwd", "type", "kill", "jobs",
+                              "wait", "times", "help"})
 
 _PROGRAM_BUILTINS = frozenset({"echo", "printf", "test", "[", "true", "false", "pwd", "kill"})
 
@@ -1186,6 +1610,12 @@ def _local_names(body: ast.Node) -> set[str]:
     return names
 
 
+def bash_tree(parsed, anchor: Span | None):  # type: ignore[no-untyped-def]
+    """A parsed bash source, for the check of what was not processed (shell/coverage.py)."""
+    from ..shell.coverage import Tree
+    return Tree("bash", parsed.root, anchor, _RELEVANT, {ast.FunctionDef: ("body",)}, tuple(parsed.unprocessed))
+
+
 _HANDLERS: dict[type, Callable] = {  # type: ignore[type-arg]
     ast.Sequence: BashInterpreter._sequence,
     ast.AndOr: BashInterpreter._and_or,
@@ -1209,3 +1639,34 @@ _HANDLERS: dict[type, Callable] = {  # type: ignore[type-arg]
 def _positional(words: list[Arg] | tuple[Arg, ...]) -> tuple[Value, ...]:
     """$1... of a child shell."""
     return tuple(Value.opaque(TextKind.ANY, "argument") if w.spread else Value.of(w.text) for w in words)
+
+
+def _shebang_program(code: str) -> str | None:
+    """The shell a script's #! line names (``env bash`` is bash); None without one."""
+    if not code.startswith("#!"):
+        return None
+    words = code[2:].split("\n", 1)[0].split()
+    if not words:
+        return None
+    program = words[0].rsplit("/", 1)[-1]
+    if program == "env":
+        rest = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
+        program = rest[0].rsplit("/", 1)[-1] if rest else ""
+    return "sh" if "--posix" in words else program
+
+
+def sys_stdin_terminal(io: Io) -> bool:
+    """Whether the shell's input is the terminal (an interactive shell): source 0."""
+    return io.stdin.source == 0
+
+#: What the interpreter must process: every command, word, redirection and assignment.
+_RELEVANT = (*_HANDLERS, ast.Word, ast.Redirect, ast.Assignment)
+
+
+def _bare_exec(vector) -> bool:  # type: ignore[no-untyped-def]
+    """``exec`` with redirections only, also through ``command`` or
+    ``builtin`` (``command exec >log``): the files stay open for the shell."""
+    words = [a.known for a in vector]
+    while len(words) > 1 and words[0] in ("command", "builtin"):
+        words = words[1:]
+    return words == ["exec"]

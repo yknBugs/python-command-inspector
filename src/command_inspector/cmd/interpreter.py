@@ -31,32 +31,36 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 
+from ..core.numbers import parse_int
 from ..core.effects import Action, Effect, Reach, Span
 from ..core.evidence import FileKind, Stat
-from ..core.paths import FsPath, ResolvedPath
+from ..core.paths import link_destination, FsPath, ResolvedPath
 from ..core.state import FileFact, State, Status, unknown_var
-from ..core.targets import DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProgramTarget, Stream, Target, UnknownReason, UnknownTarget, UsageTarget, \
+from ..core.targets import SystemTarget, DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProgramTarget, Stream, Target, UnknownReason, UnknownTarget, UsageTarget, \
     VariableTarget
 from ..core.text import EMPTY, Arg, Opaque, Text, TextKind
-from ..core.values import EMPTY_VALUE, Value, join_values
+from ..core.values import EMPTY_VALUE, Value, join_values, widen
 from ..policy import VariablePolicy
 from ..shell.loops import fixpoint, join_states_all, loop_continue
 from ..shell.combos import Bindings, NO_BINDINGS, merge, product
+from ..shell.coverage import register
 from ..shell.runtime import run_handed_code, run_in_place, literal_file_name, BufferSink, Context, Io, Jump, JumpKind, NullSink, OpenFile, Outcome, Stdin, apply_effect, join_outcomes, opaque_output
 from . import ast
 from .arguments import (DELIMITERS, PathArgument, cmd_invocation, internal_command, path_arguments, split_tail,
                         windows_argv)
-from .expand import ExpansionError, Mode, expand
+from .expand import LONGEST_LINE, ExpansionError, LineTooLong, Mode, expand
 from .parser import CmdParser
 from ..shell.scripts import windows_language
 
 Alt = tuple[Text, Bindings]
 _PLACEHOLDER_BASE = 0xF0000            # supplementary private use area: never typed in a command
 _FOR_REFERENCE = re.compile(r"%(~[a-zA-Z]*)?([A-Za-z0-9])")
-_DELAYED_REFERENCE = re.compile(r"!([^!:\s][^!:]*)!")
+_DELAYED_REFERENCE = re.compile(r"!([^!:\s][^!:]*)(:~[+-]?\d*(?:,[+-]?\d+)?|:\*?[^=!]+=[^!]*)?!")
 _DELAYED = "\x00DELAYED"              # "on"/"off" once a run has chosen a reading
 _EVERYTHING = re.compile(r"\*\.\*(?=$|[\\/])")
 
+
+_LONG_PATH_PREFIXES = ("\\\\?\\", "\\??\\")    # \\?\ and \??\ before a path: no wildcards
 
 class _Placeholder:
     def __init__(self, alternatives: list[Alt], source: str | None = None):
@@ -81,6 +85,7 @@ class CmdInterpreter:
         self._placeholder_chars: dict[tuple, str] = {}
         self.sources: dict[str, str] = {}             # placeholder -> the reference it stands for
         self.undefined: dict[str, Text] = {}          # key -> the text an undefined %X% stays as
+        self.too_long = 0                              # lines past LONGEST_LINE since the last check
         self.for_vars: dict[str, str] = {}            # for variable letter -> placeholder character
 
     # Variables ----------------------------------------------------------------------------
@@ -113,7 +118,8 @@ class CmdInterpreter:
             # "for %i in (a b) do echo %i" typed at a prompt: the text between
             # the two % is no variable anyone defines, so it stays as written.
             return None
-        written = Text.literal(f"%{name}%")
+        # Undefined, %X% stays as written at a prompt and is removed in a batch file.
+        written = Text.literal(f"%{name}%") if self.batch is None else EMPTY
         self.undefined.setdefault(key, written)
         if var is None:
             var = unknown_var(key)
@@ -144,7 +150,9 @@ class CmdInterpreter:
             return value
 
         def derive(value: _Placeholder, operation: str) -> _Placeholder:
-            return _Placeholder([(Text.opaque(TextKind.ANY, f"%{operation}%"), NO_BINDINGS)])
+            name = value.source[1:-1] if value.source else "?"
+            # Undefined at a prompt, %X:~1% stays as written (in a batch file the alternative is already empty).
+            return _Placeholder(self._derived(value.alternatives, name, operation, f"%{name}:{operation}"))
 
         def arguments(index: int, modifiers: str):
             assert self.batch is not None
@@ -167,9 +175,13 @@ class CmdInterpreter:
 
         try:
             pieces = expand(line, lookup, mode=Mode.COMMAND_LINE if self.batch is None else Mode.BATCH,
-                            arguments=arguments if self.batch is not None else None, derive=derive)
+                            arguments=arguments if self.batch is not None else None, derive=derive,
+                            longest=LONGEST_LINE)
         except ExpansionError:
             return line
+        except LineTooLong:
+            self.too_long += 1
+            return ""
         out = []
         for piece in pieces:
             if isinstance(piece, str):
@@ -177,6 +189,19 @@ class CmdInterpreter:
             else:
                 out.append(self._placeholder(piece.alternatives, piece.source))
         return "".join(out)
+
+    def _derived(self, alternatives: list[Alt], name: str, operation: str, written: str) -> list[Alt]:
+        """``%X:~a,b%``, ``%X:s=r%`` (``operation`` ends with ``%``) and the
+        ``!X:...!`` forms, applied to each value X may have. Undefined, the
+        reference stays as ``written``."""
+        key = self.key(name)
+        out = []
+        for text, bindings in alternatives:
+            if bindings and any(self.undefined.get(k) == t == text for k, t in bindings) and text.known != "":
+                out.append((Text.literal(written), bindings))
+            else:
+                out.append((_operate(text, operation, f"%{name}:{operation}"), bindings))
+        return out or [(Text.opaque(TextKind.ANY, written), NO_BINDINGS)]
 
     def _dynamic(self, state: State, name: str) -> str | _Placeholder:
         if name == "CD":
@@ -214,7 +239,11 @@ class CmdInterpreter:
         def flush() -> None:
             if literal:
                 text = "".join(literal)
-                options.append([(Text.pattern(text) if pattern else Text.literal(text), NO_BINDINGS)])
+                piece = Text.pattern(text) if pattern else Text.literal(text)
+                if pattern and not options and text[:4] in _LONG_PATH_PREFIXES:
+                    # \\?\C:\Windows: the ? of the prefix is no wildcard.
+                    piece = Text.literal(text[:4]) + Text.pattern(text[4:])
+                options.append([(piece, NO_BINDINGS)])
                 literal.clear()
 
         for c in raw:
@@ -248,16 +277,22 @@ class CmdInterpreter:
             return raw
 
         def replace_reference(match: re.Match) -> str:
-            name = match.group(1)
+            name, operation = match.group(1), match.group(2)
             value = self._lookup(state, name)
             if value is None:
                 expanded = [(Text.literal(match.group(0)), NO_BINDINGS)]
-            elif isinstance(value, str):
+            elif isinstance(value, str) and operation is None:
                 expanded = [(Text.literal(value), NO_BINDINGS)]
             else:
                 # Unset, !X! stays as written (the %X% form is only for %X%).
+                alternatives = [(Text.literal(value), NO_BINDINGS)] if isinstance(value, str) else value.alternatives
                 expanded = [(Text.literal(match.group(0)) if any(self.undefined.get(k) == v == t for k, v in b) else t, b)
-                            for t, b in value.alternatives]
+                            for t, b in alternatives]
+                if operation is not None:
+                    expanded = [(t if t.known == match.group(0) else _operate(t, operation[1:] + "%", match.group(0)), b)
+                                for t, b in expanded]
+                if len(expanded) == 1 and expanded[0][0].known is not None and mode is not None:
+                    return expanded[0][0].known
             if mode is None:
                 on, off = Text.literal("on"), Text.literal("off")
                 options = [(t, merge(b, ((_DELAYED, on),)) or b) for t, b in expanded]
@@ -281,8 +316,13 @@ class CmdInterpreter:
         for parsed in lines:
             for error in parsed.errors:
                 self.ctx.diagnostics.append(_diagnostic(error, self.ctx.anchor))
+            if self.too_long and current is not None:
+                last = self._too_long(current, io)
+                current = last.after(current, self.ctx.limits)
+                self._current = current
             if parsed.node is None:
                 continue
+            register(self.ctx, cmd_tree(parsed.node, self.ctx.anchor))
             assert current is not None
             if self.jumped:
                 current = current.possible()
@@ -300,6 +340,7 @@ class CmdInterpreter:
 
     def run(self, node, state: State, io: Io) -> Outcome:
         self.ctx.step()
+        self.ctx.coverage.visit(node)
         if isinstance(node, ast.Command):
             io, state, files = self._redirects(node.redirects, state, io)
             return self._close_redirects(self._command(node, state, io), files)
@@ -336,6 +377,7 @@ class CmdInterpreter:
                 break
             after = outcome.after(current, self.ctx.limits)
             if after is None:
+                self.ctx.coverage.skip(items[index + 1:])       # after exit or goto
                 return Outcome.unreachable(tuple(jumps))
             current = after
         return Outcome(outcome.ok, outcome.fail, tuple(jumps))
@@ -347,6 +389,7 @@ class CmdInterpreter:
             passed = Outcome(None, outcome.fail, outcome.jumps) if connector is ast.Connector.AND \
                 else Outcome(outcome.ok, None, outcome.jumps)
             if start is None:
+                self.ctx.coverage.skip([item])
                 outcome = passed
                 continue
             outcome = join_outcomes([passed, self.run(item, start, io)], self.ctx.limits)
@@ -369,6 +412,7 @@ class CmdInterpreter:
                 jumps.extend(j for j in outcome.jumps if j.kind is not JumpKind.EXIT)
                 after = outcome.after(current, self.ctx.limits)
                 if after is None:
+                    self.ctx.coverage.skip(node.commands[index + 1:])
                     return Outcome.unreachable(tuple(jumps))
                 if not last:
                     # What the left side prints is the right side's input.
@@ -392,6 +436,7 @@ class CmdInterpreter:
             effect = Effect(action, opened.target, content, reach=opened.reach, span=opened.span,
                             before=opened.before, original=opened.original, read_before=opened.read_before)
             effect = self.ctx.redirected(effect, ends[0] if ends else None)
+            self.ctx.spend_effect(effect)
             self.ctx.effects.append(effect)
 
             def apply(state: State, opened: OpenFile = opened, action: Action = action) -> State:
@@ -406,8 +451,12 @@ class CmdInterpreter:
         # Handle 2 dropped: to NUL (2>nul), or a copy of a dropped handle (>nul 2>&1), in order.
         null: dict[int, bool] = {}
         files: list[OpenFile] = []
+        opened: set[object] = set()          # the files' targets
         last_error = None
+        # Each file redirection records an effect: past the budget, none is resolved.
+        self.ctx.spend_effect(pending=sum(r.target is not None for r in redirects))
         for redirect in redirects:
+            self.ctx.coverage.visit(redirect)
             if redirect.op is ast.RedirectOp.IN:
                 continue
             if redirect.merge is not None:
@@ -420,23 +469,23 @@ class CmdInterpreter:
                 last_error = redirect
         if last_error is not None and null.get(2):
             state = self.ctx.emit(state, Effect(Action.SUPPRESS, ErrorOutputTarget("redirect")), span=last_error.span)
+        inputs = []        # "< file": read when the command runs, after "> file" emptied it ("sort < f > f")
         for redirect in redirects:
             if redirect.op is ast.RedirectOp.IN and redirect.target is not None:
-                content, state = self._read_input(self.alternatives(state, _unquote(redirect.target.text)), state,
-                                                  redirect.span)
-                io = io.with_stdin(Stdin(content, self.ctx.new_id()))
+                inputs.append(redirect)
                 continue
             if redirect.target is None:
                 continue
             alts = self.alternatives(state, _unquote(redirect.target.text))
             append = redirect.op is ast.RedirectOp.APPEND
             action = Action.APPEND if append else Action.WRITE
-            target = self.ctx.file_target(alts[0][0], state) if len(alts) == 1 else None
-            if isinstance(target, FileTarget) and redirect.stream in (1, 2) and not any(
-                    f.target == target for f in files):
+            target = self.ctx.follow_link(self.ctx.file_target(alts[0][0], state), state) if len(alts) == 1 else None
+            if isinstance(target, FileTarget) and redirect.stream in (1, 2) and target not in opened:
+                opened.add(target)
                 # One file: its content is what the command prints, written when it ends.
                 buffer = self.ctx.new_id()
                 path = target.path if isinstance(target.path, FsPath) else None
+                self.ctx.spend_effect(pending=len(files))
                 files.append(OpenFile(buffer, target, path, append, state.reach, redirect.span,
                                       self.ctx.observe(state, target),
                                       None if append else self.ctx.original(state, target),
@@ -450,6 +499,10 @@ class CmdInterpreter:
                 state = self.ctx.emit(state, Effect(action, self.ctx.file_target(text, state)),
                                       span=redirect.span, possible=len(alts) > 1)
             io = io.with_fd(redirect.stream, NullSink())
+        for redirect in inputs:
+            content, state = self._read_input(self.alternatives(state, _unquote(redirect.target.text)), state,
+                                              redirect.span)
+            io = io.with_stdin(Stdin(content, self.ctx.new_id()))
         return io, state, files
 
     def _read_input(self, alts, state: State, span: Span) -> tuple[Value, State]:  # type: ignore[no-untyped-def]
@@ -484,6 +537,7 @@ class CmdInterpreter:
             assert joined is not None
             outcomes.append(self.run(node.otherwise, joined, io) if node.otherwise is not None
                             else Outcome.of(joined, joined.status))
+        self.ctx.coverage.skip([part for part, taken in ((node.then, yes), (node.otherwise, no)) if not taken])
         outcome = join_outcomes(outcomes, self.ctx.limits)
         if not outcome.jumps:
             outcome = outcome.map(lambda s: replace(s, reach=state.reach))
@@ -508,8 +562,8 @@ class CmdInterpreter:
         elif node.kind is ast.IfKind.ERRORLEVEL:
             level = node.operands[0].text
             if state.status is Status.SUCCESS:
-                out = [(level.isdigit() and int(level) <= 0 or level.startswith("-"), NO_BINDINGS)]
-            elif state.status is Status.FAILURE and level.isdigit() and int(level) <= 1:
+                out = [(level.isdigit() and parse_int(level) <= 0 or level.startswith("-"), NO_BINDINGS)]
+            elif state.status is Status.FAILURE and level.isdigit() and parse_int(level) <= 1:
                 out = [(True, NO_BINDINGS)]
             else:
                 out = [(None, NO_BINDINGS)]
@@ -554,14 +608,17 @@ class CmdInterpreter:
         elif node.variant is ast.ForVariant.NUMBERS:
             numbers = [t for t in re.split(r"[ ,;=\t]+", node.items.strip()) if t]
             try:
-                start, step, end = (int(n) for n in numbers[:3])
-                sequence = list(range(start, end + (1 if step > 0 else -1), step))[:self.ctx.limits.loop_iterations] \
+                start, step, end = (parse_int(n) for n in numbers[:3])
+                # Sliced before it is built: the range may be any size.
+                sequence = list(range(start, end + (1 if step > 0 else -1), step)[:self.ctx.limits.loop_iterations]) \
                     if step else []
                 values = [(Text.literal(str(n)), NO_BINDINGS) for n in sequence]
             except ValueError:
                 values = [(Text.opaque(TextKind.SAFE, "number"), NO_BINDINGS)]
                 certain = False
         else:
+            if node.variant is ast.ForVariant.PARSE:
+                state = self._for_parse_source(node, state, io)
             values = [(Text.opaque(TextKind.NONEMPTY, f"%{node.variable}"), NO_BINDINGS)]
             certain = False
         if node.body is None:
@@ -584,6 +641,8 @@ class CmdInterpreter:
                 self.for_vars.pop(node.variable, None)
             else:
                 self.for_vars[node.variable] = saved
+        if not outcomes:
+            self.ctx.coverage.skip([node.body])          # no items: the body never runs
         jumps = tuple(j for o in outcomes for j in o.jumps)
         if current is None:
             return Outcome.unreachable(jumps)
@@ -591,6 +650,29 @@ class CmdInterpreter:
             current = join_states_all([current, state], self.ctx.limits) or current
         return Outcome(replace(current, reach=state.reach) if not jumps else current, None, jumps) \
             if current.status is not Status.FAILURE else Outcome(None, current, jumps)
+
+    def _for_parse_source(self, node: ast.For, state: State, io: Io) -> State:
+        """What ``for /f`` reads its lines from: ('command') runs in a child
+        cmd (`command` with usebackq), "string" is text ('string' with
+        usebackq), anything else names files that are read."""
+        options = _unquote(node.options.text).lower() if node.options is not None else ""
+        backq = "usebackq" in options
+        items = node.items.strip()
+        command_quote, string_quote = ("`", "'") if backq else ("'", '"')
+        if len(items) >= 2 and items[0] == command_quote and items[-1] == command_quote:
+            # Run as cmd /c COMMAND: its quote rule removes a leading quote and the last one.
+            code = cmd_invocation("/c " + items[1:-1]).command or ""
+            if self.nested is None:
+                return self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, f"for /f: {code}", node.span)
+            # cmd /c COMMAND; its output is what the loop reads, not printed.
+            child = Io(Stdin(EMPTY_VALUE, self.ctx.new_id()), {1: BufferSink(self.ctx.new_id()), 2: io.fds.get(2, NullSink())})
+            after = self.nested("cmd", code, state, child, node.span).after(state, self.ctx.limits)
+            return replace(after, reach=state.reach, status=state.status) if after is not None else state
+        if items.startswith(string_quote):
+            return state
+        for token in split_tail(items):
+            _, state = self._read_input(self.alternatives(state, _unquote(token)), state, node.span)
+        return state
 
     # Commands -----------------------------------------------------------------------------
     def _command(self, node: ast.Command, state: State, io: Io) -> Outcome:
@@ -663,12 +745,22 @@ class CmdInterpreter:
     def _operand_runs(self, state: State, tail: str, *, pattern: bool) -> list[tuple[list[tuple[Text, bool]], list[str], bool, Bindings]]:
         """(operands, switches, unknown switches?, bindings) per combination.
         An operand that may start with ``/`` is both a possible switch and
-        an operand."""
+        an operand. Delayed references expand first: the command splits its
+        arguments when it runs (!X:~2,10! is one operand)."""
+        if "!" in tail:
+            tail = self._delayed(state, tail)
         arguments = path_arguments(tail)
         options: list[list[tuple[tuple[Text, PathArgument], Bindings]]] = []
         for argument in arguments:
             options.append([((t, argument), b) for t, b in self.alternatives(state, argument.text, pattern=pattern)])
-        combos = product(options, self.ctx.limits.invocations) or []
+        combos = product(options, self.ctx.limits.invocations)
+        while combos is None:
+            # Too many: the argument with the most values stands for all of them at once.
+            index = max(range(len(options)), key=lambda i: len(options[i]))
+            argument = options[index][0][0][1]
+            options[index] = [((widen([t for (t, _), _ in options[index]], "too many combinations"), argument),
+                               NO_BINDINGS)]
+            combos = product(options, self.ctx.limits.invocations)
         runs = []
         for parts, bindings in combos:
             operands, switches, unknown = [], [], False
@@ -752,6 +844,26 @@ class CmdInterpreter:
                 return self._incomplete(state, io, "md", span)
             return Outcome.of(state, Status.UNKNOWN)
         return self._each_run(tail, state, io, span, "md", pattern=False, body=body)
+
+    def _mklink(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``mklink [/D | /J | /H] LINK TARGET``: a file symbolic link, a
+        directory one (/D), a junction (/J) or a hard link (/H). Paths under
+        the link then name paths under the target."""
+        def body(operands, switches, unknown, state):
+            if len(operands) != 2:
+                return self._error(state, io, "The syntax of the command is incorrect.", "mklink", span)
+            link, destination = operands
+            lowered = {s.lower() for s in switches}
+            folder = "/d" in lowered or "/j" in lowered
+            # A symbolic link's relative target is relative to the link's folder; /J and /H take the working folder's.
+            relative_to_link = "/j" not in lowered and "/h" not in lowered
+            pointed = self.ctx.resolve(link_destination(link, destination, relative_to_link, "\\"), state)
+            state = self.ctx.emit(state, Effect(
+                Action.CREATE, self.ctx.file_target(link, state),
+                created=FileKind.DIRECTORY if folder else FileKind.FILE,
+                link=pointed if isinstance(pointed, FsPath) else None), command="mklink", span=span)
+            return Outcome.of(state, Status.UNKNOWN if unknown else Status.SUCCESS)
+        return self._each_run(tail, state, io, span, "mklink", pattern=False, body=body)
 
     def _type(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
         def body(operands, switches, unknown, state):
@@ -949,7 +1061,7 @@ class CmdInterpreter:
             if old is not None and old.is_set is not False:
                 new = new.join(old.value, self.ctx.limits)
         elif value == "":
-            if _inherited(state, key):
+            if _inherited(state, key, self.ctx.environment):
                 state = self.ctx.emit(state, Effect(Action.UNSET, VariableTarget(name, True)), command="set",
                                       span=span)
             return Outcome.of(state.unset(key), Status.SUCCESS)
@@ -959,10 +1071,77 @@ class CmdInterpreter:
         # Every cmd variable is in the environment of the programs it starts,
         # but only a change of one the command inherited (PATH, TEMP) is
         # environment.variable-changed: a new one is like a bash variable.
-        if _inherited(state, key):
+        if _inherited(state, key, self.ctx.environment):
             state = self.ctx.emit(state, Effect(Action.SET, VariableTarget(name, True), new), command="set",
                                   span=span)
         return Outcome.of(state.assign(key, new, exported=True), Status.SUCCESS)
+
+    # Internal commands that change the system or the session ----------------------------
+    def _assoc(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``assoc .ext=type`` changes what opens a file type; without ``=`` it shows."""
+        return self._association(tail, state, io, span, "assoc", "file associations")
+
+    def _ftype(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``ftype type=command`` changes the command that opens a file type."""
+        return self._association(tail, state, io, span, "ftype", "file type commands")
+
+    def _association(self, tail: str, state: State, io: Io, span: Span, command: str, subject: str) -> Outcome:
+        text = tail.strip(" \t")
+        if "=" not in text:
+            state = self.ctx.write_output(state, io.stdout, Value.opaque(TextKind.ANY, subject), command=command,
+                                          span=span)
+            return Outcome.of(state, Status.UNKNOWN)
+        alts = self.alternatives(state, text)
+        detail = alts[0][0] if len(alts) == 1 else Text.opaque(TextKind.ANY, f"{command} setting")
+        state = self.ctx.emit(state, Effect(Action.CONFIGURE, SystemTarget(subject, detail)), command=command,
+                              span=span)
+        return Outcome.of(state, Status.UNKNOWN)
+
+    def _date(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``date /t`` shows the date; ``date VALUE`` sets it, and ``date``
+        alone asks for one on the input."""
+        return self._clock(tail, state, io, span, "date")
+
+    def _time(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        return self._clock(tail, state, io, span, "time")
+
+    def _clock(self, tail: str, state: State, io: Io, span: Span, command: str) -> Outcome:
+        text = tail.strip(" \t")
+        state = self.ctx.write_output(state, io.stdout, Value.opaque(TextKind.ANY, f"the {command}"), command=command,
+                                      span=span)
+        if text.lower().startswith("/t"):
+            return Outcome.of(state, Status.SUCCESS)
+        alts = self.alternatives(state, text) if text else []
+        detail = alts[0][0] if len(alts) == 1 else Text.opaque(TextKind.ANY, f"{command} read from the input")
+        # Alone, it sets what is typed; an empty line keeps the clock as it is.
+        state = self.ctx.emit(state, Effect(Action.CONFIGURE, SystemTarget("clock", detail),
+                                            reach=Reach.CERTAIN if text else Reach.POSSIBLE), command=command, span=span)
+        return Outcome.of(state, Status.UNKNOWN)
+
+    def _path(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``path DIRS`` (or ``path=DIRS``) sets PATH; ``path ;`` empties it; alone it shows it."""
+        return self._session_variable(tail, state, io, span, "path", "PATH")
+
+    def _prompt(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``prompt TEXT`` sets PROMPT; alone it restores the default."""
+        text = tail.lstrip(" \t=")
+        return self._set(f"PROMPT={text if text else '$P$G'}", state, io, span)
+
+    def _dpath(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
+        """``dpath``: an undocumented search path for data files: not modeled."""
+        if not tail.strip(" \t"):
+            return Outcome.of(state, Status.SUCCESS)
+        state = self.ctx.unknown(state, UnknownReason.UNMODELED_COMMAND, "dpath", span)
+        return Outcome.of(state, Status.UNKNOWN)
+
+    def _session_variable(self, tail: str, state: State, io: Io, span: Span, command: str, name: str) -> Outcome:
+        text = tail.lstrip(" \t=")
+        if not text.strip(" \t"):
+            state = self.ctx.write_output(state, io.stdout, Value.opaque(TextKind.ANY, f"the {name}"),
+                                          command=command, span=span)
+            return Outcome.of(state, Status.SUCCESS)
+        value = "" if text.strip(" \t") == ";" else text
+        return self._set(f"{name}={value}", state, io, span)
 
     def _echo(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
         text = tail[1:] if tail[:1] in DELIMITERS or tail[:1] in ".:(/\\+[]" else tail
@@ -1012,7 +1191,13 @@ class CmdInterpreter:
                 return Outcome.of(state, Status.UNKNOWN)
             text = known[0]
         if text.startswith(":"):
-            return self.nested("cmd", text, state, io, span)     # a subroutine: not analyzed
+            if self.batch is None:
+                return self._error(state, io, "Invalid attempt to call batch label outside of batch script.",
+                                   "call", span)
+            # A subroutine: the lines after its label run, which is not analyzed.
+            state = self.ctx.unknown(state, UnknownReason.UNSUPPORTED_SYNTAX, f"call {text.split()[0]}", span,
+                                     command="call")
+            return Outcome.of(state, Status.UNKNOWN)
         # In this cmd (a batch file's variables and folder stay), after a
         # second percent expansion.
         return self.run_line(text, "", state, io, span, expand=lambda line: self.expand_line(state, line))
@@ -1025,18 +1210,31 @@ class CmdInterpreter:
         if rest.startswith('"'):
             end = rest.find('"', 1)
             rest = rest[end + 1:].lstrip("".join(DELIMITERS)) if end > 0 else ""
+        directory: str | None = None
         while rest.startswith("/"):
             word = split_tail(rest)[0]
             rest = rest[len(word):].lstrip("".join(DELIMITERS))
             if word.lower() in ("/d", "/node", "/affinity"):
                 value = split_tail(rest)[0] if split_tail(rest) else ""
                 rest = rest[len(value):].lstrip("".join(DELIMITERS))
+                if word.lower() == "/d":
+                    directory = value
+            elif word.lower().startswith("/d"):
+                directory = word[2:]                       # /DC:\x: the folder glued on
         if not rest.strip():
             return Outcome.of(state, Status.SUCCESS)
         words = split_tail(rest)
         name, after = words[0], rest[len(words[0]):]
-        outcome = self.run_line(name, after, state, io, span)
-        return outcome
+        if directory is None:
+            return self.run_line(name, after, state, io, span)
+        # /D: the program starts in that folder; this cmd stays where it is.
+        target = self.ctx.file_target(Text.literal(_unquote(directory)), state)
+        path = getattr(target, "path", None)
+        where = Value.of(path.as_text()) if isinstance(path, FsPath) else \
+            Value.opaque(TextKind.NONEMPTY, "start /D folder")
+        cwd = state.cwd
+        outcome = self.run_line(name, after, replace(state, cwd=where), io, span)
+        return outcome.map(lambda s: replace(s, cwd=cwd))
 
     def run_line(self, name: str, tail: str, state: State, io: Io, span: Span,
                  expand: Callable[[str], str] | None = None) -> Outcome:
@@ -1049,7 +1247,10 @@ class CmdInterpreter:
             for line in parsed:
                 for error in line.errors:
                     self.ctx.diagnostics.append(_diagnostic(error, self.ctx.anchor))
+                if self.too_long:
+                    outcomes.append(self._too_long(state, io))
                 if line.node is not None:
+                    register(self.ctx, cmd_tree(line.node, self.ctx.anchor))
                     outcomes.append(self.run(line.node, state, io))
         finally:
             self.ctx.anchor = saved
@@ -1107,17 +1308,42 @@ class CmdInterpreter:
                               command=command, span=span)
         return self._error(state, io, f"{command}: The syntax of the command is incorrect.", command, span)
 
+    def _too_long(self, state: State, io: Io) -> Outcome:
+        """A line longer than cmd accepts after expansion did not run."""
+        self.too_long = 0
+        state = self.ctx.write_output(state, io.stderr, Value.literal("The input line is too long.\n"), command=None,
+                                      span=None, stream=Stream.STDERR)
+        return Outcome.of(state, Status.FAILURE)
+
     def _error(self, state: State, io: Io, message: str, command: str, span: Span) -> Outcome:
         state = self.ctx.write_output(state, io.stderr, Value.literal(message + "\n"), command=command, span=span,
                                       stream=Stream.STDERR)
         return Outcome.of(state, Status.FAILURE)
 
     # External programs --------------------------------------------------------------------
+    def _with_extension(self, name: str, state: State) -> str:
+        """A name without an extension (``y``, ``C:\\w\\y``) is looked up with
+        those of PATHEXT, in order; by its path, or in the current folder
+        first. The first that exists runs: ``y.bat`` is a batch file. Unless
+        the evidence tells about each one tried, the name stays as written."""
+        base = name.replace("/", "\\").rsplit("\\", 1)[-1]
+        if not base or "." in base:
+            return name
+        for extension in (".com", ".exe", ".bat", ".cmd"):
+            kind = self.ctx.observe(state, self.ctx.file_target(Text.literal(name + extension), state))
+            if kind is FileKind.FILE:
+                return name + extension if extension in (".bat", ".cmd") else name
+            if kind is None:
+                return name
+        return name
+
     def _external(self, name: str, tail: str, state: State, io: Io, span: Span, *,
                   path: ResolvedPath | None = None, written: str | None = None, dynamic: str | None = None,
                   site_certain: bool = False) -> Outcome:
         """Run a program: ``name`` as written, or (with ``path``) the file
         name of a program whose path has unknown parts."""
+        if path is None:
+            name = self._with_extension(name, state)
         base = name.replace("/", "\\").rsplit("\\", 1)[-1]
         lowered = base.casefold().removesuffix(".exe")
         alts = self.alternatives(state, tail)
@@ -1138,10 +1364,13 @@ class CmdInterpreter:
             if lowered == "cmd":
                 invocation = cmd_invocation(line)
                 if invocation.command is not None:
+                    from ..shell.runtime import cmd_commands
                     state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget("cmd", None, True, args)),
                                           command="cmd", span=span)
-                    return self.nested("cmd", invocation.command, state, io, span,
-                                       delayed=invocation.delayed_expansion)
+                    return join_outcomes([self.nested("cmd", code, state if certain else state.possible(), io, span,
+                                                      delayed=invocation.delayed_expansion)
+                                          for code, certain in cmd_commands(self.ctx, invocation, state)],
+                                         self.ctx.limits)
                 code = io.stdin.content.single
                 if io.stdin.source != 0 and not invocation.unknown and code is not None and code.known is not None:
                     # type x.cmd | cmd: cmd reads its input as lines typed at a prompt.
@@ -1221,7 +1450,7 @@ class CmdInterpreter:
 _SWITCHES: dict[str, frozenset[str]] = {name: frozenset(switches.split()) | {"/?"} for name, switches in {
     "rd": "/s /q", "del": "/p /f /s /q /a", "md": "", "type": "",
     "dir": "/a /b /c /d /l /n /o /p /q /r /s /t /w /x /4", "copy": "/a /b /d /v /n /y /-y /z /l",
-    "move": "/y /-y", "ren": "",
+    "move": "/y /-y", "ren": "", "mklink": "/d /h /j",
 }.items()}
 
 
@@ -1262,7 +1491,7 @@ def _compare(a: Text, b: Text, operator: str, ignore_case: bool) -> bool | None:
     if operator == "==":
         return x == y
     numbers = all(re.fullmatch(r"-?\d+", v) for v in (x, y))
-    left, right = (int(x), int(y)) if numbers else (x, y)
+    left, right = (parse_int(x), parse_int(y)) if numbers else (x, y)
     return {"EQU": left == right, "NEQ": left != right, "LSS": left < right, "LEQ": left <= right,
             "GTR": left > right, "GEQ": left >= right}.get(operator)
 
@@ -1273,9 +1502,43 @@ def _diagnostic(error: ast.Unsupported, anchor: Span | None = None):
                       error.description, anchor if anchor is not None else error.span)
 
 
-def _inherited(state: State, key: str) -> bool:
-    """The variable still holds the value the caller's environment gave it."""
+def _inherited(state: State, key: str, environment: dict) -> bool:
+    """The variable still holds the value the caller's environment gave it:
+    unknown (an opaque value named after the variable), or the value ``env``
+    gave (names compared as cmd does, ignoring case)."""
     var = state.var(key)
-    return var is not None and var.is_set is not False and any(
-        isinstance(segment, Opaque) and segment.variable is not None
-        for text in var.value for segment in text.segments)
+    if var is None or var.is_set is False:
+        return False
+    given = [value for name, value in environment.items() if name.upper() == key]
+    if given and var.value.known is not None and set(var.value.known) <= set(given):
+        return True
+    return any(isinstance(segment, Opaque) and segment.variable is not None
+               for text in var.value for segment in text.segments)
+
+
+def cmd_tree(node, anchor):  # type: ignore[no-untyped-def]
+    """A parsed cmd line, for the check of what was not processed (shell/coverage.py).
+    Words and the raw tail are read by the command that receives them."""
+    from ..shell.coverage import Tree
+    relevant = (ast.Command, ast.Block, ast.Pipeline, ast.AndOr, ast.Sequence, ast.If, ast.For, ast.Rem,
+                ast.Label, ast.Unsupported, ast.Redirect)
+    return Tree("cmd", node, anchor, relevant, {})
+
+
+def _operate(text: Text, operation: str, origin: str) -> Text:
+    """``~a,b%`` (a substring) or ``s=r%`` (a replacement) on one value; on
+    an unknown one, any text (keeping its tags), but a substring of length
+    0 is always empty."""
+    from .expand import _REPLACE, _SUBSTRING, replace as replaced, substring
+    known = text.known
+    match = _SUBSTRING.fullmatch(operation)
+    if match:
+        if known is not None:
+            return Text.literal(substring(known, match[1], match[2]))
+        if match[2] is not None and parse_int(match[2]) == 0:
+            return EMPTY
+        return Text.opaque(TextKind.ANY, origin, tags=text.tags)
+    match = _REPLACE.fullmatch(operation)
+    if match and known is not None:
+        return Text.literal(replaced(known, bool(match[1]), match[2], match[3]))
+    return Text.opaque(TextKind.ANY, origin, tags=text.tags)

@@ -13,14 +13,16 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ..core.numbers import parse_int
 from ..commands.base import Arg
 from ..core.effects import Action, Effect, Span
 from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath
 from ..core.state import EXPORTED_FUNCTIONS, ShellOption, State, Status
 from ..core.targets import FileTarget, Stream, UnknownReason, UsageTarget, VariableTarget
-from ..core.text import EMPTY, Opaque, Text, TextKind
-from ..core.values import EMPTY_VALUE, Value, join_values
+from .ifs import ifs_of, read_fields
+from ..core.text import EMPTY, Opaque, Text, TextKind, tags_of
+from ..core.values import EMPTY_VALUE, Value, join_values, widen
 from ..shell import ast
 from ..shell.patterns import matches
 from ..shell.runtime import Io, Jump, JumpKind, Outcome, join_outcomes, opaque_output
@@ -56,7 +58,7 @@ def _status_of(text: str | None, default: Status) -> Status:
     if text == "":
         return default
     try:
-        return Status.SUCCESS if int(text) % 256 == 0 else Status.FAILURE
+        return Status.SUCCESS if parse_int(text) % 256 == 0 else Status.FAILURE
     except ValueError:
         return Status.FAILURE
 
@@ -73,8 +75,103 @@ def _false(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
     return Outcome.of(state, Status.FAILURE)
 
 
-_QUIET = ("wait", "umask", "shopt", "alias", "unalias", "hash", "jobs", "disown", "ulimit", "times", "enable",
-          "bind", "complete", "compgen", "compopt", "help", "history", "caller", "suspend", "logout", "fc", "type")
+_QUIET = ("wait", "umask", "jobs", "disown", "ulimit", "times", "bind", "complete", "compopt", "help", "history",
+          "caller", "suspend", "logout", "type")
+
+
+@builtin("hash")
+def _hash(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``hash -p PATH NAME``: NAME runs PATH from now on (State.hashed);
+    ``-r`` forgets all, ``-d NAME`` one. Others only remember or print."""
+    hashed = dict(state.hashed)
+    words = list(args)
+    path: Arg | None = None
+    status = Status.SUCCESS
+    printed = not words
+    while words:
+        word = words.pop(0)
+        text = word.known
+        if text == "-r":
+            hashed = {}
+        elif text == "-p":
+            path = words.pop(0) if words else None
+            if path is None:
+                status = Status.FAILURE
+        elif text in ("-d", "-t", "-l"):
+            if text == "-d":
+                for target in words:
+                    if target.known is not None:
+                        hashed.pop(target.known, None)
+                    else:
+                        hashed = {k: (v, False) for k, v in hashed.items()}
+                words = []
+            printed = True
+        elif text is None:
+            interp.ctx.diagnostics.append(_diagnostic("hash of an unknown name", span))
+            if path is not None:
+                # PATH for a name not known here: any command may now run it.
+                state = interp.ctx.unknown(state, UnknownReason.UNSUPPORTED_ARGUMENTS, "hash -p for an unknown name",
+                                           span, command="hash")
+            status = Status.UNKNOWN
+        elif path is not None:
+            hashed[text] = (Value.of(path.text) if not path.spread else Value.opaque(TextKind.ANY, "a path"), True)
+    if printed:
+        state = _output(interp, state, io, opaque_output(name), name, span)
+    return Outcome.of(replace(state, hashed=hashed), status)
+
+
+@builtin("enable")
+def _enable(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``enable -f FILE NAME`` loads NAME from a shared object, code that
+    cannot be read: running NAME afterwards is unknown too."""
+    texts = [a.known for a in args]
+    if "-f" not in texts:
+        if not args or any(t in ("-a", "-p", "-s") for t in texts):
+            state = _output(interp, state, io, opaque_output(name), name, span)
+        return Outcome.of(state, Status.SUCCESS)
+    index = texts.index("-f")
+    library = args[index + 1] if index + 1 < len(args) else None
+    state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE,
+                               f"enable -f: the shared object {library.text.describe() if library else '?'}", span,
+                               command=name)
+    hashed = dict(state.hashed)
+    for arg in args[index + 2:]:
+        if arg.known is not None and not arg.known.startswith("-"):
+            hashed[arg.known] = (Value.opaque(TextKind.ANY, f"builtin {arg.known} from a shared object"), True)
+    return Outcome.of(replace(state, hashed=hashed), Status.UNKNOWN)
+
+
+@builtin("compgen")
+def _compgen(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``compgen -C CODE`` runs CODE and ``-F FUNC`` calls FUNC; it prints the completions."""
+    words = list(args)
+    status = Status.SUCCESS
+    while words:
+        word = words.pop(0)
+        if word.known in ("-C", "-F") and words:
+            target = words.pop(0)
+            if target.known is None:
+                state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, f"compgen {word.known}: "
+                                           + target.text.describe(), span, command=name)
+                status = Status.UNKNOWN
+                continue
+            code = target.known if word.known == "-C" else target.known
+            outcome = interp.run_source(code, state, io, span)
+            state = outcome.after(state, interp.ctx.limits) or state
+            status = Status.UNKNOWN
+    state = _output(interp, state, io, opaque_output(name), name, span)
+    return Outcome.of(state, status)
+
+
+@builtin("fc")
+def _fc(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``fc -l`` lists the history; otherwise it runs commands from it (or
+    from an editor), which cannot be read."""
+    if any(a.known is not None and a.known.startswith("-") and "l" in a.known[1:] for a in args):
+        return Outcome.of(_output(interp, state, io, opaque_output(name), name, span), Status.SUCCESS)
+    state = interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "fc: commands from the history", span,
+                               command=name)
+    return Outcome.of(state, Status.UNKNOWN)
 
 
 @builtin(*_QUIET)
@@ -133,6 +230,34 @@ def _map_literal(text: Text, function: Callable[[str], str]) -> Text:
     return Text(function(s) if isinstance(s, str) else s for s in text.segments)
 
 
+class _Pieces:
+    """Output text built from pieces, joined once (adding Texts one by one is
+    quadratic). Past ``value_bytes`` of known text the rest is not built:
+    the output widens, keeping the tags of what was left out."""
+
+    def __init__(self, limit: int, origin: str):
+        self.segments: list = []
+        self.length, self.limit, self.origin = 0, limit, origin
+        self.full = False
+        self.left_out: list[Text] = []
+
+    def add(self, text: Text) -> None:
+        if self.full:
+            self.left_out.append(text)
+            return
+        self.segments.extend(text.segments)
+        self.length += sum(len(s) for s in text.segments if isinstance(s, str))
+        self.full = self.length > self.limit
+
+    def text(self) -> Text:
+        built = Text(self.segments)
+        if not self.full:
+            return built
+        tags = tags_of(self.left_out)
+        rest = Text.opaque(TextKind.ANY, self.origin, tags=tags) if tags else EMPTY
+        return widen((built,), self.origin, keep=min(256, self.limit)) + rest
+
+
 @builtin("echo")
 def _echo(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
     newline, escapes = True, False
@@ -142,7 +267,7 @@ def _echo(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
             newline = newline and flag != "n"
             escapes = True if flag == "e" else False if flag == "E" else escapes
         words.pop(0)
-    text = EMPTY
+    out = _Pieces(interp.ctx.limits.value_bytes, "echo output")
     stopped = False
     for index, arg in enumerate(words):
         piece = arg.text
@@ -153,12 +278,14 @@ def _echo(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
                 piece = Text.literal(converted)
             else:
                 piece = _map_literal(piece, lambda s: _escapes(s)[0])
-        text = text + (Text.literal(" ") if index else EMPTY) + piece
+        if index:
+            out.add(Text.literal(" "))
+        out.add(piece)
         if stopped:
             break
     if newline and not stopped:
-        text = text + Text.literal("\n")
-    return Outcome.of(_output(interp, state, io, text, name, span), Status.SUCCESS)
+        out.add(Text.literal("\n"))
+    return Outcome.of(_output(interp, state, io, out.text(), name, span), Status.SUCCESS)
 
 
 _PRINTF_SPEC = re.compile(r"%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?([diouxXeEfFgGcsbq%])")
@@ -175,7 +302,7 @@ def _printf(interp, name, args, state, io, span):  # type: ignore[no-untyped-def
         words = words[1:]
     if not words:
         return Outcome.of(state, Status.FAILURE)
-    output = _format(words[0], words[1:])
+    output = _format(words[0], words[1:], interp.ctx.limits.value_bytes)
     if target is not None:
         state = interp.assign(state, target, Value.of(output), None, span)
     elif target is None and len(args) >= 2 and args[0].known == "-v":
@@ -185,36 +312,39 @@ def _printf(interp, name, args, state, io, span):  # type: ignore[no-untyped-def
     return Outcome.of(state, Status.SUCCESS)
 
 
-def _format(format_arg: Arg, args: list[Arg]) -> Text:
+def _format(format_arg: Arg, args: list[Arg], widest: int) -> Text:
     fmt = format_arg.known
     if fmt is None or any(a.spread for a in args):
         return Text.opaque(TextKind.ANY, "printf output")
-    out = EMPTY
+    out = _Pieces(widest, "printf output")
     remaining = list(args)
     while True:
         consumed = False
         position = 0
         for match in _PRINTF_SPEC.finditer(fmt):
             literal, _ = _escapes(fmt[position:match.start()])
-            out = out + Text.literal(literal)
+            out.add(Text.literal(literal))
             position = match.end()
             flags, width, precision, conversion = match.groups()
             if conversion == "%":
-                out = out + Text.literal("%")
+                out.add(Text.literal("%"))
                 continue
             if width == "*" or precision == "*":
                 return Text.opaque(TextKind.ANY, "printf output")
             arg = remaining.pop(0).text if remaining else Text.literal("")
             consumed = True
-            out = out + _convert(arg, flags, width, precision, conversion)
+            out.add(_convert(arg, flags, width, precision, conversion, widest))
         tail, stop = _escapes(fmt[position:])
-        out = out + Text.literal(tail)
+        out.add(Text.literal(tail))
         if stop or not consumed or not remaining:
-            return out
+            return out.text()
 
 
-def _convert(arg: Text, flags: str, width: str | None, precision: str | None, conversion: str) -> Text:
+def _convert(arg: Text, flags: str, width: str | None, precision: str | None, conversion: str, widest: int) -> Text:
     known = arg.known
+    # A field or precision wider than value_bytes is not made (printf '%999999999s'): its text is unknown.
+    if any(len(n) > len(str(widest)) or int(n) > widest for n in (width, precision) if n and n.isdigit()):
+        return Text.opaque(TextKind.ANY if conversion in "sbq" else TextKind.SAFE, "printf field too wide to follow")
     spec = "%" + flags + (width or "") + ("." + precision if precision is not None else "")
     if conversion in "sb":
         if known is None:
@@ -233,7 +363,7 @@ def _convert(arg: Text, flags: str, width: str | None, precision: str | None, co
         number: int | float
         if conversion in "diouxXc":
             stripped = known.strip()
-            number = ord(stripped[1]) if stripped[:1] in "'\"" and len(stripped) > 1 else int(stripped or "0", 0)
+            number = ord(stripped[1]) if stripped[:1] in "'\"" and len(stripped) > 1 else parse_int(stripped or "0", 0)
             if conversion == "u":
                 return Text.literal((spec + "d") % (number % (1 << 64)))
             return Text.literal((spec + ("d" if conversion == "i" else conversion)) % number)
@@ -330,7 +460,43 @@ def _cd(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
         targets = oldpwd.value if oldpwd is not None else Value.opaque(TextKind.ANY, "$OLDPWD")
         return join_outcomes([change_directory(interp, t, state.possible() if len(targets) > 1 else state, io, span,
                                                print_new=True) for t in targets], interp.ctx.limits)
-    return change_directory(interp, words[0].text, state, io, span)
+    return search_directory(interp, words[0].text, state, io, span)
+
+
+def search_directory(interp: BashInterpreter, target: Text, state: State, io: Io, span: Span) -> Outcome:
+    """``cd NAME`` with ``CDPATH`` set by the command: a relative NAME (not
+    ``./``, ``../``, ``.`` or ``..``) is looked for in each folder it lists,
+    in order (an empty entry: the working directory). The first that has it
+    is entered, and the new directory printed unless the entry was empty;
+    with none, NAME under the working directory. A candidate the evidence
+    does not decide may be the one: the search goes on past it too."""
+    known = target.known
+    cdpath = state.vars.get("CDPATH")
+    if known is None or known == "" or known.startswith(("/", "./", "../")) or known in (".", "..") \
+            or cdpath is None or cdpath.is_set is False:
+        return change_directory(interp, target, state, io, span)
+    entries = cdpath.value.single.known.split(":") if cdpath.value.single is not None and \
+        cdpath.value.single.known is not None else None
+    if entries is None:
+        # Folders not known: NAME may be under any of them.
+        moved = Outcome.moved(state.possible(), Value.opaque(TextKind.ANY, f"directory {known} on CDPATH"))
+        return join_outcomes([Outcome(moved.ok, None), change_directory(interp, target, state.possible(), io, span)],
+                             interp.ctx.limits)
+    outcomes: list[Outcome] = []
+    for entry in entries:
+        candidate = Text.literal(known if entry == "" else entry.rstrip("/") + "/" + known)
+        path = interp.ctx.resolve(candidate, state)
+        info = interp.ctx.fs(state).stat(path) if isinstance(path, FsPath) else None
+        if isinstance(info, Stat) and info.kind is not FileKind.DIRECTORY:
+            continue
+        found = change_directory(interp, candidate, state.possible() if info is None or outcomes else state, io, span,
+                                 print_new=entry != "")
+        if isinstance(info, Stat):           # the first one that exists: the search ends here
+            outcomes.append(found)
+            return join_outcomes(outcomes, interp.ctx.limits) if len(outcomes) > 1 else found
+        outcomes.append(Outcome(found.ok, None))
+    outcomes.append(change_directory(interp, target, state.possible() if outcomes else state, io, span))
+    return join_outcomes(outcomes, interp.ctx.limits) if len(outcomes) > 1 else outcomes[0]
 
 
 @builtin("pushd")
@@ -349,7 +515,7 @@ def _pushd(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
         state = interp.ctx.unknown(state, UnknownReason.UNSUPPORTED_ARGUMENTS, "pushd with a stack position", span)
         return Outcome.moved(state, Value.opaque(TextKind.ANY, "directory after pushd"), dirstack=None)
     previous = state.cwd
-    outcome = change_directory(interp, words[0].text, state, io, span)
+    outcome = search_directory(interp, words[0].text, state, io, span)
     return outcome.map(lambda s: replace(_output(interp, s, io, opaque_output("pushd"), name, span),
                                          dirstack=None if stack is None else (previous, *stack))
                        if s.status is Status.SUCCESS else s)
@@ -378,7 +544,7 @@ def _jump(kind: JumpKind, default: Status) -> Builtin:
     def run(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
         first = args[0].known if args else ""
         if kind in {JumpKind.BREAK, JumpKind.CONTINUE}:
-            levels = int(first) if first and first.isdigit() and int(first) > 0 else 1
+            levels = parse_int(first) if first and first.isdigit() and parse_int(first) > 0 else 1
             return Outcome.unreachable((Jump(kind, state, Status.SUCCESS, levels),))
         status = _status_of(first, state.status if default is Status.UNKNOWN else default)
         return Outcome.unreachable((Jump(kind, replace(state, status=status if status is not Status.UNKNOWN else state.status),
@@ -398,6 +564,11 @@ _SET_LETTERS = {"e": ShellOption.ERREXIT, "u": ShellOption.NOUNSET, "f": ShellOp
                 "C": ShellOption.NOCLOBBER}
 _SET_NAMES = {"errexit": ShellOption.ERREXIT, "nounset": ShellOption.NOUNSET, "noglob": ShellOption.NOGLOB,
               "pipefail": ShellOption.PIPEFAIL, "noclobber": ShellOption.NOCLOBBER}
+#: set options that change nothing this analysis reports (posix: aliases, handled in _set).
+_SET_HARMLESS = frozenset({"vi", "emacs", "history", "histexpand", "monitor", "notify", "ignoreeof",
+                           "interactive-comments", "hashall", "xtrace", "verbose", "errtrace", "functrace",
+                           "privileged", "noexec", "physical", "posix", "braceexpand"})
+_SET_HARMLESS_LETTERS = frozenset("xvhmbHEPTnpB")
 
 
 @builtin("set")
@@ -431,6 +602,14 @@ def _set(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
                 option = _SET_LETTERS.get(letter)
             if option is not None:
                 (options.add if enable else options.discard)(option)
+            elif letter == "o" and option_name == "posix" and enable:
+                state = _expand_aliases(state, True)     # POSIX mode expands aliases
+            elif (letter == "o" and option_name not in _SET_HARMLESS) or (letter != "o" and letter not in
+                                                                             _SET_HARMLESS_LETTERS):
+                # set -a (export all), -k, -t, +B ...: not modeled.
+                shown = f"-o {option_name}" if letter == "o" else text[0] + letter
+                state = interp.ctx.unknown(state, UnknownReason.UNMODELED_OPTIONS, f"set: {shown}", span,
+                                           command="set")
     return Outcome.of(replace(state, options=frozenset(options)), Status.SUCCESS)
 
 
@@ -439,7 +618,7 @@ def _shift(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
     count_text = args[0].known if args else "1"
     if count_text is None or not count_text.isdigit():
         return Outcome.of(replace(state, positional=()), Status.UNKNOWN)
-    count = int(count_text)
+    count = parse_int(count_text)
     if count > len(state.positional):
         return Outcome.of(state, Status.FAILURE)
     return Outcome.of(replace(state, positional=state.positional[count:]), Status.SUCCESS)
@@ -480,6 +659,7 @@ def declare(interp: BashInterpreter, node: ast.Declaration, state: State, io: Io
     flags_on: set[str] = set()
     flags_off: set[str] = set()
     for option in node.options:
+        interp.ctx.coverage.visit(option)            # read as written (the parser keeps only literal options)
         text = option.literal or ""
         (flags_on if text.startswith("-") else flags_off).update(text[1:])
     operands = list(node.operands)
@@ -488,6 +668,13 @@ def declare(interp: BashInterpreter, node: ast.Declaration, state: State, io: Io
         return _export_functions(interp, node, operands, export=not ("n" in flags_on or "x" in flags_off),
                                  state=state, io=io)
     if "n" in flags_on:
+        # The words still expand ($(...) in them runs); what the reference stands for is not followed.
+        for operand in operands:
+            if isinstance(operand, ast.Assignment):
+                _, _, state, _ = interp.assignment_value(operand, state, io)
+                state = state.assign(operand.name, Value.opaque(TextKind.ANY, f"name reference {operand.name}"))
+            else:
+                _, state, _ = interp.expander.single(operand, state, io)
         state = interp.ctx.unknown(state, UnknownReason.UNSUPPORTED_SYNTAX, "name reference", node.span)
         return Outcome.of(state, Status.UNKNOWN)
     if not operands or flags_on & {"p", "f", "F"}:
@@ -597,6 +784,7 @@ def _read(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
                 break
             if letter == "r":
                 raw = True
+    reply = not words           # no names: REPLY takes the whole line, nothing stripped
     names = [w.known or "REPLY" for w in words] or ["REPLY"]
     if array is not None:
         names = [array]
@@ -621,7 +809,7 @@ def _read(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
         if not raw:
             line = _map_literal(line, lambda s: re.sub(r"\\(.)", r"\1", s))
         terminated = consumed < len(lines) - 1
-        fields = _split_read(line, len(names))
+        fields = _split_read(line, len(names), None if reply else ifs_of(branch))
         for variable, value in zip(names, fields):
             branch = branch.assign(variable, Value.of(value))
         outcomes.append(Outcome.of(_consume(branch, io, consumed + 1), Status.SUCCESS if terminated else Status.FAILURE))
@@ -640,20 +828,17 @@ def _unknown_read(interp, state, names, span, io=None):  # type: ignore[no-untyp
     return Outcome.of(state, Status.UNKNOWN)
 
 
-def _split_read(line: Text, count: int) -> list[Text]:
-    """Split a line into ``count`` fields with the default IFS; the last field
-    keeps the rest of the line."""
+def _split_read(line: Text, count: int, ifs: str | None) -> list[Text]:
+    """Split a line into ``count`` fields by IFS (bash/ifs.py); the last
+    field keeps the rest of the line. ``ifs`` None: not split (REPLY)."""
     known = line.known
     if known is None:
         if count == 1:
             return [line]
         return [Text.opaque(TextKind.ANY, "input field")] * count
-    stripped = known.strip(" \t")
-    if count == 1:
-        return [Text.literal(stripped)]
-    pieces = stripped.split(None, count - 1)
-    pieces += [""] * (count - len(pieces))
-    return [Text.literal(p) for p in pieces]
+    if ifs is None:
+        return [Text.literal(known)]
+    return [Text.literal(p) for p in read_fields(known, count, ifs)]
 
 
 @builtin("mapfile", "readarray")
@@ -726,6 +911,149 @@ def _source(interp, name, args, state, io, span):  # type: ignore[no-untyped-def
             jumps.append(jump)
     result = Outcome(ok, fail, tuple(jumps))
     return result.map(lambda s: replace(s, positional=saved)) if len(args) > 1 else result
+
+
+#: Runs the BASH_ENV file a non-interactive bash starts with (BashInterpreter.startup
+#: puts it before the code): no shell has a command by this name.
+STARTUP = "__command_inspector_bash_env"
+#: What sh, bash --posix and bash -i start with: aliases are expanded.
+ALIASES_ON = "__command_inspector_expand_aliases"
+
+
+@builtin(ALIASES_ON)
+def _aliases_on(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    return Outcome.of(_expand_aliases(state, True), Status.SUCCESS)
+
+
+def _expand_aliases(state: State, enabled: bool | None) -> State:
+    if state.aliases.enabled == enabled:
+        return state
+    return replace(state, aliases=replace(state.aliases, enabled=enabled))
+
+
+# Aliases (bash/aliases.py) ---------------------------------------------------------------
+
+#: shopt options modeled here (expand_aliases: State.aliases; the rest: ShellOption).
+_SHOPT_OPTIONS = {"dotglob": ShellOption.DOTGLOB, "nullglob": ShellOption.NULLGLOB, "failglob": ShellOption.FAILGLOB,
+                  "nocaseglob": ShellOption.NOCASEGLOB, "globstar": ShellOption.GLOBSTAR}
+#: shopt options that change nothing this analysis reports: interactive use, history,
+#: completion, messages, and extglob (its patterns are unsupported syntax already).
+_SHOPT_HARMLESS = frozenset({
+    "autocd", "cdable_vars", "cdspell", "checkhash", "checkjobs", "checkwinsize", "cmdhist", "complete_fullquote",
+    "direxpand", "dirspell", "extglob", "extquote", "force_fignore", "globasciiranges", "globskipdots",
+    "gnu_errfmt", "histappend", "histreedit", "histverify", "hostcomplete", "huponexit", "interactive_comments",
+    "lithist", "login_shell", "mailwarn", "no_empty_cmd_completion", "progcomp", "progcomp_alias", "promptvars",
+    "restricted_shell", "shift_verbose", "noexpand_translation", "inherit_errexit", "execfail"})
+
+
+@builtin("shopt")
+def _shopt(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``-s`` sets and ``-u`` unsets options. Modeled: expand_aliases and the
+    glob options; an option that changes nothing reported is left alone; any
+    other (or one not known here) is execution.unknown-option."""
+    texts = [a.known if not a.spread else None for a in args]
+    flags = "".join(t[1:] for t in texts if t is not None and t.startswith("-"))
+    names = [t for t in texts if t is None or not t.startswith("-")]
+    if ("s" in flags) != ("u" in flags) and "p" not in flags and "q" not in flags:
+        enabled = "s" in flags
+        options = set(state.options)
+        unmodeled: list[str] = []
+        for option in names:
+            if option == "expand_aliases":
+                state = _expand_aliases(state, enabled)
+            elif option is not None and "o" not in flags and option in _SHOPT_OPTIONS:
+                (options.add if enabled else options.discard)(_SHOPT_OPTIONS[option])
+            elif option is not None and "o" in flags and option in _SET_NAMES:
+                (options.add if enabled else options.discard)(_SET_NAMES[option])
+            elif option is None:
+                if state.aliases.enabled is not enabled:
+                    state = _expand_aliases(state, None)     # a name not known here: it may be expand_aliases
+                unmodeled.append("<unknown option>")
+            elif option not in _SHOPT_HARMLESS and option not in _SET_HARMLESS:
+                unmodeled.append(option)
+        state = replace(state, options=frozenset(options))
+        if unmodeled:
+            state = interp.ctx.unknown(state, UnknownReason.UNMODELED_OPTIONS, f"shopt: {' '.join(unmodeled)}", span,
+                                       command="shopt")
+        return Outcome.of(state, Status.SUCCESS)
+    if not names or "p" in flags:
+        state = _output(interp, state, io, opaque_output(name), name, span)
+    return Outcome.of(state, Status.UNKNOWN if names and "q" in flags else Status.SUCCESS)
+
+
+@builtin("alias")
+def _alias(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``alias name=value`` defines; ``alias name`` and ``alias`` print."""
+    defined = dict(state.aliases.defined)
+    status = Status.SUCCESS
+    printed = False
+    for arg in args:
+        if arg.known == "-p":
+            printed = True
+            continue
+        segments = arg.text.segments if not arg.spread else ()
+        head = segments[0] if segments and isinstance(segments[0], str) else ""
+        if "=" in head:
+            alias, _, start = head.partition("=")
+            value = Text((start, *segments[1:])) if start else Text(tuple(segments[1:]))
+            defined[alias] = (Value.of(value), True)
+            continue
+        known = arg.known
+        if known is None:
+            # Defines, or prints, an alias of a name not known here.
+            interp.ctx.diagnostics.append(_diagnostic("alias of an unknown name", span))
+            defined = {k: (v, False) for k, v in defined.items()}
+            status = Status.UNKNOWN
+            continue
+        printed = True
+        entry = defined.get(known)
+        if entry is None:
+            status = status.join(Status.FAILURE) if status is not Status.SUCCESS else Status.FAILURE
+        elif not entry[1]:
+            status = Status.UNKNOWN
+    if printed or not args:
+        state = _output(interp, state, io, opaque_output(name), name, span)
+    return Outcome.of(replace(state, aliases=replace(state.aliases, defined=defined)), status)
+
+
+@builtin("unalias")
+def _unalias(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    defined = dict(state.aliases.defined)
+    status = Status.SUCCESS
+    for arg in args:
+        known = arg.known
+        if known == "-a":
+            defined = {}
+        elif known is None:
+            defined = {k: (v, False) for k, v in defined.items()}
+            status = Status.UNKNOWN
+        elif known in defined:
+            del defined[known]
+        else:
+            status = Status.FAILURE
+    return Outcome.of(replace(state, aliases=replace(state.aliases, defined=defined)), status)
+
+
+@builtin(STARTUP)
+def _startup(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
+    """``source`` of the expanded BASH_ENV, but an empty name or a missing
+    file is skipped without a message, as bash does. ``-l``: the code it
+    starts is read from a file already (one effort lower): the BASH_ENV
+    file, read by the same bash, is not lowered again."""
+    lowered = bool(args) and args[0].known == "-l"
+    args = args[1:] if lowered else args
+    if len(args) != 1 or args[0].spread or args[0].text.known is None:
+        return Outcome.of(interp.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, "the file BASH_ENV names", span,
+                                             command="bash"), Status.UNKNOWN)
+    if args[0].text.known == "":
+        return Outcome.of(state, Status.SUCCESS)
+    target = interp.ctx.file_target(args[0].text, state)
+    if interp.ctx.observe(state, target) is FileKind.MISSING:
+        return Outcome.of(state, Status.SUCCESS)
+    if lowered:
+        with interp.ctx.raised(span):
+            return _source(interp, "bash", args[:1], state, io, span)
+    return _source(interp, "bash", args[:1], state, io, span)
 
 
 def interp_join(interp, a, b):  # type: ignore[no-untyped-def]
@@ -841,6 +1169,7 @@ def _evaluate_expr(interp: BashInterpreter, expression: ast.TestExpr, state: Sta
         left, state = _evaluate_expr(interp, expression.operands[0], state, io)
         short = Status.FAILURE if expression.op is ast.TestOp.AND else Status.SUCCESS
         if left is short:
+            interp.ctx.coverage.skip([expression.operands[1]])      # [[ false && x ]]: x is not evaluated
             return left, state
         right, state = _evaluate_expr(interp, expression.operands[1], state, io)
         if left is Status.UNKNOWN:
@@ -848,17 +1177,22 @@ def _evaluate_expr(interp: BashInterpreter, expression: ast.TestExpr, state: Sta
         return right, state
     texts: list[Text] = []
     words = expression.words
+    several = False
     for index, word in enumerate(words):
         literal = word.literal
         is_operator = len(words) == 3 and index == 1 or len(words) == 2 and index == 0
         if is_operator and literal is not None:
+            interp.ctx.coverage.visit(word)          # an operator, read as written
             texts.append(Text.literal(literal))
             continue
         pattern = len(words) == 3 and index == 2 and words[1].literal in {"==", "=", "!="}
         values, state, _ = interp.expander.single(word, state, io, Mode.PATTERN if pattern else Mode.SINGLE)
         if len(values) != 1:
-            return Status.UNKNOWN, state
+            several = True                           # the rest is still expanded: $(...) in it runs
+            continue
         texts.append(values.options[0])
+    if several:
+        return Status.UNKNOWN, state
     return _TestParser(interp, state, texts, pattern_right=True).evaluate(), state
 
 
@@ -877,7 +1211,11 @@ class _TestParser:
             result = self._or()
         except IndexError:
             return Status.FAILURE
-        return result if self.position == len(self.words) else Status.UNKNOWN
+        if self.position == len(self.words):
+            return result
+        # Words left over: with all of them known, no operator could take them, and test fails with a usage
+        # error ([ a b c ]: "too many arguments", status 2).
+        return Status.FAILURE if all(word.known is not None for word in self.words) else Status.UNKNOWN
 
     def _peek(self, offset: int = 0) -> str | None:
         index = self.position + offset
@@ -982,7 +1320,7 @@ class _TestParser:
             return Status.SUCCESS if (left.known < right.known if operator == "<" else left.known > right.known) else Status.FAILURE
         if operator.startswith("-") and operator[1:] in {"eq", "ne", "lt", "le", "gt", "ge"}:
             try:
-                a, b = int((left.known or "x").strip()), int((right.known or "x").strip())
+                a, b = parse_int((left.known or "x").strip()), parse_int((right.known or "x").strip())
             except ValueError:
                 return Status.UNKNOWN
             result = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[operator[1:]]

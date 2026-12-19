@@ -64,6 +64,13 @@ def test_variable_not_changed(shell, line):
     assert "environment.variable-changed" not in rules(line, shell)
 
 
+@pytest.mark.parametrize("env", [{"PATH": "C:\\Windows"}, {"Path": "C:\\Windows"}], ids=["upper", "mixed"])
+def test_cmd_changes_a_variable_the_caller_gave(env):
+    analyzer = Analyzer(evidence=MemoryEvidence(WINDOWS, style=PathStyle.WINDOWS))
+    found = analyzer.analyze_report("set PATH=C:\\x", "C:\\w", shell="cmd", env=env).findings
+    assert [f.rule for f in found] == ["environment.variable-changed"]
+
+
 def test_quiet_changed_is_configurable():
     assert rules("export FOO=1", policy={"environment": {"extend_quiet_changed": ["FOO"]}}) == []
 

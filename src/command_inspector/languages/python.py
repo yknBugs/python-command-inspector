@@ -17,6 +17,14 @@ What is modeled:
   file's content), ``pathlib.Path`` methods, ``os`` and ``shutil`` file
   functions, ``os.chdir`` for the paths that follow.
 
+What is not modeled is reported, never passed over: a module neither modeled
+nor on the policy's safe list (``code.python_safe_modules``), or a function of
+a modeled module that nothing models, is execution.unknown-name (once each);
+what is chosen at run time (``getattr``/``__import__`` with a computed name,
+``ctypes``, ``pickle``, a function handed to code that is not followed) is
+execution.unresolved. The same lookups with known names, classes, ``map``,
+``functools.partial``, threads and callbacks are followed.
+
 Values are followed through assignments, f-strings, ``+``, ``os.path.join``,
 ``Path / name``, ``os.environ``, ``sys.executable``; anything else is an
 unknown part of the text. Effects in a branch, a loop, an ``except`` or after
@@ -26,6 +34,8 @@ called, with its arguments; one that is never called does nothing.
 from __future__ import annotations
 
 import ast
+import builtins
+import dataclasses
 import itertools
 import json
 from dataclasses import dataclass, field
@@ -37,10 +47,11 @@ from ..core.paths import FsPath, PathStyle
 from ..core.processes import signal_name
 from ..core.targets import ProcessTarget, Selection, UnknownReason, UnknownTarget
 from ..core.text import Arg, Text, TextKind
-from ..core.values import Value
+from ..core.values import Value, concat
+from ..core.coverage import Coverage, describe, grouped
 
-_MAX_DEPTH = 8
-_MAX_ITERATIONS = 16
+# A value with more string alternatives than this is unknown (_alternatives).
+_ALTERNATIVES = 16
 
 
 @dataclass(frozen=True)
@@ -98,7 +109,7 @@ def _alternatives(values: list) -> object:
                 flat.append(item)
     if len(flat) == 1:
         return flat[0]
-    if all(isinstance(v, (Str, PathV)) for v in flat) and len(flat) <= _MAX_ITERATIONS:
+    if all(isinstance(v, (Str, PathV)) for v in flat) and len(flat) <= _ALTERNATIVES:
         return Alt(tuple(flat))
     return UNKNOWN
 
@@ -114,6 +125,19 @@ class Bound:
     """A method of a value: ``Path(p).unlink``."""
     owner: object
     name: str
+
+
+@dataclass(frozen=True)
+class Prop:
+    """``property(fget, fset, fdel)`` (``@property``, ``@x.setter``): reading
+    the attribute of an instance calls ``fget``, assigning calls ``fset``,
+    ``del`` calls ``fdel``."""
+    fget: object = None
+    fset: object = None
+    fdel: object = None
+
+
+_PROPERTIES = frozenset({"property", "functools.cached_property"})
 
 
 @dataclass(frozen=True)
@@ -136,6 +160,61 @@ class Func:
     scope: dict
 
 
+@dataclass(frozen=True)
+class Partial:
+    """functools.partial(f, *args, **keywords)."""
+    function: object
+    args: tuple
+    keywords: tuple
+
+
+@dataclass(eq=False)
+class Dyn:
+    """A namespace as a dict: ``globals()``, ``vars(os)``, ``os.__dict__``.
+    ``owner``: the scope dict, a Ref (a module) or an Inst."""
+    owner: object
+    what: str
+
+
+@dataclass(eq=False)
+class Cls:
+    """A class the code defines: its own names (methods, attributes) and
+    bases; ``unknown_base``: a base that is not a class defined here, whose
+    code may call the methods."""
+    name: str
+    names: dict
+    bases: tuple
+    unknown_base: bool
+
+
+@dataclass(eq=False)
+class Inst:
+    """An instance of a Cls; ``attrs`` holds what is assigned to it."""
+    cls: Cls
+    attrs: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Super:
+    """super() in a method of ``cls``, for ``instance``."""
+    cls: Cls
+    instance: object
+
+
+@dataclass(frozen=True)
+class Typed:
+    """What a function the policy lists returns: a value of the type
+    ``label`` (code.<language>_functions); what is done with it is looked
+    up as ``label.name``."""
+    label: str
+
+
+@dataclass(frozen=True)
+class Flags:
+    """os.O_* flags or-ed together: their names."""
+    names: frozenset
+
+
 class Unknown:
     def __repr__(self) -> str:
         return "Unknown"
@@ -150,15 +229,110 @@ class _Exit(Exception):
         self.kind, self.value = kind, value
 
 
+class _OutOfSteps(Exception):
+    """The analysis ran more statements than its budget: it stops there."""
+
+
+#: A name no branch has (merge).
+_ABSENT = object()
+
+
 _HTTP = {f"{module}.{verb}" for module in ("requests", "httpx")
          for verb in ("get", "post", "put", "patch", "delete", "head", "options", "request", "stream")}
 
-_BUILTINS = {"open", "exec", "eval", "compile", "str", "print", "len", "repr", "bytes", "list", "tuple",
-             "__import__"}
+#: Builtins with no effect this analysis reports, that call nothing they are given.
+_SAFE_BUILTINS = frozenset({
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes", "callable", "chr", "classmethod",
+    "complex", "dict", "dir", "divmod", "enumerate", "float", "format", "frozenset", "hasattr", "hash", "hex", "id",
+    "input", "int", "isinstance", "issubclass", "iter", "len", "list", "memoryview", "next", "object", "oct",
+    "ord", "pow", "print", "property", "range", "repr", "reversed", "round", "set", "slice", "staticmethod",
+    "str", "sum", "tuple", "type", "zip", "aiter", "anext", "exit", "quit", "NotImplemented", "Ellipsis",
+    "BaseException", "Exception", "StopIteration", "StopAsyncIteration", "GeneratorExit", "KeyboardInterrupt",
+    "SystemExit", "ArithmeticError", "AssertionError", "AttributeError", "EOFError", "ImportError",
+    "LookupError", "IndexError", "KeyError", "NameError", "OSError", "IOError", "RuntimeError", "TypeError",
+    "ValueError", "ZeroDivisionError", "FileNotFoundError", "FileExistsError", "PermissionError",
+    "NotImplementedError", "TimeoutError", "UnicodeError", "UnicodeDecodeError", "UnicodeEncodeError",
+    "Warning", "UserWarning", "DeprecationWarning", "RuntimeWarning", "ConnectionError", "RecursionError",
+    "OverflowError", "IsADirectoryError", "NotADirectoryError", "BrokenPipeError", "ChildProcessError",
+    "ProcessLookupError", "InterruptedError", "BlockingIOError", "BufferError", "MemoryError",
+    "ModuleNotFoundError", "SyntaxError", "SystemError", "ExceptionGroup", "BaseExceptionGroup"})
+#: Builtins modeled below (they run code, look names up at run time, or call what they are given).
+_MODELED_BUILTINS = frozenset({"open", "exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr",
+                               "vars", "globals", "locals", "map", "filter", "sorted", "min", "max", "breakpoint",
+                               "super", "help"})
+#: Callables that never call a function they are given: passing one to them is not an escape.
+_NON_CALLING = frozenset({"print", "len", "str", "repr", "isinstance", "issubclass", "id", "type", "hash", "bool",
+                          "callable", "hasattr", "getattr", "list", "tuple", "set", "frozenset", "dict", "dir"})
+#: Modules this file models: a function of one that is neither handled in library() nor safe
+#: (_SAFE_CALLS, _SAFE_PREFIXES) is execution.unknown-name. Others are judged where imported.
+_MODELED_MODULES = frozenset({
+    "os", "os.path", "posixpath", "ntpath", "sys", "subprocess", "shutil", "pathlib", "io", "codecs", "glob",
+    "builtins", "requests", "httpx", "urllib", "urllib.request", "asyncio", "runpy", "importlib", "signal", "pty",
+    "threading", "multiprocessing", "atexit", "logging", "commands", "timeit", "tempfile"})
+_SAFE_CALLS = frozenset({
+    "os.getcwdb", "os.getpid", "os.getppid", "os.getuid", "os.geteuid", "os.getgid", "os.getegid",
+    "os.getgroups", "os.getlogin", "os.cpu_count", "os.process_cpu_count", "os.urandom", "os.get_terminal_size",
+    "os.strerror", "os.uname", "os.times", "os.isatty", "os.get_exec_path", "os.getloadavg", "os.umask",
+    "os.device_encoding", "os.sched_getaffinity", "os.environ.copy", "os.environ.items", "os.environ.keys",
+    "os.environ.values", "os.terminal_size", "os.get_blocking",
+    "sys.exit", "sys.getsizeof", "sys.getrecursionlimit", "sys.setrecursionlimit", "sys.getdefaultencoding",
+    "sys.getfilesystemencoding", "sys.intern", "sys.exc_info", "sys.exception", "sys.getrefcount",
+    "sys.is_finalizing",
+    "subprocess.CalledProcessError", "subprocess.TimeoutExpired", "subprocess.CompletedProcess",
+    "subprocess.SubprocessError", "subprocess.list2cmdline",
+    "shutil.which", "shutil.disk_usage", "shutil.get_terminal_size", "shutil.copyfileobj", "shutil.ignore_patterns",
+    "shutil.get_archive_formats", "shutil.get_unpack_formats",
+    "pathlib.PurePosixPath", "pathlib.PureWindowsPath",
+    "io.StringIO", "io.BytesIO", "io.TextIOWrapper", "io.BufferedReader", "io.BufferedWriter",
+    "codecs.encode", "codecs.decode", "codecs.lookup", "codecs.getreader", "codecs.getwriter",
+    "codecs.getencoder", "codecs.getdecoder", "codecs.iterencode", "codecs.iterdecode",
+    "asyncio.run", "asyncio.sleep", "asyncio.gather", "asyncio.wait", "asyncio.wait_for", "asyncio.create_task",
+    "asyncio.get_event_loop", "asyncio.new_event_loop", "asyncio.set_event_loop", "asyncio.get_running_loop",
+    "asyncio.Queue", "asyncio.Event", "asyncio.Lock", "asyncio.Semaphore", "asyncio.as_completed",
+    "asyncio.shield", "asyncio.iscoroutine", "asyncio.iscoroutinefunction", "asyncio.timeout",
+    "asyncio.TimeoutError", "asyncio.CancelledError", "asyncio.ensure_future", "asyncio.Future",
+    "signal.alarm", "signal.pause", "signal.getsignal", "signal.Signals", "signal.raise_signal",
+    "signal.setitimer", "signal.siginterrupt", "signal.strsignal", "signal.valid_signals",
+    "threading.Lock", "threading.RLock", "threading.Event", "threading.Semaphore", "threading.BoundedSemaphore",
+    "threading.Condition", "threading.Barrier", "threading.current_thread", "threading.main_thread",
+    "threading.get_ident", "threading.get_native_id", "threading.active_count", "threading.enumerate",
+    "threading.local",
+    "multiprocessing.cpu_count", "multiprocessing.Queue", "multiprocessing.Lock", "multiprocessing.Event",
+    "multiprocessing.Manager", "multiprocessing.current_process", "multiprocessing.freeze_support",
+    "multiprocessing.set_start_method", "multiprocessing.get_context", "multiprocessing.Pool",
+    "multiprocessing.Value", "multiprocessing.Array",
+    "atexit.unregister",
+    "requests.exceptions.RequestException", "requests.exceptions.HTTPError", "requests.exceptions.Timeout",
+    "requests.exceptions.ConnectionError", "requests.RequestException", "requests.HTTPError",
+    "importlib.invalidate_caches", "importlib.reload",
+    "timeit.default_timer",
+    "tempfile.gettempdir", "tempfile.gettempdirb", "tempfile.gettempprefix", "tempfile.gettempprefixb",
+    "tempfile.mktemp",             # only a name: nothing is created
+})
+_SAFE_PREFIXES = ("os.path.", "posixpath.", "ntpath.", "sys.stdout.", "sys.stderr.", "sys.stdin.", "sys.path.",
+                  "requests.exceptions.", "httpx.HTTPError", "httpx.TimeoutException")
+#: Modules that load or run code at run time: their use is execution.unresolved.
+_DYNAMIC_MODULES = frozenset({"ctypes", "cffi", "pickle", "cPickle", "_pickle", "marshal", "shelve", "dill",
+                              "cloudpickle", "code", "codeop", "importlib.util", "importlib.machinery", "zipimport",
+                              "imp", "pkgutil", "_ctypes", "_posixsubprocess", "_winapi", "nt", "posix"})
+#: Attributes that reach code objects, frames and namespaces (().__class__.__subclasses__()).
+_INTROSPECTION = frozenset({"__globals__", "__subclasses__", "__builtins__", "__code__", "__closure__",
+                            "__getattribute__", "__reduce__", "__reduce_ex__", "f_globals", "f_locals",
+                            "f_builtins", "gi_frame", "tb_frame", "__loader__"})
+#: os.open flags that write.
+_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC", "O_EXCL"})
+#: tempfile's creating functions: the positions of their dir and suffix arguments (prefix follows suffix).
+_TEMPFILE = {"tempfile.mkstemp": (2, 0), "tempfile.mkdtemp": (2, 0), "tempfile.TemporaryDirectory": (2, 0),
+             "tempfile.NamedTemporaryFile": (6, 4), "tempfile.TemporaryFile": (6, 4),
+             "tempfile.SpooledTemporaryFile": (7, 5)}
+_NOT_MODELED = object()
+_ALL_BUILTINS = frozenset(name for name in dir(builtins) if not name.startswith("_") or name == "__build_class__")
 
 
 class PythonAnalysis:
     """Effects and child commands of one piece of Python code."""
+
+    LANGUAGE = "python"          # whose safe list the policy gives (code.<language>_safe_modules)
 
     def __init__(self, call: Invocation, *, origin: str, depth: int = 0) -> None:
         self.call = call
@@ -172,25 +346,159 @@ class PythonAnalysis:
         self.exited = False           # a return/raise/break may have happened before
         self.handles: list[Handle] = []
         self.calling: list[ast.AST] = []
+        self.module_scope: dict | None = None         # the top-level scope: where "global x" assigns
         self.exited_in_branch = False
+        self.scope: dict | None = None    # the scope of the call being analyzed
+        # The fail-safe contract: what is neither modeled nor safe is reported, once each.
+        self.reported: set[str] = set()
+        self.modules: set[str] = set()    # names bound to modules: a module passed around escapes
+        self.stars: list[str] = []        # from M import *: names not found may be M's
+        self.methods: list[tuple[Cls, object]] = []   # (class, instance) of the methods running: super()
+        self.instantiated: set[int] = set()
+        self.escaped: set[int] = set()
+        self.environ: dict[str, Text] = {}             # os.environ changes: what child processes get
+        self.statements = 0                            # statements run, against limits.code_statements
+        self.package: str | None = None                # the script's package: relative imports resolve in it
+        self.coverage = Coverage()                     # the nodes processed: execution.unresolved-syntax
+        self.entered: set[int] = set()                 # functions whose body ran: others are not gaps
+        self.hooks: list[Func] = []                    # functions the language may call (code.python_hooks)
+        self.running = 0                               # run() calls under way: hooks run at the outermost's end
+        self.with_objects: list = []                    # JavaScript with (o) { ... }: o, innermost last
+        self.disposing: list[list] = []                 # JavaScript using: per block, (value, await) to dispose
+        self.raise_points: list[tuple[dict, list]] = []  # JavaScript try bodies: (scope, states a throw may leave)
+        tools = getattr(call.paths, "code_policy", None)
+        if tools is None:
+            from ..policy import DEFAULT_POLICY
+            self.code = DEFAULT_POLICY.code
+        else:
+            self.code = tools()
+        self.safe_module = lambda module: self.code.safe_module(self.LANGUAGE, module)
 
     # Entry points ------------------------------------------------------------------------------
 
-    def run(self, source: str, scope: dict | None = None) -> bool:
-        """Analyze ``source``; False when it is not valid Python (nothing runs)."""
+    def run(self, source: str, scope: dict | None = None, *, file: Text | None = None) -> bool:
+        """Analyze ``source``; False when it is not valid Python (nothing runs).
+        ``file``: the script's path, which ``__file__`` holds (code from
+        ``-c`` or the input has none)."""
         try:
             tree = ast.parse(source)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return False
-        scope = {"__name__": Str(Text.literal("__main__"))} if scope is None else scope
+        if _larger_than(tree, self.call.limits.source_nodes):
+            self.too_large(f"syntax tree exceeds {self.call.limits.source_nodes} nodes")
+            return True
+        if scope is None:
+            scope = {"__name__": Str(Text.literal("__main__"))}
+            if self.module_scope is None:
+                self.module_scope = scope
+            if file is not None:
+                scope["__file__"] = Str(file)
+                self.package = self.package_of(file)
+        self.running += 1
         try:
-            self.block(tree.body, scope)
+            self.guarded(lambda: self.block(tree.body, scope))
+        finally:
+            self.running -= 1
+        if not self.running:
+            self.guarded(self.run_hooks)
+        self.close_all()
+        self.report_gaps(tree)
+        return True
+
+    def guarded(self, work) -> None:  # type: ignore[no-untyped-def]
+        """Run ``work``, stopping as the code does at exit, at the statement
+        budget, or when nested too deeply."""
+        if self.coverage.stopped:
+            return
+        try:
+            work()
         except _Exit:
             pass
+        except _OutOfSteps:
+            self.out_of_statements()
         except RecursionError:
             self.unavailable("code nested too deeply")
-        self.close_all()
-        return True
+            self.coverage.stopped = True
+
+    # Hooks: functions the language calls ----------------------------------------------------------
+
+    def node_key(self, node) -> object:  # type: ignore[no-untyped-def]
+        return id(node)
+
+    def define(self, name: str, function: Func) -> None:
+        """A function the code defines, named ``name``: if the language itself
+        may call it (code.<language>_hooks), it is kept for run_hooks."""
+        if self.code.hook(self.LANGUAGE, name):
+            self.hooks.append(function)
+
+    def run_hooks(self) -> None:
+        """Each hook the analysis did not see run runs once, possibly, with
+        unknown arguments: __init_subclass__ when a subclass is defined, a
+        setter when a property is assigned. Hooks they define run too."""
+        done = 0
+        while done < len(self.hooks):
+            function = self.hooks[done]
+            done += 1
+            if self.node_key(function.node) in self.entered:
+                continue
+            self.possible += 1
+            try:
+                self.call_value(function, [UNKNOWN] * _arity(function), {})
+            except _Exit:
+                pass
+            finally:
+                self.possible -= 1
+
+    # Coverage: syntax nothing processed ------------------------------------------------------------
+
+    def report_gaps(self, tree: ast.AST) -> None:
+        """Statements and expressions of ``tree`` the analysis neither ran nor
+        found unreachable (core/coverage.py), one finding per kind."""
+        if self.coverage.stopped:
+            return
+        gaps = self.coverage.gaps(tree, self.coverage_children, _relevant_node)
+        for what, nodes in grouped(gaps, lambda n: type(n).__name__):
+            self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(
+                UnknownReason.UNRESOLVED_SYNTAX,
+                f"{self.origin}: " + describe(f"Python {what}", f"at line {getattr(nodes[0], 'lineno', '?')}",
+                                              len(nodes))), reach=Reach.POSSIBLE))
+
+    def coverage_children(self, node: ast.AST) -> list:
+        """A function's body is looked at only if it ran: one nothing calls does not run."""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and id(node) not in self.entered:
+            body = node.body if isinstance(node.body, list) else [node.body]
+            return [c for c in ast.iter_child_nodes(node) if c not in body]
+        return list(ast.iter_child_nodes(node))
+
+    def skip(self, nodes) -> None:          # type: ignore[no-untyped-def]
+        self.coverage.skip(nodes)
+
+    def package_of(self, file: Text) -> str | None:
+        """The package a script belongs to: the folders above it, as far up as
+        each holds an __init__.py the evidence shows. None for a loose script."""
+        path = getattr(self.call.paths.target(file), "path", None)
+        if not isinstance(path, FsPath) or path.is_root:
+            return None
+        folder, names = path.parent, []
+        while not folder.is_root and len(names) < self.call.limits.depth * 4:
+            info = self.call.fs.stat(folder.child("__init__.py"))
+            name = folder.name.known if folder.name is not None else None
+            if getattr(info, "kind", None) is not FileKind.FILE or name is None or not name.isidentifier():
+                break
+            names.insert(0, name)
+            folder = folder.parent
+        return ".".join(names) or None
+
+    def absolute_module(self, level: int, module: str | None) -> str | None:
+        """``from ..x import y`` in package a.b.c is a.x; None past the top or
+        outside a known package."""
+        if self.package is None:
+            return None
+        parts = self.package.split(".")
+        if level > len(parts):
+            return None
+        base = parts[:len(parts) - level + 1]
+        return ".".join(base + ([module] if module else [])) or None
 
     @property
     def reach(self) -> Reach:
@@ -198,6 +506,12 @@ class PythonAnalysis:
 
     def add(self, action: Action, text: Text, **fields) -> None:
         self.effects.append(Effect(action, self.call.paths.target(self.path(text)), reach=self.reach, **fields))
+
+    def too_large(self, what: str) -> None:
+        """Code past a source budget: nothing of it is read, as a shell's own source is not."""
+        self.coverage.stopped = True
+        self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.BUDGET_EXCEEDED,
+                                                                 f"{self.origin}: {what}"), reach=self.reach))
 
     def unavailable(self, what: str) -> None:
         self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.CODE_UNAVAILABLE,
@@ -239,8 +553,14 @@ class PythonAnalysis:
     # Statements ----------------------------------------------------------------------------------
 
     def block(self, body: list[ast.stmt], scope: dict) -> None:
-        for statement in body:
-            self.statement(statement, scope)
+        for index, statement in enumerate(body):
+            try:
+                self.statement(statement, scope)
+            except _Exit as exit_:
+                # After return, raise, break: does not run; nor the rest of a statement whose call raised.
+                self.skip(body[index + 1:] if exit_.kind != "raise" or isinstance(statement, ast.Raise)
+                          else body[index:])
+                raise
 
     def branch(self, body: list[ast.stmt], scope: dict, *, catch_loop: bool = False) -> dict:
         """Run ``body`` as one that may not run, on a copy of ``scope``."""
@@ -258,10 +578,29 @@ class PythonAnalysis:
     def merge(self, scope: dict, *branches: dict) -> None:
         names = set().union(*(b.keys() for b in branches))
         for name in names:
+            first = branches[0].get(name, _ABSENT)
+            if first is not _ABSENT and all(b.get(name, _ABSENT) is first for b in branches[1:]):
+                scope[name] = first             # the same value on every branch (a copied global)
+                continue
             values = [b.get(name, UNKNOWN) for b in branches]
             scope[name] = _alternatives(values)
 
+    def step(self) -> None:
+        """One more statement run: calls are followed into their bodies, so one
+        line may run many times. Past code_statements the analysis stops."""
+        self.statements += 1
+        if self.statements > self.call.limits.code_statements:
+            raise _OutOfSteps()
+
+    def out_of_statements(self) -> None:
+        self.coverage.stopped = True
+        self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(
+            UnknownReason.BUDGET_EXCEEDED, f"{self.origin}: more than {self.call.limits.code_statements} statements run"),
+            reach=Reach.POSSIBLE))
+
     def statement(self, node: ast.stmt, scope: dict) -> None:
+        self.step()
+        self.coverage.visit(node)
         if isinstance(node, ast.Expr):
             self.expr(node.value, scope)
         elif isinstance(node, ast.Assign):
@@ -271,18 +610,50 @@ class PythonAnalysis:
         elif isinstance(node, ast.AnnAssign):
             if node.value is not None:
                 self.assign(node.target, self.expr(node.value, scope), scope)
+            else:
+                self.coverage.visit(node.target)     # x: int names x, binds nothing
+            self.possible += 1                       # evaluated at once in a module or class, before 3.14
+            try:
+                self.expr(node.annotation, scope)
+            finally:
+                self.possible -= 1
         elif isinstance(node, ast.AugAssign):
             current = self.expr(node.target, scope) if isinstance(node.target, ast.Name) else UNKNOWN
             value = self.expr(node.value, scope)
             self.assign(node.target, self.binop(node.op, current, value), scope)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for decorator in node.decorator_list:
-                self.expr(decorator, scope)
-            scope[node.name] = Func(node, scope)
+            decorators = [self.expr(decorator, scope) for decorator in node.decorator_list]
+            self.signature(node, scope)
+            function = Func(node, scope)
+            self.define(node.name, function)
+            scope[node.name] = self.decorated(function, decorators)
         elif isinstance(node, ast.ClassDef):
+            bases = [self.expr(base, scope) for base in node.bases]
+            for keyword in node.keywords:
+                self.expr(keyword.value, scope)
             body_scope = dict(scope)
             self.block([s for s in node.body], body_scope)
-            scope[node.name] = UNKNOWN
+            names = {k: v for k, v in body_scope.items() if k not in scope or scope[k] is not v}
+            known = tuple(b for b in bases if isinstance(b, Cls))
+            unknown_base = any(not isinstance(b, Cls) and not (isinstance(b, Ref) and self.safe_call(b.name))
+                               for b in bases)
+            cls = Cls(node.name, names, known, unknown_base)
+            scope[node.name] = cls
+            decorated = self.decorated(cls, [self.expr(d, scope) for d in node.decorator_list])
+            if decorated is not cls:
+                scope[node.name] = decorated
+            if unknown_base:
+                # A base the analysis does not follow may call any method (a framework's handlers).
+                for member in names.values():
+                    if isinstance(member, Func):
+                        self.possible += 1
+                        try:
+                            self.method_call(cls, Inst(cls), member,
+                                             [UNKNOWN] * max(_arity(member) - 1, 0), {})
+                        except _Exit:
+                            pass
+                        finally:
+                            self.possible -= 1
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             self.imports(node, scope)
         elif isinstance(node, ast.If):
@@ -292,16 +663,25 @@ class PythonAnalysis:
         elif isinstance(node, ast.While):
             test = self.truth(node.test, scope)
             if test is False:
+                self.skip(node.body)
                 self.merge(scope, scope, self.branch(node.orelse, scope))
                 return
             after = self.branch(node.body, scope, catch_loop=True)
             self.merge(scope, scope, after)
+            if node.orelse:
+                # The else body runs when the loop ends without break.
+                self.merge(scope, scope, self.branch(node.orelse, scope))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             opened = []
+            exits = []
             for item in node.items:
                 value = self.expr(item.context_expr, scope)
                 if isinstance(value, Handle):
                     opened.append(value)
+                if isinstance(value, Inst):
+                    entered = self.method(value, "__enter__", [], {})
+                    exits.append(value)
+                    value = entered
                 if item.optional_vars is not None:
                     self.assign(item.optional_vars, value, scope)
             try:
@@ -309,55 +689,150 @@ class PythonAnalysis:
             finally:
                 for handle in opened:
                     self.close(handle)
+                for instance in exits:
+                    self.method(instance, "__exit__", [Const(None)] * 3, {})
         elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
             body_scope = dict(scope)
+            pending: _Exit | None = None
+            # Where the body may raise: as each statement starts, and where a raise left it.
+            # A handler starts from any of them (p = '/etc/passwd'; raise ...: except sees the new p).
+            raised_from: list[dict] = []
             try:
-                self.block(node.body, body_scope)      # type: ignore[attr-defined]
-                raised = False
+                for index, statement in enumerate(node.body):   # type: ignore[attr-defined]
+                    raised_from.append(dict(body_scope))
+                    try:
+                        self.statement(statement, body_scope)
+                    except _Exit as exit_:
+                        self.skip(node.body[index + 1:] if exit_.kind != "raise" or      # type: ignore[attr-defined]
+                                  isinstance(statement, ast.Raise) else node.body[index:])  # type: ignore[attr-defined]
+                        raise
             except _Exit as exit_:
-                raised = exit_.kind != "raise"
-                if raised:
-                    scope.update(body_scope)
-                    self.block(node.finalbody, scope)  # type: ignore[attr-defined]
-                    raise
+                raised_from.append(dict(body_scope))
+                if exit_.kind != "raise":
+                    pending = exit_                    # return, break, continue
+            if pending is not None and not node.handlers:   # type: ignore[attr-defined]
+                self.skip(node.orelse)                 # type: ignore[attr-defined]
+                scope.update(body_scope)
+                self.block(node.finalbody, scope)      # type: ignore[attr-defined]
+                raise pending
+            if pending is not None:
+                # Something may raise before the return: the handlers may run, and
+                # what follows the try with them (as after a branch that returns).
+                self.exited = True
             branches = [body_scope]
             for handler in node.handlers:              # type: ignore[attr-defined]
-                handler_scope = dict(scope)
+                if handler.type is not None:
+                    self.possible += 1                 # evaluated when something is raised
+                    try:
+                        self.expr(handler.type, scope)
+                    finally:
+                        self.possible -= 1
+                handler_scope: dict = {}
+                self.merge(handler_scope, *(raised_from or [scope]))
                 if handler.name:
                     handler_scope[handler.name] = UNKNOWN
                 branches.append(self.branch(handler.body, handler_scope))
-            if node.orelse:                            # type: ignore[attr-defined]
+            if pending is not None:
+                self.skip(node.orelse)                 # type: ignore[attr-defined]
+            elif node.orelse:                          # type: ignore[attr-defined]
                 branches.append(self.branch(node.orelse, body_scope))   # type: ignore[attr-defined]
             self.merge(scope, *branches)
             self.block(node.finalbody, scope)          # type: ignore[attr-defined]
         elif isinstance(node, ast.Match):
             self.expr(node.subject, scope)
-            self.merge(scope, scope, *(self.branch(case.body, scope) for case in node.cases))
+            self.merge(scope, scope, *(self.case(case, scope) for case in node.cases))
         elif isinstance(node, ast.Return):
             value = self.expr(node.value, scope) if node.value is not None else Const(None)
             raise _Exit("return", value)
         elif isinstance(node, ast.Raise):
             if node.exc is not None:
                 self.expr(node.exc, scope)
+            if node.cause is not None:
+                self.expr(node.cause, scope)
             raise _Exit("raise")
         elif isinstance(node, ast.Break):
             raise _Exit("break")
         elif isinstance(node, ast.Continue):
             raise _Exit("continue")
         elif isinstance(node, ast.Assert):
-            self.expr(node.test, scope)
+            test = self.truth(node.test, scope)
+            if node.msg is not None and test is True:
+                self.skip([node.msg])
+            elif node.msg is not None:
+                # The message is evaluated when the test fails.
+                self.possible += test is None
+                try:
+                    self.expr(node.msg, scope)
+                finally:
+                    self.possible -= test is None
         elif isinstance(node, ast.Delete):
             for target in node.targets:
                 if isinstance(target, ast.Name):
+                    self.coverage.visit(target)
                     scope.pop(target.id, None)
+                elif isinstance(target, ast.Attribute) and isinstance(owner := self.expr(target.value, scope), Inst) \
+                        and isinstance(member := self._lookup(owner.cls, target.attr), Prop):
+                    self.coverage.visit(target)
+                    self.accessor(owner.cls, owner, target.attr, member.fdel, [])     # del o.x runs the deleter
+                else:
+                    self.expr(target, scope)         # del d[k], del o.a: what they name is evaluated
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Pass)):
             pass
+        else:
+            # A statement this analysis does not know (newer syntax): the calls
+            # in it may run; the statement itself is a gap (report_gaps).
+            self.coverage.seen.discard(id(node))
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    self.possible += 1
+                    try:
+                        self.expr(child, scope)
+                    finally:
+                        self.possible -= 1
+
+    def signature(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, scope: dict) -> None:
+        """What a def evaluates when it runs: the defaults; and the annotations,
+        which Python before 3.14 evaluates then too (later ones when read)."""
+        arguments = node.args
+        for default in (*arguments.defaults, *(d for d in arguments.kw_defaults if d is not None)):
+            self.expr(default, scope)
+        if isinstance(node, ast.Lambda):
+            return
+        annotations = [a.annotation for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                                              *(v for v in (arguments.vararg, arguments.kwarg) if v is not None))
+                       if a.annotation is not None]
+        if node.returns is not None:
+            annotations.append(node.returns)
+        self.possible += 1
+        try:
+            for annotation in annotations:
+                self.expr(annotation, scope)
+        finally:
+            self.possible -= 1
+
+    def decorated(self, value: object, decorators: list) -> object:
+        """``@d def f``: ``f = d(f)``, innermost decorator first. A decorator
+        this code defines runs, with the function (it may call it); one from a
+        library is reported where it is imported, and the name keeps the
+        function it decorates."""
+        for decorator in reversed(decorators):
+            if isinstance(decorator, Ref) and decorator.name in _PROPERTIES:
+                value = Prop(value)
+                continue
+            if not isinstance(decorator, (Func, Bound, Partial, Cls, Inst)):
+                continue
+            result = self.call_value(decorator, [value], {})
+            if isinstance(result, (Func, Bound, Partial, Cls, Inst, Prop)):
+                value = result
+        return value
 
     def if_(self, node: ast.If, scope: dict) -> None:
         test = self.truth(node.test, scope)
         if test is True:
+            self.skip(node.orelse)
             self.block(node.body, scope)
         elif test is False:
+            self.skip(node.body)
             self.block(node.orelse, scope)
         else:
             self.exited_in_branch = False
@@ -367,18 +842,47 @@ class PythonAnalysis:
             if self.exited_in_branch:
                 self.exited = True
 
+    def case(self, case: ast.match_case, scope: dict) -> dict:
+        """One case of a match: its guard runs when the pattern matches, and
+        its body when the guard holds too."""
+        branch = dict(scope)
+        self.possible += 1
+        try:
+            self.pattern(case.pattern, branch)
+            if case.guard is not None and self.truth(case.guard, branch) is False:
+                self.skip(case.body)
+                return branch
+        finally:
+            self.possible -= 1
+        return self.branch(case.body, branch)
+
+    def pattern(self, pattern: ast.pattern, scope: dict) -> None:
+        """Any case may match: the values a pattern compares with are
+        evaluated, and the names it captures may hold anything."""
+        for node in ast.walk(pattern):
+            if isinstance(node, ast.expr):
+                self.expr(node, scope)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                scope[node.name] = UNKNOWN
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                scope[node.rest] = UNKNOWN
+
     def for_(self, node, scope: dict) -> None:
         iterable = self.expr(node.iter, scope)
-        if isinstance(iterable, Seq) and 0 < len(iterable.items) <= _MAX_ITERATIONS:
+        if isinstance(iterable, Seq) and 0 < len(iterable.items) <= self.call.limits.code_iterations:
             for item in iterable.items:
                 self.assign(node.target, item, scope)
                 try:
                     self.block(node.body, scope)
                 except _Exit as exit_:
                     if exit_.kind == "break":
+                        self.skip(node.orelse)
                         break
                     if exit_.kind != "continue":
+                        self.skip(node.orelse)       # return, raise, exit: the else body does not run
                         raise
+            else:
+                self.block(node.orelse, scope)       # no break: the else body runs
             return
         loop = dict(scope)
         self.assign(node.target, UNKNOWN, loop)
@@ -394,6 +898,7 @@ class PythonAnalysis:
             self.merge(scope, scope, self.branch(node.orelse, scope))
 
     def assign(self, target: ast.expr, value: object, scope: dict) -> None:
+        self.coverage.visit(target)
         if isinstance(target, ast.Name):
             scope[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -402,23 +907,381 @@ class PythonAnalysis:
                 self.assign(element, items[index] if items is not None else UNKNOWN, scope)
         elif isinstance(target, ast.Starred):
             self.assign(target.value, UNKNOWN, scope)
+        elif isinstance(target, ast.Attribute):
+            owner = self.expr(target.value, scope)
+            # Objects are shared by every branch: on one that may not run, the attribute may keep its value.
+            # (One the class gives stays replaced: the replacement is the one followed.)
+            member = self._lookup(owner.cls, target.attr) if isinstance(owner, Inst) else None
+            if isinstance(member, Prop):
+                self.accessor(owner.cls, owner, target.attr, member.fset, [value])   # o.x = v runs the setter
+            elif isinstance(owner, Inst):
+                old = owner.attrs.get(target.attr, _ABSENT)
+                owner.attrs[target.attr] = value if not self.possible or old is _ABSENT else _alternatives([old, value])
+            elif isinstance(owner, Cls):
+                old = owner.names.get(target.attr, _ABSENT)
+                owner.names[target.attr] = value if not self.possible or old is _ABSENT else _alternatives([old, value])
+            elif isinstance(owner, Ref):
+                # os.system = f, subprocess.Popen = X: every later use changes.
+                self.report_dynamic(f"an assignment to {owner.name}.{target.attr}")
+            else:
+                self.escape("an attribute the analysis does not follow", value)
+        elif isinstance(target, ast.Subscript):
+            owner = self.expr(target.value, scope)
+            key = self.expr(target.slice, scope)
+            if isinstance(owner, Ref) and owner.name == "os.environ":
+                self.set_environ("os.environ.setdefault", [key, value])
+            elif isinstance(owner, Dyn):
+                known = key.text.known if isinstance(key, Str) else None
+                if isinstance(owner.owner, dict) and known is not None:
+                    owner.owner[known] = value
+                else:
+                    self.report_dynamic(f"an assignment to {owner.what}" +
+                                        (" with a computed name" if known is None else ""))
+            elif isinstance(owner, Ref) and owner.name == "sys.modules":
+                self.report_dynamic("an assignment to sys.modules")
+            else:
+                self.escape("a container the analysis does not follow", value)
 
     def imports(self, node: ast.Import | ast.ImportFrom, scope: dict) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
+                self.module_used(alias.name)
                 if alias.asname:
                     scope[alias.asname] = Ref(alias.name)
+                    self.modules.add(alias.name)
                 else:
                     head = alias.name.split(".")[0]
                     scope[head] = Ref(head)
+                    self.modules.add(head)
             return
-        if node.level or node.module is None:
+        module = node.module
+        if node.level:
+            # A module of the script's own package: its full name, when the package is known.
+            module = self.absolute_module(node.level, node.module)
+        if module is None:
+            # A module of the code's own package: code that is not read.
+            self.module_used("." * node.level + (node.module or ""))
             for alias in node.names:
                 scope[alias.asname or alias.name] = UNKNOWN
             return
+        self.module_used(module)
         for alias in node.names:
-            if alias.name != "*":
-                scope[alias.asname or alias.name] = Ref(f"{node.module}.{alias.name}")
+            if alias.name == "*":
+                self.stars.append(module)
+            else:
+                scope[alias.asname or alias.name] = Ref(f"{module}.{alias.name}")
+
+    # The fail-safe contract ------------------------------------------------------------------------
+
+    def report_api(self, api: str) -> None:
+        """execution.unknown-name for ``api``, once."""
+        if api in self.reported:
+            return
+        self.reported.add(api)
+        self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.UNMODELED_API, api), reach=self.reach))
+
+    def report_dynamic(self, what: str) -> None:
+        """execution.unresolved for ``what``, once: what runs is chosen at run time."""
+        if what in self.reported:
+            return
+        self.reported.add(what)
+        self.unresolved(what)
+
+    @staticmethod
+    def _within(name: str, modules: frozenset[str]) -> bool:
+        parts = name.split(".")
+        return any(".".join(parts[:index]) in modules for index in range(1, len(parts) + 1))
+
+    def module_used(self, module: str) -> None:
+        """An import: a module neither modeled nor safe is reported, once per
+        top-level package; one that loads code at run time is unresolved."""
+        if self._within(module, _DYNAMIC_MODULES):
+            self.report_dynamic(f"module {module}, which loads or runs code at run time")
+        elif module.startswith("."):
+            self.report_api(f"module {module}")
+        elif not self.safe_module(module) and not self._within(module, _MODELED_MODULES) and \
+                not self.code.described(self.LANGUAGE, module):
+            self.report_api(f"module {module.split('.')[0]}")
+
+    def is_data(self, name: str) -> bool:
+        """A constant or a data object, not a function (os.O_RDONLY, sys.argv)."""
+        return _is_data(name)
+
+    def listed_safe(self, name: str) -> bool:
+        """Whether the policy lists ``name`` as a function that does nothing
+        reported (report = false, no behavior that touches anything)."""
+        spec = self.code.function(self.LANGUAGE, name)
+        return spec is not None and not spec.report and all(b.action in ("none", "accepts") for b in spec.behaviors)
+
+    def policy_call(self, name: str, spec, args: list, keywords: dict) -> object:  # type: ignore[no-untyped-def]
+        """A call of a function the policy lists: its behaviors, what it
+        returns; with report = true, the use itself is reported too."""
+        if spec.report:
+            self.report_api(name)
+        indexes, names = set(), set()
+        for listed in spec.behaviors:
+            # rest: the position and every later one, each as its own argument (load_policy(*overlays)).
+            each = [dataclasses.replace(listed, index=i) for i in range(listed.index, max(len(args), listed.index + 1))] \
+                if listed.rest else [listed]
+            for behavior in each:
+                self.apply_behavior(name, behavior, args, keywords, indexes, names)
+        # What no behavior describes is handed to code that is not followed.
+        for index, value in enumerate(args):
+            if spec.report or index not in indexes:
+                self.escape(name, value)
+        for key, value in keywords.items():
+            if spec.report or key not in names:
+                self.escape(name, value)
+        return Const(None) if spec.returns == "void" else Typed(spec.returns)
+
+    def apply_behavior(self, name: str, behavior, args: list, keywords: dict, indexes: set,  # type: ignore[no-untyped-def]
+                       names: set) -> None:
+        """One behavior of a listed function, on the argument it describes;
+        ``indexes`` and ``names`` collect the arguments described."""
+        if behavior.index >= 0:
+            indexes.add(behavior.index)
+        if behavior.keyword is not None:
+            names.add(behavior.keyword)
+        if behavior.keyword is not None and behavior.keyword in keywords:
+            value, given = keywords[behavior.keyword], True
+        elif 0 <= behavior.index < len(args):
+            value, given = args[behavior.index], True
+        else:
+            value, given = None, False
+        possible = False
+        if behavior.conditional:
+            if not given:
+                if not behavior.when_missing:
+                    return
+            else:
+                same = _matches(value, behavior.when)
+                if same is False:
+                    return
+                possible = same is None
+        elif not given and behavior.action not in ("none", "execute"):
+            return
+        self.possible += possible
+        try:
+            self.behave(name, behavior, value)
+        finally:
+            self.possible -= possible
+
+    def behave(self, name: str, behavior, value: object) -> None:  # type: ignore[no-untyped-def]
+        action = behavior.action
+        if action in ("read", "list", "write", "append", "delete") and (
+                isinstance(value, (Obj, Seq)) or isinstance(value, Const) and not isinstance(value.value, str)):
+            return        # a dict, a list, a number, None: no path (load_policy({...}) takes a table instead)
+        if action in ("read", "list"):
+            if isinstance(value, (Handle, Reader)):
+                return                          # read where it was opened
+            text = value.text if isinstance(value, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
+            self.add(Action.READ if action == "read" else Action.LIST, text)
+        elif action in ("write", "append"):
+            if isinstance(value, Handle):
+                value.written.append(UNKNOWN)
+                return
+            text = value.text if isinstance(value, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
+            self.add(Action.WRITE if action == "write" else Action.APPEND, text,
+                     content=Value.opaque(TextKind.ANY, f"data {name} writes"))
+        elif action == "delete":
+            self.delete(value, recursive=False)
+        elif action == "execute":
+            self.report_dynamic(f"{name}, which runs code from its data")
+        elif action == "accepts":
+            if isinstance(value, Typed) and value.label == behavior.type or isinstance(value, (Str, Const, PathV)):
+                return
+            if isinstance(value, (Func, Ref, Inst, Cls, Partial, Bound, Seq, Obj)):
+                self.escape(name, value)
+            else:
+                self.report_dynamic(f"{name} given a value that may not be {behavior.type}")
+
+    def safe_call(self, name: str) -> bool:
+        if self.listed_safe(name):
+            return True
+        if name in _SAFE_BUILTINS or name in _SAFE_CALLS or name.startswith(_SAFE_PREFIXES):
+            return True
+        return "." in name and self.safe_module(name.rsplit(".", 1)[0])
+
+    def unmodeled(self, name: str) -> None:
+        """A call of ``name`` that nothing models."""
+        if self.safe_call(name):
+            return
+        if self._within(name, _DYNAMIC_MODULES):
+            self.report_dynamic(f"{name}, which loads or runs code at run time")
+        elif "." not in name or self._within(name, _MODELED_MODULES) or self.code.described(self.LANGUAGE, name):
+            self.report_api(name)
+        # Else a function of a module reported where it was imported: once per module.
+
+    def escape(self, where: str, value: object, depth: int = 0, *, modules: bool = True) -> None:
+        """``value`` goes where the analysis does not follow it, which may
+        call it: a function there may run (analyzed as possible), a module or
+        a function that is not safe is execution.unresolved."""
+        if depth > 3:
+            return
+        if isinstance(value, (Seq, Alt)):
+            for item in value.items:
+                self.escape(where, item, depth + 1, modules=modules)
+        elif isinstance(value, Obj):
+            for _, item in value.entries:
+                self.escape(where, item, depth + 1, modules=modules)
+        elif isinstance(value, Partial):
+            self.escape(where, value.function, depth + 1, modules=modules)
+        elif isinstance(value, Ref):
+            if self.is_data(value.name):
+                return
+            if value.name in self.modules:
+                if modules and not self.safe_module(value.name):
+                    self.report_dynamic(f"the module {value.name}, passed to {where}")
+            elif not self.safe_call(value.name):
+                self.report_dynamic(f"{value.name}, passed to {where}, which may call it")
+        elif isinstance(value, Dyn) and not isinstance(value.owner, Unknown):
+            self.report_dynamic(f"{value.what}, passed to {where}")
+        elif isinstance(value, (Func, Cls, Inst, Bound)) and len(self.calling) < self.call.limits.depth:
+            if isinstance(value, Bound) and not isinstance(value.owner, Inst):
+                if isinstance(value.owner, PathV):
+                    self.report_dynamic(f"a path method ({value.name}), passed to {where}")
+                return
+            if isinstance(value, Inst):
+                # Code that gets an object may call any of its methods: each is analyzed as possible, once.
+                if id(value.cls) in self.escaped:
+                    return
+                self.escaped.add(id(value.cls))
+                for cls in _classes(value.cls):
+                    for member in cls.names.values():
+                        functions = [member] if isinstance(member, Func) else \
+                            [f for f in (member.fget, member.fset, member.fdel) if isinstance(f, Func)] \
+                            if isinstance(member, Prop) else []
+                        for function in functions:
+                            self.possible += 1
+                            try:
+                                self.method_call(cls, value, function, [UNKNOWN] * max(_arity(function) - 1, 0), {})
+                            except _Exit:
+                                pass
+                            finally:
+                                self.possible -= 1
+                return
+            self.possible += 1
+            try:
+                self.call_value(value, [UNKNOWN] * _arity(value), {})
+            except _Exit:
+                pass
+            finally:
+                self.possible -= 1
+
+    # Classes -------------------------------------------------------------------------------------
+
+    def _lookup(self, cls: Cls, name: str, after: Cls | None = None) -> object | None:
+        """``name`` in ``cls`` or its bases (depth first, as the MRO mostly is);
+        ``after``: start past that class (super())."""
+        order: list[Cls] = []
+
+        def walk(c: Cls) -> None:
+            if c not in order and len(order) < 32:
+                order.append(c)
+                for base in c.bases:
+                    walk(base)
+        walk(cls)
+        if after is not None and after in order:
+            order = order[order.index(after) + 1:]
+        for c in order:
+            if name in c.names:
+                return c.names[name]
+        return None
+
+    def instantiate(self, cls: Cls, args: list, keywords: dict) -> object:
+        instance = Inst(cls)
+        new = self._lookup(cls, "__new__")
+        if isinstance(new, Func):
+            self.method_call(cls, cls, new, args, keywords)     # __new__(cls, ...), before __init__
+        init = self._lookup(cls, "__init__")
+        if isinstance(init, Func):
+            self.method_call(cls, instance, init, args, keywords)
+        if id(cls) not in self.instantiated:
+            # An instance exists: its special methods may run (print, iteration, comparison...).
+            self.instantiated.add(id(cls))
+            for c in [cls, *cls.bases]:
+                for name, member in c.names.items():
+                    if isinstance(member, Func) and name.startswith("__") and name.endswith("__") and \
+                            name not in ("__init__", "__new__", "__init_subclass__", "__class_getitem__"):
+                        self.possible += 1
+                        try:
+                            self.method_call(c, instance, member, [UNKNOWN] * max(_arity(member) - 1, 0), {})
+                        except _Exit:
+                            pass
+                        finally:
+                            self.possible -= 1
+        return instance
+
+    def method_call(self, cls: Cls, instance: object, function: Func, args: list, keywords: dict) -> object:
+        decorators = [d.id for d in getattr(function.node, "decorator_list", ()) if isinstance(d, ast.Name)]
+        if "staticmethod" in decorators:
+            bound_args = args
+        elif "classmethod" in decorators:
+            bound_args = [cls, *args]
+        else:
+            bound_args = [instance, *args]
+        self.methods.append((cls, instance))
+        try:
+            return self.invoke(function, bound_args, keywords)
+        finally:
+            self.methods.pop()
+
+    def attribute(self, owner: object, attr: str) -> object:
+        """``owner.attr``."""
+        if attr in _INTROSPECTION:
+            self.report_dynamic(f"{attr}, which reaches code and namespaces at run time")
+            return UNKNOWN
+        if attr == "__dict__" and isinstance(owner, (Ref, Inst, Cls)):
+            return Dyn(owner, f"{owner.name if isinstance(owner, Ref) else 'an object'}.__dict__")
+        if isinstance(owner, Ref):
+            if owner.name == "sys" and attr == "executable":
+                return Str(Text.literal("python"))
+            return Ref(f"{owner.name}.{attr}")
+        if isinstance(owner, Typed):
+            return Ref(f"{owner.label}.{attr}")
+        if isinstance(owner, Inst):
+            if attr in owner.attrs:
+                return owner.attrs[attr]
+            member = self._lookup(owner.cls, attr)
+            if isinstance(member, Func):
+                return Bound(owner, attr)
+            if isinstance(member, Prop):
+                return self.accessor(owner.cls, owner, attr, member.fget, [])
+            return member if member is not None else UNKNOWN
+        if isinstance(owner, Cls):
+            member = self._lookup(owner, attr)
+            return member if member is not None else UNKNOWN
+        if isinstance(owner, Super):
+            member = self._lookup(owner.cls, attr, after=owner.cls)
+            if isinstance(member, Func):
+                return Bound(owner, attr)
+            if isinstance(member, Prop):
+                return self.accessor(owner.cls, owner.instance, attr, member.fget, [])
+            return member if member is not None else UNKNOWN
+        if isinstance(owner, (Str, PathV, Handle, Alt, Reader, Dyn, Const, Prop)):
+            return Bound(owner, attr)
+        return UNKNOWN
+
+    def accessor(self, cls: Cls, instance: object, attr: str, function: object, args: list) -> object:
+        """A property's getter, setter or deleter, run for ``instance.attr``."""
+        if isinstance(function, Func):
+            owning = next((c for c in _classes(cls) if isinstance(c.names.get(attr), Prop)), cls)
+            return self.method_call(owning, instance, function, args, {})
+        if function is not None:
+            return self.call_value(function, [instance, *args], {})
+        return UNKNOWN
+
+    def namespace_item(self, owner: Dyn, key: object) -> object:
+        """``globals()[key]``, ``vars(os)[key]``."""
+        name = key.text.known if isinstance(key, Str) else None
+        if name is None:
+            self.report_dynamic(f"{owner.what} with a computed name")
+            return UNKNOWN
+        if isinstance(owner.owner, dict):
+            if name in owner.owner:
+                return owner.owner[name]
+            return self.expr(ast.Name(name, ast.Load()), owner.owner)
+        return self.attribute(owner.owner, name)
 
     # Expressions ---------------------------------------------------------------------------------
 
@@ -433,6 +1296,7 @@ class PythonAnalysis:
     def expr(self, node: ast.expr | None, scope: dict) -> object:
         if node is None:
             return Const(None)
+        self.coverage.visit(node)
         if isinstance(node, ast.Constant):
             if isinstance(node.value, str):
                 return Str(Text.literal(node.value))
@@ -442,11 +1306,22 @@ class PythonAnalysis:
                 except UnicodeDecodeError:
                     return UNKNOWN
             return Const(node.value)
+        if isinstance(node, ast.NamedExpr):
+            # (x := value): assigns x and is the value. (In a comprehension Python binds x in the
+            # enclosing scope; here it stays in the comprehension's copy.)
+            value = self.expr(node.value, scope)
+            self.coverage.visit(node.target)
+            scope[node.target.id] = value
+            return value
         if isinstance(node, ast.Name):
             if node.id in scope:
                 return scope[node.id]
-            if node.id in _BUILTINS:
-                return Ref(node.id)
+            if node.id in _SAFE_BUILTINS or node.id in _MODELED_BUILTINS or node.id in _ALL_BUILTINS:
+                return Ref(node.id)          # a builtin neither safe nor modeled is reported where called
+            if node.id == "__builtins__":
+                return Ref("builtins")
+            if self.stars:
+                return Ref(f"{self.stars[-1]}.{node.id}")    # from M import *: M's, most likely
             return UNKNOWN
         if isinstance(node, ast.JoinedStr):
             text = Text.literal("")
@@ -454,36 +1329,48 @@ class PythonAnalysis:
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):
                     text = text + Text.literal(part.value)
                 elif isinstance(part, ast.FormattedValue):
-                    text = text + self.text(self.expr(part.value, scope), "a formatted value",
+                    value = self.expr(part.value, scope)
+                    if part.format_spec is not None:
+                        self.expr(part.format_spec, scope)      # f"{x:{width}}": evaluated too
+                    text = text + self.text(value, "a formatted value",
                                             plain=part.conversion in (-1, ord("s")) and part.format_spec is None)
+                self.coverage.visit(part)
             return Str(text)
         if isinstance(node, ast.BinOp):
             return self.binop(node.op, self.expr(node.left, scope), self.expr(node.right, scope))
         if isinstance(node, (ast.List, ast.Tuple)):
-            items = []
+            items: list | None = []
             for element in node.elts:
                 if isinstance(element, ast.Starred):
+                    self.coverage.visit(element)
                     inner = self.expr(element.value, scope)
-                    if isinstance(inner, Seq):
+                    if isinstance(inner, Seq) and items is not None:
                         items.extend(inner.items)
-                        continue
-                    return UNKNOWN
-                items.append(self.expr(element, scope))
-            return Seq(tuple(items))
+                    else:
+                        items = None             # how many items is unknown; the rest still runs
+                    continue
+                value = self.expr(element, scope)
+                if items is not None:
+                    items.append(value)
+            return Seq(tuple(items)) if items is not None else UNKNOWN
         if isinstance(node, ast.Attribute):
-            owner = self.expr(node.value, scope)
-            if isinstance(owner, Ref):
-                if owner.name == "sys" and node.attr == "executable":
-                    return Str(Text.literal("python"))
-                return Ref(f"{owner.name}.{node.attr}")
-            if isinstance(owner, (Str, PathV, Handle, Alt, Reader)):
-                return Bound(owner, node.attr)
-            return UNKNOWN
+            return self.attribute(self.expr(node.value, scope), node.attr)
         if isinstance(node, ast.Subscript):
             owner = self.expr(node.value, scope)
             key = self.expr(node.slice, scope)
             if isinstance(owner, Ref) and owner.name == "os.environ" and isinstance(key, Str):
                 return self.environment(key, None)
+            if isinstance(owner, Ref) and owner.name == "sys.modules":
+                if isinstance(key, Str) and key.text.known is not None:
+                    self.module_used(key.text.known)
+                    return Ref(key.text.known)
+                self.report_dynamic("sys.modules with a computed name")
+                return UNKNOWN
+            if isinstance(owner, Dyn):
+                return self.namespace_item(owner, key)
+            if isinstance(owner, Obj) and isinstance(key, Str) and key.text.known is not None:
+                found = owner.get(key.text.known)
+                return found if found is not None else UNKNOWN
             if isinstance(owner, Seq) and isinstance(key, Const) and isinstance(key.value, int):
                 try:
                     return owner.items[key.value]
@@ -495,8 +1382,10 @@ class PythonAnalysis:
         if isinstance(node, ast.IfExp):
             test = self.truth(node.test, scope)
             if test is True:
+                self.skip([node.orelse])
                 return self.expr(node.body, scope)
             if test is False:
+                self.skip([node.body])
                 return self.expr(node.orelse, scope)
             self.possible += 1
             try:
@@ -507,8 +1396,10 @@ class PythonAnalysis:
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and len(node.generators) == 1 \
                 and not node.generators[0].ifs and not node.generators[0].is_async:
             iterable = self.expr(node.generators[0].iter, scope)
-            if isinstance(iterable, Seq) and len(iterable.items) <= _MAX_ITERATIONS:
+            if isinstance(iterable, Seq) and len(iterable.items) <= self.call.limits.code_iterations:
                 # [f(n) for n in ("a", "b")]: once per item, in its own scope.
+                if not iterable.items:
+                    self.skip([node.elt, node.generators[0].target])
                 results = []
                 for item in iterable.items:
                     inner = dict(scope)
@@ -522,10 +1413,24 @@ class PythonAnalysis:
                 return Const(same if isinstance(node.ops[0], (ast.Eq, ast.Is)) else not same)
             return UNKNOWN
         if isinstance(node, ast.BoolOp):
-            values = [self.truth(v, scope) for v in node.values]
-            if isinstance(node.op, ast.And):
-                return Const(False) if False in values else Const(True) if all(v is True for v in values) else UNKNOWN
-            return Const(True) if True in values else Const(False) if all(v is False for v in values) else UNKNOWN
+            # Short-circuit: a and b stops at a false a, a or b at a true one; past an
+            # operand of unknown truth the rest may not run.
+            stop = isinstance(node.op, ast.Or)
+            values: list = []
+            raised = 0
+            try:
+                for index, operand in enumerate(node.values):
+                    value = self.truth(operand, scope)
+                    values.append(value)
+                    if value is stop:
+                        self.skip(node.values[index + 1:])
+                        return Const(stop)
+                    if value is None and not raised:
+                        self.possible += 1
+                        raised = 1
+            finally:
+                self.possible -= raised
+            return Const(not stop) if all(v is (not stop) for v in values) else UNKNOWN
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             value = self.truth(node.operand, scope)
             return UNKNOWN if value is None else Const(not value)
@@ -536,6 +1441,8 @@ class PythonAnalysis:
             except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
                 literal = None
             if literal is not None:
+                for part in ast.walk(node):
+                    self.coverage.visit(part)            # constants only, all read
                 try:
                     return Str(Text.literal(json.dumps(literal)))
                 except (TypeError, ValueError):
@@ -543,19 +1450,31 @@ class PythonAnalysis:
             if isinstance(node, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str)
                                                   for k in node.keys):
                 # Known keys, computed values ({"Authorization": f"Bearer {k}"}).
+                for key in node.keys:
+                    self.coverage.visit(key)
                 return Obj(tuple((k.value, self.expr(v, scope)) for k, v in zip(node.keys, node.values)))
         if isinstance(node, ast.Lambda):
+            self.signature(node, scope)
             return Func(node, scope)
         if isinstance(node, (ast.Await, ast.Starred)):
             return self.expr(node.value, scope)
         # Comprehensions, dicts, sets...: their calls still run.
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.expr):
-                self.possible += 1
-                try:
-                    self.expr(child, scope)
-                finally:
-                    self.possible -= 1
+        inner = dict(scope) if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)) \
+            else scope
+        self.possible += 1
+        try:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.comprehension):
+                    # for x in it if cond: the iterable and the conditions run, x may be anything.
+                    self.expr(child.iter, inner)
+                    self.assign(child.target, UNKNOWN, inner)
+                    for condition in child.ifs:
+                        self.expr(condition, inner)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    self.expr(child, inner)
+        finally:
+            self.possible -= 1
         return UNKNOWN
 
     def headers(self, value: object) -> tuple[tuple[Text, Text], ...]:
@@ -593,6 +1512,10 @@ class PythonAnalysis:
             return Str(Text.opaque(TextKind.ANY, "a %-formatted string"))
         if isinstance(op, ast.Add) and isinstance(left, Seq) and isinstance(right, Seq):
             return Seq(left.items + right.items)
+        if isinstance(op, ast.BitOr) and all(isinstance(v, Flags) or isinstance(v, Ref) and (v.name.startswith(
+                ("os.O_", "posix.O_")) or ".constants.O_" in v.name) for v in (left, right)):
+            return Flags((left.names if isinstance(left, Flags) else frozenset({left.name.rsplit(".", 1)[-1]}))
+                         | (right.names if isinstance(right, Flags) else frozenset({right.name.rsplit(".", 1)[-1]})))
         if isinstance(op, (ast.BitOr, ast.Add)) and isinstance(left, Const) and isinstance(right, Const) and \
                 isinstance(left.value, int) and isinstance(right.value, int):
             return Const(left.value | right.value if isinstance(op, ast.BitOr) else left.value + right.value)
@@ -616,22 +1539,38 @@ class PythonAnalysis:
         args = []
         for arg in node.args:
             if isinstance(arg, ast.Starred):
+                self.coverage.visit(arg)
                 inner = self.expr(arg.value, scope)
                 args.extend(inner.items if isinstance(inner, Seq) else [UNKNOWN])
             else:
                 args.append(self.expr(arg, scope))
         keywords = {k.arg: self.expr(k.value, scope) for k in node.keywords if k.arg is not None}
-        if any(isinstance(v, Alt) for v in (*args, *keywords.values())):
-            return self.call_each(function, args, keywords)
-        return self.call_value(function, args, keywords)
+        for k in node.keywords:
+            if k.arg is None:                           # f(**d): the dict's values go in too
+                spread = self.expr(k.value, scope)
+                if isinstance(spread, Obj):
+                    keywords.update({key: value for key, value in spread.entries})
+                else:
+                    self.escape(_callee(function), spread)
+        if not _follows_arguments(function):
+            # A callee the analysis does not follow may call a function it is given.
+            for value in (*args, *keywords.values()):
+                self.escape(_callee(function), value)
+        saved, self.scope = self.scope, scope           # exec/eval without globals run in the caller's scope
+        try:
+            if any(isinstance(v, Alt) for v in (*args, *keywords.values())):
+                return self.call_each(function, args, keywords)
+            return self.call_value(function, args, keywords)
+        finally:
+            self.scope = saved
 
     def call_each(self, function: object, args: list, keywords: dict) -> object:
         """A call with an argument that is one of several strings: once per
         combination, each possible."""
         names = list(keywords)
         choices = [v.items if isinstance(v, Alt) else (v,) for v in (*args, *keywords.values())]
-        combos = list(itertools.islice(itertools.product(*choices), _MAX_ITERATIONS + 1))
-        if len(combos) > _MAX_ITERATIONS:
+        combos = list(itertools.islice(itertools.product(*choices), self.call.limits.code_iterations + 1))
+        if len(combos) > self.call.limits.code_iterations:
             return self.call_value(function, [UNKNOWN if isinstance(a, Alt) else a for a in args],
                                    {k: UNKNOWN if isinstance(v, Alt) else v for k, v in keywords.items()})
         results = []
@@ -657,16 +1596,40 @@ class PythonAnalysis:
             return _alternatives(results)
         if isinstance(function, Func):
             return self.invoke(function, args, keywords)
+        if isinstance(function, Ref) and function.name in _PROPERTIES:
+            fields = dict(zip(("fget", "fset", "fdel"), args))
+            fields.update({k: v for k, v in keywords.items() if k in ("fget", "fset", "fdel")})
+            return Prop(**fields)
         if isinstance(function, Ref):
             return self.library(function.name, args, keywords)
+        if isinstance(function, Bound) and isinstance(function.owner, Prop):
+            # @x.setter, @x.getter, @x.deleter: a copy with that function.
+            field_name = {"getter": "fget", "setter": "fset", "deleter": "fdel"}.get(function.name)
+            if field_name is None or len(args) != 1:
+                return UNKNOWN
+            return dataclasses.replace(function.owner, **{field_name: args[0]})
         if isinstance(function, Bound):
             return self.method(function.owner, function.name, args, keywords)
+        if isinstance(function, Partial):
+            return self.call_value(function.function, [*function.args, *args], {**dict(function.keywords), **keywords})
+        if isinstance(function, Cls):
+            return self.instantiate(function, args, keywords)
+        if isinstance(function, Typed):
+            return self.library(f"{function.label}.__call__", args, keywords)
+        if isinstance(function, Inst):
+            call = self._lookup(function.cls, "__call__")
+            return self.method_call(function.cls, function, call, args, keywords) if isinstance(call, Func) \
+                else UNKNOWN
         return UNKNOWN
 
     def invoke(self, function: Func, args: list, keywords: dict) -> object:
         node = function.node
-        if node in self.calling or len(self.calling) >= _MAX_DEPTH:
+        if node in self.calling:
+            return UNKNOWN                   # recursion: the body is being analyzed already
+        if len(self.calling) >= self.call.limits.depth:
+            self.call_too_deep()
             return UNKNOWN
+        self.entered.add(id(node))
         local = dict(function.scope)
         parameters = node.args
         names = [a.arg for a in parameters.posonlyargs + parameters.args]
@@ -692,6 +1655,32 @@ class PythonAnalysis:
         finally:
             self.calling.pop()
             self.exited = exited
+            if not isinstance(node, ast.Lambda):
+                self.write_back(node, function.scope, local)
+
+    def write_back(self, node: ast.FunctionDef | ast.AsyncFunctionDef, scope: dict, local: dict) -> None:
+        """``global x`` / ``nonlocal x``: what the function assigned to x is
+        the module's (or the enclosing function's) x after the call; on a
+        call that may not run, either value."""
+        for statement in _own_statements(node.body):
+            if not isinstance(statement, (ast.Global, ast.Nonlocal)):
+                continue
+            target = self.module_scope if isinstance(statement, ast.Global) and self.module_scope is not None \
+                else scope
+            for name in statement.names:
+                if name not in local:
+                    continue
+                old = target.get(name, _ABSENT)
+                target[name] = local[name] if not self.possible or old is _ABSENT or old is local[name] else \
+                    _alternatives([old, local[name]])
+
+    def call_too_deep(self) -> None:
+        """Calls nested past Limits.depth are not followed: what they do is not inspected."""
+        if not self.coverage.stopped:
+            self.coverage.stopped = True
+            self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(
+                UnknownReason.BUDGET_EXCEEDED, f"{self.origin}: calls nested more than {self.call.limits.depth} deep"),
+                reach=Reach.POSSIBLE))
 
     def arg(self, args: list, keywords: dict, index: int | None, *names: str) -> object:
         if index is not None and index < len(args):
@@ -702,6 +1691,296 @@ class PythonAnalysis:
         return None
 
     def library(self, name: str, args: list, keywords: dict) -> object:
+        name = name.removeprefix("builtins.") if name.startswith("builtins.") and name.count(".") == 1 else name
+        result = self.dynamic(name, args, keywords)
+        if result is _NOT_MODELED:
+            result = self.files(name, args, keywords)
+        if result is _NOT_MODELED:
+            result = self.modeled(name, args, keywords)
+        if result is _NOT_MODELED:
+            spec = self.code.function(self.LANGUAGE, name)
+            if spec is not None:
+                return self.policy_call(name, spec, args, keywords)
+            self.unmodeled(name)
+            if name not in _NON_CALLING:
+                # Not followed: it may call a function it is given (json.dumps(default=f), foo.run(f));
+                # a safe function does nothing with a module it is given (importlib.reload(os)).
+                modules = not self.safe_call(name)
+                for value in (*args, *keywords.values()):
+                    self.escape(name, value, modules=modules)
+            return UNKNOWN
+        for key in _CALLBACK_KEYWORDS & keywords.keys():
+            # A modeled function that calls what it is given here (preexec_fn, onerror).
+            self.call_maybe(keywords[key], 3 if key in ("onerror", "onexc") else 0)
+        return result
+
+    def dynamic(self, name: str, args: list, keywords: dict) -> object:
+        """Names looked up at run time, and functions that call what they are given."""
+        first = args[0] if args else None
+        if name == "getattr":
+            attr = args[1] if len(args) > 1 else None
+            if isinstance(attr, Str) and attr.text.known is not None:
+                return self.attribute(first, attr.text.known)
+            self.report_dynamic("getattr with a computed name")
+            return UNKNOWN
+        if name in ("setattr", "delattr"):
+            attr = args[1] if len(args) > 1 else None
+            known = attr.text.known if isinstance(attr, Str) else None
+            if isinstance(first, Ref):
+                self.report_dynamic(f"{name} on {first.name}, which changes what its functions do")
+            elif isinstance(first, Inst) and known is not None:
+                if name == "setattr":
+                    first.attrs[known] = args[2] if len(args) > 2 else UNKNOWN
+                else:
+                    first.attrs.pop(known, None)
+            elif name == "setattr" and len(args) > 2:
+                self.escape("setattr", args[2])
+            return Const(None)
+        if name in ("vars", "globals", "locals"):
+            if name == "vars" and first is not None:
+                return Dyn(first, f"vars({first.name if isinstance(first, Ref) else '...'})")
+            return Dyn(self.scope if self.scope is not None else {}, f"{name}()")
+        if name in ("__import__", "importlib.import_module"):
+            module = first.text.known if isinstance(first, Str) else None
+            if module is None:
+                self.report_dynamic(f"{name} of a computed module")
+                return UNKNOWN
+            if name == "importlib.import_module" and module.startswith("."):
+                package = self.arg(args, keywords, 1, "package")
+                module = (package.text.known or "") + module if isinstance(package, Str) else module
+            self.module_used(module)
+            fromlist = self.arg(args, keywords, 3, "fromlist")
+            top = name == "__import__" and not (isinstance(fromlist, Seq) and fromlist.items)
+            result = module.split(".")[0] if top else module
+            self.modules.add(result)
+            return Ref(result)
+        if name == "breakpoint":
+            self.report_dynamic("breakpoint(), which calls the hook PYTHONBREAKPOINT names")
+            return UNKNOWN
+        if name == "help":
+            self.report_api("help")
+            return UNKNOWN
+        if name == "super":
+            if self.methods:
+                cls, instance = self.methods[-1]
+                return Super(cls, instance)
+            return UNKNOWN
+        if name in ("map", "filter"):
+            function, iterables = first, args[1:]
+            if iterables and all(isinstance(i, Seq) for i in iterables) and \
+                    max(len(i.items) for i in iterables) <= self.call.limits.code_iterations:
+                rows = list(zip(*(i.items for i in iterables)))
+                results = [self.call_value(function, list(row), {}) for row in rows] \
+                    if function is not None and not (isinstance(function, Const) and function.value is None) else []
+                return Seq(tuple(results)) if name == "map" else Seq(tuple(row[0] for row in rows))
+            self.call_maybe(function, max(len(iterables), 1))
+            return UNKNOWN
+        if name in ("sorted", "min", "max", "functools.reduce", "list.sort"):
+            key = keywords.get("key") if name != "functools.reduce" else first
+            if key is not None and not (isinstance(key, Const) and key.value is None):
+                items = first.items if name != "functools.reduce" and isinstance(first, Seq) else None
+                if items is not None and len(items) <= self.call.limits.code_iterations:
+                    for item in items:
+                        self.call_value(key, [item], {})
+                else:
+                    self.call_maybe(key, 2 if name == "functools.reduce" else 1)
+            return UNKNOWN
+        if name == "functools.partial":
+            return Partial(first, tuple(args[1:]), tuple(keywords.items())) if first is not None else UNKNOWN
+        if name in ("threading.Thread", "multiprocessing.Process", "threading.Timer", "asyncio.to_thread",
+                    "atexit.register", "signal.signal"):
+            # The function runs (when the thread starts, at exit, on the signal: assumed it does).
+            if name == "threading.Timer":
+                target, given = self.arg(args, keywords, 1, "function"), self.arg(args, keywords, 2, "args")
+            elif name in ("asyncio.to_thread", "atexit.register"):
+                target, given = first, Seq(tuple(args[1:]))
+            elif name == "signal.signal":
+                target, given = self.arg(args, keywords, 1, "handler"), None
+            else:
+                target, given = keywords.get("target"), keywords.get("args")
+                if target is None and len(args) > 1:
+                    target = args[1]
+            if target is not None and not (isinstance(target, (Const, Ref)) and
+                                           (isinstance(target, Const) or target.name.startswith("signal."))):
+                if isinstance(given, Seq) and name != "signal.signal":
+                    self.call_value(target, list(given.items), {})
+                else:
+                    self.call_maybe(target, 2 if name == "signal.signal" else 0)
+            return first if name == "atexit.register" else UNKNOWN
+        return _NOT_MODELED
+
+    def call_maybe(self, function: object, count: int) -> None:
+        """``function`` may be called with ``count`` unknown arguments."""
+        if function is None:
+            return
+        self.possible += 1
+        try:
+            self.call_value(function, [UNKNOWN] * count, {})
+        except _Exit:
+            pass
+        finally:
+            self.possible -= 1
+
+    def files(self, name: str, args: list, keywords: dict) -> object:
+        """File functions that need more than a path: descriptors, links, archives."""
+        first = self.arg(args, keywords, 0, "path", "file", "src", "filename")
+        if name in ("os.open", "io.FileIO"):
+            flags = self.arg(args, keywords, 1, "flags", "mode")
+            return self.open_flags(first, flags, name)
+        if name in ("os.write", "os.writev", "os.pwrite", "os.ftruncate", "os.fdopen", "os.read", "os.pread",
+                    "os.close", "os.fsync", "os.fstat", "os.lseek", "os.dup", "os.sendfile"):
+            if isinstance(first, Handle):
+                if name in ("os.write", "os.pwrite", "os.writev"):
+                    data = args[1] if len(args) > 1 else UNKNOWN
+                    first.written.append(data if name != "os.writev" else UNKNOWN)
+                elif name == "os.ftruncate":
+                    first.written.append(UNKNOWN)
+                elif name == "os.close":
+                    self.close(first)
+                elif name == "os.fdopen":
+                    return first
+                return UNKNOWN
+            if isinstance(first, Reader):
+                if name == "os.fdopen":
+                    return first
+                return self.content(first.text) if name in ("os.read", "os.pread") else UNKNOWN
+            if name in ("os.write", "os.writev", "os.pwrite", "os.ftruncate", "os.sendfile"):
+                # A descriptor the analysis did not see opened (0, 1, 2 or one from elsewhere).
+                # Like the shell's >&$fd: a write to a file that is not known.
+                if not (isinstance(first, Const) and first.value in (1, 2)):
+                    self.add(Action.WRITE, Text.opaque(TextKind.ANY, "a descriptor opened elsewhere"),
+                             clobbers=False, content=Value.opaque(TextKind.ANY, "data"))
+            return UNKNOWN
+        if name in ("os.symlink", "os.link"):
+            source, destination = first, self.arg(args, keywords, 1, "dst")
+            self.link(source, destination, symbolic=name == "os.symlink")
+            return Const(None)
+        if name in ("os.mkfifo", "os.mknod"):
+            if isinstance(first, (Str, PathV)):
+                self.add(Action.CREATE, first.text, created=FileKind.FILE)
+            else:
+                self.unknown_target(f"{name} of a computed path")
+            return Const(None)
+        if name in ("pty.spawn", "os.startfile"):
+            argv = first if first is not None else UNKNOWN
+            command = argv if isinstance(argv, Seq) else Seq((argv,))
+            return self.subprocess(command, {}, shell=Const(False))
+        if name in ("shutil.make_archive", "shutil.unpack_archive"):
+            if name == "shutil.make_archive":
+                base, root = first, self.arg(args, keywords, 2, "root_dir")
+                self.add(Action.READ, root.text if isinstance(root, (Str, PathV)) else self.cwd or Text.literal("."),
+                         recursive=True)
+                text = base.text if isinstance(base, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
+                self.add(Action.WRITE, text + Text.opaque(TextKind.SAFE, ".archive"),
+                         content=Value.opaque(TextKind.ANY, "an archive"))
+            else:
+                folder = self.arg(args, keywords, 1, "extract_dir")
+                if isinstance(first, (Str, PathV)):
+                    self.add(Action.READ, first.text)
+                text = folder.text if isinstance(folder, (Str, PathV)) else self.cwd or Text.literal(".")
+                self.add(Action.WRITE, text, recursive=True, content=Value.opaque(TextKind.ANY, "unpacked files"))
+            return UNKNOWN
+        if name in ("logging.FileHandler", "logging.handlers.RotatingFileHandler",
+                    "logging.handlers.TimedRotatingFileHandler", "logging.handlers.WatchedFileHandler",
+                    "logging.basicConfig"):
+            target = keywords.get("filename") if name == "logging.basicConfig" else first
+            if target is not None:
+                mode = self.arg(args, keywords, None if name == "logging.basicConfig" else 1, "filemode", "mode")
+                self._log_file(target, mode)
+            return UNKNOWN
+        if name.startswith("logging.") and not name.startswith(("logging.handlers.", "logging.config.")):
+            return UNKNOWN                     # loggers, levels, formatters: messages only
+        if name in ("os.environ.update", "os.environ.setdefault", "os.putenv", "os.environ.pop", "os.unsetenv",
+                    "os.environ.clear"):
+            self.set_environ(name, args)
+            return UNKNOWN
+        return _NOT_MODELED
+
+    def _log_file(self, target: object, mode: object) -> None:
+        handle = self.open(target, mode if mode is not None else Str(Text.literal("a")))
+        if isinstance(handle, Handle):
+            handle.written.append(Str(Text.opaque(TextKind.ANY, "log messages")))
+
+    def open_flags(self, path: object, flags: object, name: str) -> object:
+        """os.open(path, flags): a read with O_RDONLY alone, a write with
+        O_WRONLY/O_RDWR (truncating with O_TRUNC, appending with O_APPEND);
+        what os.write sends through the descriptor is the content."""
+        if name == "io.FileIO":
+            return self.open(path, flags if isinstance(flags, Str) else Str(Text.literal("r")))
+        names = flags.names if isinstance(flags, Flags) else \
+            frozenset({flags.name.rsplit(".", 1)[-1]}) if isinstance(flags, Ref) else None
+        if names is None:
+            if isinstance(flags, Const) and flags.value == 0:
+                names = frozenset({"O_RDONLY"})
+            else:
+                # Flags not known: it reads, and may write what os.write sends.
+                text = path.text if isinstance(path, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
+                self.add(Action.READ, text)
+                handle = Handle(text, "r+", reach=Reach.POSSIBLE)
+                self.handles.append(handle)
+                return handle
+        if not names & _WRITE_FLAGS:
+            return self.open(path, Str(Text.literal("r")))
+        mode = "a" if "O_APPEND" in names else "w" if "O_TRUNC" in names else \
+            "x" if "O_EXCL" in names and "O_CREAT" in names else "r+"
+        if mode == "r+" and "O_RDWR" not in names:
+            # O_WRONLY without O_TRUNC: changes part of the file; nothing is read.
+            text = path.text if isinstance(path, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
+            handle = Handle(text, "r+", reach=self.reach)
+            self.handles.append(handle)
+            return handle
+        if "O_RDWR" in names and mode in ("a", "w"):
+            mode += "+"
+        return self.open(path, Str(Text.literal(mode)))
+
+    def link(self, source: object, destination: object, *, symbolic: bool) -> None:
+        if not isinstance(destination, (Str, PathV)):
+            self.unknown_target("a link at a computed path")
+            return
+        from ..core.paths import link_destination
+        link_text = self.path(destination.text)
+        if isinstance(source, (Str, PathV)):
+            pointed_text = link_destination(link_text, source.text, symbolic, "\\/" if self.windows else "/") \
+                if symbolic else self.path(source.text)
+            pointed = self.call.paths.resolve(pointed_text)
+        else:
+            pointed = None
+        if isinstance(pointed, FsPath):
+            self.effects.append(Effect(Action.CREATE, self.call.paths.target(link_text), created=FileKind.FILE,
+                                       link=pointed, reach=self.reach))
+        else:
+            # Points somewhere not known: anything written through it may land anywhere.
+            self.effects.append(Effect(Action.WRITE, self.call.paths.target(link_text),
+                                       Value.opaque(TextKind.ANY, "a link to a computed path"), reach=self.reach))
+
+    def set_environ(self, name: str, args: list) -> None:
+        """os.environ changes: what child processes then get."""
+        if name in ("os.environ.clear",):
+            self.report_api(name)
+            return
+        pairs: list[tuple[object, object]] = []
+        first = args[0] if args else None
+        if name == "os.environ.update":
+            if isinstance(first, Obj):
+                pairs = [(Str(Text.literal(k)), v) for k, v in first.entries]
+            else:
+                self.report_dynamic("os.environ.update with computed names")
+                return
+        elif name in ("os.environ.pop", "os.unsetenv"):
+            pairs = [(first, None)]
+        else:
+            pairs = [(first, args[1] if len(args) > 1 else Str(Text.literal("")))]
+        for key, value in pairs:
+            known = key.text.known if isinstance(key, Str) else None
+            if known is None:
+                self.report_dynamic(f"{name} with a computed name")
+                continue
+            if value is None:
+                self.environ.pop(known, None)
+            else:
+                self.environ[known] = self.text(value, f"${known}")
+
+    def modeled(self, name: str, args: list, keywords: dict) -> object:
         first = self.arg(args, keywords, 0, "path", "file", "src", "args", "cmd", "command", "name", "source")
         if name in ("subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output",
                     "subprocess.Popen"):
@@ -713,10 +1992,33 @@ class PythonAnalysis:
             return self.subprocess(Seq(tuple(args)), keywords, shell=Const(False))
         if name.startswith(("os.exec", "os.spawn", "os.posix_spawn")):
             return self.exec_family(name, args)
+        if name in ("timeit.timeit", "timeit.repeat", "timeit.Timer"):
+            # stmt and setup: Python code or callables. Code runs in timeit's own namespace, setup first:
+            # what setup imports or assigns, stmt uses (setup="import os").
+            setup, stmt = self.arg(args, keywords, 1, "setup"), first if args else keywords.get("stmt")
+            if isinstance(setup, (Str, Code)) and isinstance(stmt, (Str, Code)) and \
+                    setup.text.known is not None and stmt.text.known is not None:
+                self.python(setup.text.known + "\n" + stmt.text.known, "timed code", None)
+                return UNKNOWN
+            for value in (setup, stmt):
+                if value is None:
+                    continue
+                if isinstance(value, (Str, Code)) and value.text.known is not None:
+                    self.python(value.text.known, "timed code", None)
+                elif isinstance(value, (Str, Code)):
+                    self.unavailable("code it times (" + value.text.describe() + ")")
+                else:
+                    self.escape(name, value)
+            return UNKNOWN
+        if name in _TEMPFILE:
+            return self.tempfile(name, args, keywords)
         if name in ("exec", "eval", "builtins.exec", "builtins.eval"):
             source = first
             if isinstance(source, (Str, Code)) and source.text.known is not None:
-                self.python(source.text.known, "evaluated code")
+                # Without globals (exec(code)), the code runs with the caller's names and may add to them;
+                # with them (exec(code, {})), it starts from those, which are not followed: from none.
+                given = len(args) > 1 or "globals" in keywords or "locals" in keywords
+                self.python(source.text.known, "evaluated code", None if given else self.scope)
             else:
                 self.unavailable("code it evaluates (" + (self.text(source, "?").describe()
                                                          if isinstance(source, (Str, Code)) else "a computed value")
@@ -774,12 +2076,6 @@ class PythonAnalysis:
         if name in ("open", "io.open", "builtins.open", "codecs.open"):
             mode = self.arg(args, keywords, 1, "mode")
             return self.open(first, mode if mode is not None else Str(Text.literal("r")))
-        if name == "os.open":
-            if isinstance(first, (Str, PathV)):
-                self.add(Action.READ, first.text)
-                self.add(Action.WRITE, first.text, content=Value.opaque(TextKind.ANY, "data"),
-                         clobbers=False)
-            return UNKNOWN
         if name in ("os.remove", "os.unlink"):
             self.delete(first, recursive=False)
         elif name in ("os.rmdir", "os.removedirs"):
@@ -827,11 +2123,41 @@ class PythonAnalysis:
                 self.cwd = self.path(first.text) if self.reach is Reach.CERTAIN else None
             else:
                 self.cwd = None
+        elif name == "print" and isinstance(keywords.get("file"), Handle):
+            # print(..., file=f): the words, joined by sep and ended by end, are written to f.
+            sep, end = keywords.get("sep", Str(Text.literal(" "))), keywords.get("end", Str(Text.literal("\n")))
+            pieces: list = []
+            for index, arg in enumerate(args):
+                if index:
+                    pieces.append(sep)
+                pieces.append(arg)
+            pieces.append(end)
+            texts = [p.text if isinstance(p, Str) else Text.opaque(TextKind.ANY, "printed value") for p in pieces]
+            self.method(keywords["file"], "write", [Str(concat(texts, self.call.limits.value_bytes, "printed text"))], {})
         elif name in ("print", "len", "repr", "list", "tuple"):
             return Seq(tuple(args)) if name in ("list", "tuple") and args and isinstance(args[0], Seq) else UNKNOWN
+        else:
+            return _NOT_MODELED
         return UNKNOWN
 
     def method(self, owner: object, name: str, args: list, keywords: dict) -> object:
+        if isinstance(owner, (Inst, Super)):
+            instance = owner if isinstance(owner, Inst) else owner.instance
+            cls = owner.cls
+            function = instance.attrs.get(name) if isinstance(instance, Inst) and isinstance(owner, Inst) else None
+            if function is not None:
+                return self.call_value(function, args, keywords)
+            found = self._lookup(cls, name, after=cls if isinstance(owner, Super) else None)
+            if isinstance(found, Func):
+                owning = next((c for c in _classes(cls) if c.names.get(name) is found), cls)
+                return self.method_call(owning, instance, found, args, keywords)
+            return UNKNOWN
+        if isinstance(owner, Dyn):
+            if name == "get" and args:
+                return self.namespace_item(owner, args[0])
+            if name in ("update", "setdefault", "__setitem__", "pop", "clear"):
+                self.report_dynamic(f"{owner.what}.{name}, which changes names at run time")
+            return UNKNOWN
         if isinstance(owner, Reader):
             return self.content(owner.text) if name == "read" and not args else UNKNOWN
         if isinstance(owner, Handle):
@@ -866,8 +2192,10 @@ class PythonAnalysis:
                 return PathV(first.text) if isinstance(first, (Str, PathV)) else UNKNOWN
             elif name in ("chmod", "lchmod"):
                 self.add(Action.CHANGE_METADATA, owner.text, content=_mode(self.arg(args, keywords, 0, "mode")))
-            elif name in ("exists", "is_file", "is_dir", "stat", "lstat", "iterdir", "is_symlink", "owner"):
-                self.add(Action.LIST, owner.text)
+            elif name in ("exists", "is_file", "is_dir", "stat", "lstat", "iterdir", "is_symlink", "owner", "group",
+                          "readlink", "is_socket", "is_fifo", "is_block_device", "is_char_device", "is_junction",
+                          "walk"):
+                self.add(Action.LIST, owner.text, recursive=name == "walk")
             elif name in ("glob", "rglob"):
                 pattern = first.text if isinstance(first, Str) else Text.opaque(TextKind.ANY, "a pattern")
                 self.add(Action.SEARCH, self.join([owner.text, pattern]), recursive=name == "rglob")
@@ -878,6 +2206,14 @@ class PythonAnalysis:
                 return PathV(self.join([owner.text, *(self.text(a, "a path part") for a in args)]))
             elif name in ("resolve", "absolute", "expanduser"):
                 return owner
+            elif name in ("symlink_to", "hardlink_to"):
+                self.link(first, owner, symbolic=name == "symlink_to")
+            elif name == "link_to":
+                self.link(owner, first, symbolic=False)
+            elif name in ("with_name", "with_suffix", "with_stem", "relative_to"):
+                return PathV(Text.opaque(TextKind.ANY, "a computed path"))
+            elif name not in _PURE_PATH_METHODS:
+                self.report_api(f"pathlib.Path.{name}")
             return UNKNOWN
         if isinstance(owner, Str):
             if name == "format":
@@ -995,15 +2331,43 @@ class PythonAnalysis:
         for handle in self.handles:
             self.close(handle)
 
-    def python(self, source: str, what: str) -> None:
-        if self.depth >= _MAX_DEPTH:
+    def tempfile(self, name: str, args: list, keywords: dict) -> object:
+        """tempfile: a new file or folder named PREFIX + random + SUFFIX in
+        ``dir`` (by default $TMPDIR, else /tmp). NamedTemporaryFile and
+        TemporaryFile return a file opened for writing; TemporaryDirectory
+        removes only what it made."""
+        directory_index, suffix_index = _TEMPFILE[name]
+        directory = self.arg(args, keywords, directory_index, "dir")
+        if directory is None or (isinstance(directory, Const) and directory.value is None):
+            tmp = self.call.env.get("TMPDIR") if not self.windows else None
+            folder = tmp.single if tmp is not None and tmp.single is not None else \
+                Text.literal("/tmp") if not self.windows else Text.opaque(TextKind.ANY, "the temporary directory")
+        else:
+            folder = self.text(directory, "a directory")
+        suffix = self.arg(args, keywords, suffix_index, "suffix")
+        prefix = self.arg(args, keywords, suffix_index + 1, "prefix")
+        part = (self.text(prefix, "a prefix") if prefix is not None and not isinstance(prefix, Const) else
+                Text.literal("tmp")) + Text.opaque(TextKind.SAFE, "random characters") + \
+            (self.text(suffix, "a suffix") if suffix is not None and not isinstance(suffix, Const) else Text.literal(""))
+        path = self.join([folder, part])
+        if name in ("tempfile.mkdtemp", "tempfile.TemporaryDirectory"):
+            self.add(Action.CREATE, path, created=FileKind.DIRECTORY)
+            return Str(path)
+        if name == "tempfile.mkstemp":
+            self.add(Action.CREATE, path, created=FileKind.FILE)
+            return Seq((UNKNOWN, Str(path)))
+        return self.open(Str(path), Str(Text.literal("w+b")))
+
+    def python(self, source: str, what: str, scope: dict | None = None) -> None:
+        if self.depth >= self.call.limits.depth:
+            self.coverage.stopped = True
             self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.BUDGET_EXCEEDED,
                                                                      f"{self.origin}: {what}"), reach=self.reach))
             return
         inner = PythonAnalysis(self.call, origin=self.origin, depth=self.depth + 1)
         inner.cwd = self.cwd
         inner.possible = 1 if self.reach is Reach.POSSIBLE else 0
-        if not inner.run(source):
+        if not inner.run(source, scope):
             return
         self.effects.extend(inner.effects)
         self.runs.extend(inner.runs)
@@ -1048,7 +2412,7 @@ class PythonAnalysis:
             if code is None or code.known is None:
                 self.unresolved(f"the shell command {code.describe() if code is not None else '(computed)'}")
                 return UNKNOWN
-            self.runs.append(self.shell_run(code.known, folder, stdin_value, certain))
+            self.add_run(self.shell_run(code.known, folder, stdin_value, certain))
             return UNKNOWN
         words = [command] if isinstance(command, (Str, PathV)) else list(command.items) \
             if isinstance(command, Seq) else None
@@ -1058,7 +2422,7 @@ class PythonAnalysis:
             return UNKNOWN
         if self.windows and len(words) == 1 and isinstance(words[0], Str) and words[0].text.known is not None:
             # A Windows command line: the program parses it itself, like cmd would.
-            self.runs.append(self.shell_run(words[0].text.known, folder, stdin_value, certain))
+            self.add_run(self.shell_run(words[0].text.known, folder, stdin_value, certain))
             return UNKNOWN
         args = [Arg(w.text) if isinstance(w, (Str, PathV)) else Arg(Text.opaque(TextKind.ANY, "an argument"))
                 for w in words]
@@ -1072,11 +2436,19 @@ class PythonAnalysis:
             return UNKNOWN
         if self.windows:
             line = " ".join(_quote_windows(a.known) if a.known is not None else "%UNKNOWN%" for a in args)
-            self.runs.append(self.shell_run(line, folder, stdin_value, certain))
+            self.add_run(self.shell_run(line, folder, stdin_value, certain))
             return UNKNOWN
         run = argv_run(tuple(args), stdin=stdin_value, directory=folder)
-        self.runs.append(CodeRun(run.code, run.stdin, certain, run.language, run.positional, run.env))
+        self.add_run(CodeRun(run.code, run.stdin, certain, run.language, run.positional, run.env))
         return UNKNOWN
+
+    def add_run(self, run: CodeRun) -> None:
+        """A child process: it gets the variables the code set in os.environ."""
+        if self.environ:
+            given = dict(run.env)
+            env = tuple((k, Value.of(v)) for k, v in self.environ.items() if k not in given) + run.env
+            run = dataclasses.replace(run, env=env)
+        self.runs.append(run)
 
     def shell_run(self, code: str, folder: Text | None, stdin: Value | None, certain: bool) -> CodeRun:
         if folder is None:
@@ -1106,6 +2478,101 @@ class PythonAnalysis:
             self.unresolved("a program's arguments built at run time")
             return UNKNOWN
         return self.subprocess(Seq((program, *words)), {}, shell=Const(False))
+
+
+_PURE_PATH_METHODS = frozenset({"as_posix", "as_uri", "is_absolute", "is_relative_to", "match", "full_match",
+                                "is_reserved", "parts", "joinpath", "with_segments", "__str__", "__fspath__",
+                                "is_mount", "samefile", "exists", "is_file", "is_dir", "is_symlink"})
+
+
+def _classes(cls: Cls) -> list[Cls]:
+    out: list[Cls] = []
+
+    def walk(c: Cls) -> None:
+        if c not in out and len(out) < 32:
+            out.append(c)
+            for base in c.bases:
+                walk(base)
+    walk(cls)
+    return out
+
+
+def _matches(value: object, expected: object) -> bool | None:
+    """Whether an argument equals a policy's ``when``; None: not known."""
+    if isinstance(value, Const):
+        return value.value == expected and type(value.value) is type(expected) or (
+            isinstance(expected, (int, float)) and not isinstance(expected, bool) and value.value == expected)
+    if isinstance(value, Str) and value.text.known is not None:
+        return value.text.known == expected if isinstance(expected, str) else False
+    return None
+
+
+def _arity(value: object) -> int:
+    """How many positional arguments a call of ``value`` takes (no defaults)."""
+    function = value
+    skip = 0
+    if isinstance(value, Bound) and isinstance(value.owner, Inst):
+        member = value.owner.attrs.get(value.name)
+        function, skip = (member, 0) if member is not None else (None, 1)
+        if function is None:
+            cls = value.owner.cls
+            function = next((c.names[value.name] for c in (cls, *cls.bases) if value.name in c.names), None)
+    elif isinstance(value, Cls):
+        function, skip = value.names.get("__init__"), 1
+    elif isinstance(value, Inst):
+        function, skip = value.cls.names.get("__call__"), 1
+    if not isinstance(function, Func):
+        return 0
+    parameters = getattr(function.node, "args", None)
+    if not isinstance(parameters, ast.arguments):
+        return 4                       # JavaScript: extra arguments are ignored
+    positional = parameters.posonlyargs + parameters.args
+    return max(len(positional) - len(parameters.defaults) - skip, 0)
+
+
+def _callee(function: object) -> str:
+    if isinstance(function, Ref):
+        return function.name
+    if isinstance(function, Bound):
+        return f"a method ({function.name})"
+    return "a function the analysis does not follow"
+
+
+def _follows_arguments(function: object) -> bool:
+    """Whether the analysis follows what a call does with its arguments: a
+    function defined here, one modeled to call what it is given, or one that
+    never calls what it is given."""
+    if isinstance(function, (Func, Cls, Partial, Super)):
+        return True
+    if isinstance(function, Bound):
+        return isinstance(function.owner, (Inst, Super, Str, Handle, Reader))
+    if isinstance(function, Inst):
+        return True
+    if isinstance(function, Ref):
+        return True                    # library() judges it: modeled, or its arguments escape
+    return False
+
+
+_CALLBACK_KEYWORDS = frozenset({"preexec_fn", "onerror", "onexc", "copy_function", "ignore", "object_hook",
+                                "default", "key", "target", "callback", "filter"})
+_DATA_NAMES = frozenset({"os.environ", "os.environb", "os.sep", "os.altsep", "os.extsep", "os.linesep",
+                         "os.pathsep", "os.curdir", "os.pardir", "os.devnull", "os.name", "sys.argv", "sys.path",
+                         "sys.platform", "sys.version", "sys.version_info", "sys.maxsize", "sys.byteorder",
+                         "sys.stdin", "sys.stdout", "sys.stderr", "sys.modules", "sys.flags", "sys.prefix",
+                         "sys.executable", "sys.implementation", "sys.float_info"})
+
+
+def _is_data(name: str) -> bool:
+    """A constant or a data object, not a function: os.O_RDONLY, subprocess.PIPE,
+    signal.SIGTERM, sys.argv."""
+    last = name.rsplit(".", 1)[-1]
+    return name in _DATA_NAMES or (last.isupper() and len(last) > 1) or name.startswith(
+        ("sys.stdout.", "sys.stderr.", "sys.stdin.", "os.environ."))
+
+
+_HIGHER_ORDER = frozenset({"map", "filter", "sorted", "min", "max", "functools.reduce", "functools.partial",
+                           "threading.Thread", "multiprocessing.Process", "threading.Timer", "asyncio.to_thread",
+                           "atexit.register", "signal.signal", "getattr", "setattr", "delattr", "vars"})
 
 
 def read_source(call: Invocation, target: object) -> str | None:
@@ -1149,3 +2616,37 @@ def _mode(value: object) -> Value | None:
     if isinstance(value, Str) and value.text.known is not None:
         return Value.literal(value.text.known)
     return None
+
+
+def _relevant_node(node: ast.AST) -> bool:
+    """What the analysis must process: statements and expressions (not
+    operators, contexts, or the containers between them)."""
+    return isinstance(node, (ast.stmt, ast.expr))
+
+
+def _larger_than(tree: ast.AST, nodes: int) -> bool:
+    """Whether ``tree`` has more than ``nodes`` nodes (Load and Store marks not counted)."""
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.expr_context):
+            count += 1
+            if count > nodes:
+                return True
+    return False
+
+
+def _own_statements(body: list[ast.stmt]) -> list[ast.stmt]:
+    """A function's statements, nested blocks included, without the
+    functions and classes it defines (their global statements are theirs)."""
+    found, stack = [], list(body)
+    while stack:
+        statement = stack.pop()
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        found.append(statement)
+        for child in ast.iter_child_nodes(statement):
+            if isinstance(child, ast.stmt):
+                stack.append(child)
+            elif isinstance(child, ast.excepthandler) or type(child).__name__ == "match_case":
+                stack.extend(c for c in ast.iter_child_nodes(child) if isinstance(c, ast.stmt))
+    return found

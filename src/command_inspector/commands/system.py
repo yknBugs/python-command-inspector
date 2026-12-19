@@ -160,6 +160,15 @@ class Umount:
 _DD_KEYS = {"if", "of", "bs", "ibs", "obs", "cbs", "count", "skip", "seek", "iseek", "oseek", "conv", "iflag",
             "oflag", "status"}
 # Operands that change which bytes are copied or how: the content is then not known.
+# The symbols conv=, iflag= and oflag= take in GNU or BSD dd; another fails before anything is copied.
+_DD_SYMBOLS = {
+    "conv": frozenset("ascii ebcdic ibm block unblock lcase ucase sparse swab sync excl nocreat notrunc noerror "
+                      "fdatasync fsync oldascii oldebcdic oldibm osync pareven parnone parodd parset".split()),
+    "iflag": frozenset("append direct directory dsync sync fullblock nonblock noatime nocache noctty nofollow "
+                       "count_bytes skip_bytes seek_bytes binary text fsync".split()),
+    "oflag": frozenset("append direct directory dsync sync fullblock nonblock noatime nocache noctty nofollow "
+                       "count_bytes skip_bytes seek_bytes binary text fsync".split()),
+}
 _DD_SHAPING = {"cbs", "count", "skip", "iseek", "conv"}
 
 
@@ -175,7 +184,9 @@ def _operand(arg: Arg) -> tuple[str, Text] | None:
 class Dd:
     """coreutils ``dd [OPERAND]...``: copy ``if=`` (standard input by
     default) to ``of=`` (standard output by default). ``of=`` is truncated
-    unless ``conv=notrunc``; ``oflag=append`` adds to its end."""
+    unless ``conv=notrunc``; ``oflag=append`` adds to its end; ``conv=excl``
+    fails on an existing file. A conversion or flag no dd knows
+    (``oflag=excl``) fails before anything is copied."""
     names = frozenset({"dd"})
 
     def run(self, call: Invocation) -> CommandResult:
@@ -187,6 +198,12 @@ class Dd:
             if operand is None or operand[0] not in _DD_KEYS:
                 return unmodeled_options(call, [arg.describe()])
             given[operand[0]] = operand[1]
+        for key, symbols in _DD_SYMBOLS.items():
+            known = given[key].known if key in given else None
+            for symbol in (known.split(",") if known else ()):
+                if symbol not in symbols:
+                    what = {"conv": "conversion", "iflag": "input flag", "oflag": "output flag"}[key]
+                    return broken(call, f"dd: invalid {what}: '{symbol}'")
         result = CommandResult()
         status = Status.SUCCESS
         if "if" in given:
@@ -202,8 +219,11 @@ class Dd:
             in_place = "notrunc" in conv.split(",") or "seek" in given or "oseek" in given
             if in_place and not append:
                 content = Value.opaque(TextKind.ANY, "bytes dd wrote into the file")
+            # conv=notrunc: dd changes the bytes it writes and the rest stays; without it the file is
+            # truncated first (at seek=, losing what follows).
+            # conv=excl: dd fails on an existing file, so it never replaces one.
             result.effects.append(Effect(Action.APPEND if append else Action.WRITE, call.paths.target(given["of"]),
-                                         content))
+                                         content, clobbers=not {"notrunc", "excl"} & set(conv.split(","))))
         else:
             result.stdout = content
         if (given.get("status") or Text(())).known != "none":

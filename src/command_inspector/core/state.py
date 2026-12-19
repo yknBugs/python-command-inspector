@@ -11,8 +11,12 @@ before the command runs. After ``echo hi > f``, a later ``cat f`` must see
 """
 from __future__ import annotations
 
+import itertools
+import operator
+
 import fnmatch
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -43,6 +47,15 @@ class ShellOption(Enum):
     NOUNSET = "nounset"       # set -u
     NOGLOB = "noglob"         # set -f
     NOCLOBBER = "noclobber"   # set -C: ">" refuses an existing file, ">|" does not
+    DOTGLOB = "dotglob"       # shopt -s dotglob: * matches names starting with a dot
+    NULLGLOB = "nullglob"     # a pattern that matches nothing is removed
+    FAILGLOB = "failglob"     # a pattern that matches nothing is an error: the command does not run
+    NOCASEGLOB = "nocaseglob" # patterns match without regard to case
+    GLOBSTAR = "globstar"     # ** matches any number of folders
+
+
+#: Options on along any path are on after the paths join: the glob may match more.
+_UNION_OPTIONS = frozenset({ShellOption.DOTGLOB, ShellOption.NOCASEGLOB, ShellOption.GLOBSTAR})
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,12 +139,21 @@ class Overlay:
         if key is not None and key in self.facts:
             return self.facts[key]
         if key is not None:
-            # Recorded paths are known, so only the path's own ancestors can hold it.
-            ancestor = path
-            while ancestor.parts:
-                ancestor = ancestor.parent
-                fact = self.facts.get(ancestor.key())  # type: ignore[arg-type]
-                if fact is not None and fact.subtree:
+            # Recorded paths are known, so only the path's own ancestors can hold it;
+            # their keys are the starts of this key, up to a separator (and the root).
+            # A deep path has more ancestors than there are facts: then look at each fact.
+            separator = path.style.separator
+            if not path.parts:
+                ancestors: Iterable[tuple[str, FileFact]] = ()
+            elif len(self.facts) < len(path.parts):
+                ancestors = ((k, f) for k, f in self.facts.items() if len(k) < len(key) and key.startswith(k)
+                             and (k.endswith(separator) or key[len(k)] == separator))
+            else:
+                root = len(path.style.fold(path.root))
+                ends = [root, *(i for i in range(root, len(key)) if key[i] == separator)]
+                ancestors = ((key[:end], self.facts[key[:end]]) for end in ends if key[:end] in self.facts)
+            for _, fact in ancestors:
+                if fact.subtree:
                     return FileFact(FileKind.MISSING) if fact.kind is FileKind.MISSING else CHANGED
         else:
             for ancestor_key, fact in self.facts.items():
@@ -206,6 +228,53 @@ def _component_may_match(name: Text, pattern: Text, path: FsPath) -> bool:
     return fnmatch.fnmatchcase(path.style.fold(known), path.style.fold(expression))
 
 
+@dataclass(frozen=True, slots=True)
+class Aliases:
+    """Bash aliases (bash/aliases.py). An alias is a word the parser replaces,
+    so it applies to the lines read after the one that defined it:
+    ``defined`` holds what ``alias``/``unalias`` set so far, ``active`` what
+    the parser uses (``defined`` as it was when the current line was read).
+    Each maps a name to (value, certain); not certain: it may not exist.
+    ``enabled``: expand_aliases (set in sh, --posix and -i); None: on some
+    paths only."""
+    defined: Mapping[str, tuple[Value, bool]] = field(default_factory=dict)
+    active: Mapping[str, tuple[Value, bool]] = field(default_factory=dict)
+    enabled: bool | None = False
+    active_enabled: bool | None = False
+
+    def committed(self) -> Aliases:
+        """A new line is read: the definitions so far apply to it."""
+        if self.active is self.defined and self.active_enabled == self.enabled:
+            return self
+        return Aliases(self.defined, self.defined, self.enabled, self.enabled)
+
+    def join(self, other: Aliases, limits: Limits) -> Aliases:
+        if self == other:
+            return self
+        return Aliases(_join_aliases(self.defined, other.defined, limits),
+                       _join_aliases(self.active, other.active, limits),
+                       self.enabled if self.enabled == other.enabled else None,
+                       self.active_enabled if self.active_enabled == other.active_enabled else None)
+
+
+def _join_aliases(a: Mapping[str, tuple[Value, bool]], b: Mapping[str, tuple[Value, bool]],
+                  limits: Limits) -> Mapping[str, tuple[Value, bool]]:
+    if a is b:
+        return a
+    joined: dict[str, tuple[Value, bool]] = {}
+    for name in a.keys() | b.keys():
+        left, right = a.get(name), b.get(name)
+        if left is None or right is None:
+            value, _ = left or right       # type: ignore[misc]
+            joined[name] = (value, False)
+        else:
+            joined[name] = (left[0].join(right[0], limits), left[1] and right[1])
+    return joined
+
+
+NO_ALIASES = Aliases()
+
+
 #: The key in State.functions of the names ``export -f`` exported (no
 #: command name holds a NUL).
 EXPORTED_FUNCTIONS = "\x00exported"
@@ -217,6 +286,9 @@ class State:
     vars: Mapping[str, Var] = field(default_factory=dict)
     functions: Mapping[str, Any] = field(default_factory=dict)
     options: frozenset[ShellOption] = frozenset()
+    aliases: Aliases = NO_ALIASES
+    # hash -p PATH NAME: NAME runs PATH (value, certain), as Aliases.defined.
+    hashed: Mapping[str, tuple[Value, bool]] = field(default_factory=dict)
     status: Status = Status.SUCCESS
     positional: tuple[Value, ...] = ()
     buffers: Mapping[int, Value] = field(default_factory=dict)
@@ -224,19 +296,66 @@ class State:
     reach: Reach = Reach.CERTAIN
     dirstack: tuple[Value, ...] | None = ()        # pushd/popd; None when unknown
     consumed: Mapping[int, int | None] = field(default_factory=dict)  # stdin lines read, per source
+    # The shell's own descriptors changed by "exec >file" (shell/runtime.py ShellStream): later commands write there.
+    streams: tuple[Any, ...] = ()
+    # Links the command made: the key of the link's path -> the FsPath it points to (Context.resolve follows them).
+    links: Mapping[str, Any] = field(default_factory=dict)
+    # Limits.variables: past this many names, the variable accessed least recently is no
+    # longer tracked (never a readonly one). ``untracked`` holds the tags of the values
+    # such variables held (None: none so far); ``recency`` orders names by last access.
+    variable_limit: int = 1024
+    untracked: frozenset[Tag] | None = None
+    recency: Recency | None = field(default=None, compare=False)
+    # What a value may hold (Context.taint: a secret read earlier in its known text): an
+    # untracked variable keeps that, as its text is gone.
+    taint: Any = field(default=None, compare=False)
 
     # Variables ------------------------------------------------------------
     def var(self, name: str) -> Var | None:
-        return self.vars.get(name)
+        found = self.vars.get(name)
+        if found is not None and self.recency is not None:
+            self.recency.touch(name)
+        if found is None and self.untracked is not None:
+            # The name may be one no longer tracked: any text, holding what those values held.
+            return Var(Value.opaque(TextKind.ANY, "$" + name, tags=self.untracked), is_set=None)
+        return found
+
+    def _with_var(self, name: str, var: Var) -> State:
+        if self.recency is not None:
+            self.recency.touch(name)
+        if name in self.vars or len(self.vars) < self.variable_limit:
+            return replace(self, vars={**self.vars, name: var})
+        variables = {**self.vars, name: var}
+        dropped = _evict(variables, len(variables) - self.variable_limit, self.recency, keep=name)
+        if len(variables) > self.variable_limit:
+            # Every other variable is read-only and stays: the new one is not
+            # tracked either (it may hold anything), so the table stays within
+            # the limit and each assignment costs no more than the limit.
+            variables.pop(name)
+            dropped.append(var)
+            if self.recency is not None:
+                self.recency.order.pop(name, None)
+        return replace(self, vars=variables, untracked=_untracked(self, dropped))
 
     def assign(self, name: str, value: Value, *, exported: bool | None = None, readonly: bool | None = None,
-               elements: tuple[Value, ...] | None = None) -> State:
+               elements: tuple[Value, ...] | None = None, force: bool = False) -> State:
+        """``force``: the caller has already applied its shell's rules
+        (PowerShell's Set-Variable -Force overrides ReadOnly)."""
         old = self.vars.get(name)
+        if force:
+            pass
+        elif old is not None and old.readonly:
+            # Bash refuses to change a read-only variable however it is assigned (read, printf -v,
+            # mapfile, getopts, for, ${X:=v}, arithmetic): it keeps its value.
+            return self
+        elif old is not None and old.readonly is None:
+            # Read-only on some paths: either value may follow.
+            value, elements = old.value.join(value, Limits()), None
         var = Var(value,
                   exported if exported is not None else (old.exported if old else False),
                   readonly if readonly is not None else (old.readonly if old else False),
                   True, elements)
-        return replace(self, vars={**self.vars, name: var})
+        return self._with_var(name, var)
 
     def narrow(self, name: str, text: Text) -> State:
         """The same state on the run where variable ``name`` held ``text``
@@ -245,7 +364,13 @@ class State:
         old = self.vars.get(name) or unknown_var(name)
         if old.value.single == text:
             return self
-        return replace(self, vars={**self.vars, name: replace(old, value=Value.of(text), elements=None)})
+        return self._with_var(name, replace(old, value=Value.of(text), elements=None))
+
+    def maybe_readonly(self, name: str) -> State:
+        """Variable ``name`` became read-only on some paths only (an option
+        that is not known): a later assignment may or may not change it."""
+        old = self.vars.get(name)
+        return self if old is None or old.readonly is True else self._with_var(name, replace(old, readonly=None))
 
     def set_attributes(self, name: str, *, exported: bool | None = None, readonly: bool | None = None) -> State:
         old = self.vars.get(name)
@@ -254,10 +379,10 @@ class State:
             old = Var(Value.opaque(TextKind.ANY, "$" + name), is_set=None)
         var = replace(old, exported=old.exported if exported is None else exported,
                       readonly=old.readonly if readonly is None else readonly)
-        return replace(self, vars={**self.vars, name: var})
+        return self._with_var(name, var)
 
     def unset(self, name: str) -> State:
-        return replace(self, vars={**self.vars, name: Var(EMPTY_VALUE, is_set=False)})
+        return self._with_var(name, Var(EMPTY_VALUE, is_set=False))
 
     def environment(self) -> dict[str, Value]:
         """Exported variables, as a child process would inherit them."""
@@ -273,6 +398,69 @@ class State:
 
     def possible(self) -> State:
         return replace(self, reach=Reach.POSSIBLE)
+
+
+class Recency:
+    """Variable names by last access, oldest first. One per analysis, shared
+    by its states: which variable to stop tracking is a choice of precision,
+    any choice is sound."""
+
+    def __init__(self, initial: Iterable[str] = ()) -> None:
+        self.order: OrderedDict[str, None] = OrderedDict()
+        self.initial = tuple(initial)      # the starting variables: the only names never accessed
+
+    def touch(self, name: str) -> None:
+        self.order[name] = None
+        self.order.move_to_end(name)
+
+
+_READONLY = operator.attrgetter("readonly")
+
+
+def _evict(variables: dict[str, Var], count: int, recency: Recency | None, keep: str | None = None) -> list[Var]:
+    """Remove ``count`` variables accessed least recently, never a readonly
+    one nor ``keep``; return them."""
+    seen = recency.order if recency is not None else {}
+    initial = recency.initial if recency is not None else tuple(variables)
+    # The usual case: among the oldest few candidates, in the order below, enough may go.
+    # (Starting names already gone are skipped at C speed: they stay in ``initial``.)
+    order = filter(variables.__contains__, itertools.chain(itertools.filterfalse(seen.__contains__, initial), seen))
+    quick = [n for n in itertools.islice(order, 16) if n != keep and variables[n].readonly is False][:count]
+    if len(quick) == count:
+        for name in quick:
+            if recency is not None:
+                recency.order.pop(name, None)
+        return [variables.pop(name) for name in quick]
+    mutable_count = list(map(_READONLY, variables.values())).count(False)
+    if keep in variables and variables[keep].readonly is False:
+        mutable_count -= 1
+    if mutable_count == 0:
+        return []                                      # all read-only: nothing may go
+    # The names that may go, found at C speed: read-only ones never go, and
+    # passing over them name by name would cost the table for every new name.
+    flags = map(operator.is_, map(_READONLY, variables.values()), itertools.repeat(False))
+    mutable = set(itertools.compress(list(variables), flags))
+    mutable.discard(keep)
+    evictable = mutable.__contains__
+    # Names never accessed (the starting environment) first, then by last access (oldest first).
+    victims = list(itertools.islice(filter(evictable, itertools.filterfalse(seen.__contains__, initial)), count))
+    if len(victims) < count:
+        victims += itertools.islice(filter(evictable, seen), count - len(victims))
+    if len(victims) < count:                           # a child's own starting variables
+        chosen = set(victims)
+        victims += [n for n in variables if n not in seen and n not in chosen and evictable(n)][:count - len(victims)]
+    for name in victims:
+        if recency is not None:
+            recency.order.pop(name, None)
+    return [variables.pop(name) for name in victims]
+
+
+def _untracked(state: State, dropped: list[Var]) -> frozenset[Tag] | None:
+    if not dropped:
+        return state.untracked
+    values = [value for var in dropped for value in (var.value, *(var.elements or ()))]
+    return (state.untracked or frozenset()).union(
+        *(state.taint(v) if state.taint is not None else v.tags for v in values))
 
 
 def unknown_var(name: str, *, environment: bool = True) -> Var:
@@ -325,19 +513,95 @@ def join_states(a: State | None, b: State | None, limits: Limits) -> State | Non
         dirstack = tuple(x.join(y, limits) for x, y in zip(a.dirstack, b.dirstack))
     consumed = {key: a.consumed.get(key, 0) if a.consumed.get(key, 0) == b.consumed.get(key, 0) else None
                 for key in a.consumed.keys() | b.consumed.keys()}
-    return State(cwd=a.cwd.join(b.cwd, limits), vars=vars, functions=functions,
-                 options=a.options & b.options, status=a.status.join(b.status), positional=positional,
+    untracked = None if a.untracked is None and b.untracked is None else \
+        (a.untracked or frozenset()) | (b.untracked or frozenset())
+    if len(vars) > a.variable_limit:
+        # Each path tracked its own names: the ones accessed least recently are dropped.
+        dropped = _evict(vars, len(vars) - a.variable_limit, a.recency)
+        untracked = _untracked(replace(a, untracked=untracked), dropped)
+    return State(cwd=a.cwd.join(b.cwd, limits), vars=vars, functions=functions, variable_limit=a.variable_limit,
+                 untracked=untracked, taint=a.taint, recency=a.recency,
+                 options=(a.options & b.options) | ((a.options | b.options) & _UNION_OPTIONS),
+                 aliases=a.aliases.join(b.aliases, limits), hashed=_join_aliases(a.hashed, b.hashed, limits), status=a.status.join(b.status), positional=positional,
                  buffers=buffers, files=a.files.join(b.files, limits), reach=reach,
-                 dirstack=dirstack, consumed=consumed)
+                 dirstack=dirstack, consumed=consumed, streams=_join_streams(a.streams, b.streams),
+                 links={**a.links, **b.links})        # a link made on one path only may be followed
+
+
+def _join_streams(a: tuple[Any, ...], b: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Descriptors "exec >file" changed on one path only stay changed, as
+    possible: what is written through them possibly reaches the file."""
+    if a == b:
+        return a
+    kept = [s for s in a if s in b]
+    for stream in (*a, *b):
+        if stream not in kept and not any(k.fd == stream.fd for k in kept):
+            kept.append(replace(stream, possible=True))
+    return tuple(kept)
+
+
+def through_links(path: FsPath, state: State | Mapping[str, Any]) -> FsPath:
+    """``path`` with each link the command made above it replaced by what
+    it points to (``l\\System32`` under the junction ``l`` to ``C:\\Windows``
+    is ``C:\\Windows\\System32``). A link to a link is followed too, a few
+    times: a loop stops."""
+    links = state.links if isinstance(state, State) else state
+    if not links:
+        return path
+    for _ in range(8):
+        found = _deepest_link(path, links)
+        if found is None:
+            return path
+        size, target = found
+        path = FsPath(target.style, target.root, target.parts + path.parts[size:])
+    return path
+
+
+def _deepest_link(path: FsPath, links: Mapping[str, Any]) -> tuple[int, FsPath] | None:
+    """The deepest folder above ``path`` that is a link, as (its number of
+    parts, its target). The path's known start is joined once and each link
+    tested against it: linear in the path, not quadratic."""
+    names: list[str] = []
+    for part in path.parts[:-1]:
+        if part.known is None:
+            break
+        names.append(part.known)
+    if not names:
+        return None
+    sep = path.style.separator
+    root = path.style.fold(path.root)
+    known = path.style.fold(path.root + sep.join(names))
+    best: tuple[int, FsPath] | None = None
+    for key, target in links.items():
+        if not isinstance(target, FsPath) or len(key) <= len(root) or not known.startswith(key):
+            continue
+        if len(known) > len(key) and known[len(key)] != sep:
+            continue                    # /w/ab is not below the link /w/a
+        size = key[len(root):].count(sep) + 1
+        if size <= len(names) and (best is None or size > best[0]):
+            best = (size, target)
+    return best
 
 
 class FsView:
     """Evidence seen through the changes earlier commands made."""
 
-    def __init__(self, evidence: Evidence, overlay: Overlay):
-        self.evidence, self.overlay = evidence, overlay
+    def __init__(self, evidence: Evidence, overlay: Overlay, links: Mapping[str, Any] | None = None):
+        self.evidence, self.overlay, self.links = evidence, overlay, links or {}
+
+    def _followed(self, path: FsPath) -> FsPath:
+        """A link the command made is followed, as stat and open follow a symbolic link."""
+        for _ in range(8):
+            target = self.links.get(path.key() or "")
+            if not isinstance(target, FsPath):
+                return path
+            path = through_links(target, self.links)
+        return path
 
     def stat(self, path: FsPath) -> Stat | Unavailable:
+        if not isinstance(path, FsPath):
+            return Unavailable.UNRESOLVED_PATH      # a path with unknown parts ($FILE) names no one file
+        path = self._followed(path) if self.links else path
         fact = self.overlay.lookup(path)
         if fact is not None:
             if fact.kind is None:
@@ -350,6 +614,9 @@ class FsView:
         return self.evidence.stat(path)
 
     def read(self, path: FsPath) -> Value | Unavailable:
+        if not isinstance(path, FsPath):
+            return Unavailable.UNRESOLVED_PATH
+        path = self._followed(path) if self.links else path
         fact = self.overlay.lookup(path)
         if fact is not None:
             if fact.kind is FileKind.FILE and fact.content is not None:
@@ -361,6 +628,9 @@ class FsView:
     def list(self, directory: FsPath) -> tuple[str, ...] | Unavailable:
         """The directory's entries: the evidence listing updated with the
         overlay's exact changes to direct children."""
+        if not isinstance(directory, FsPath):
+            return Unavailable.UNRESOLVED_PATH
+        directory = self._followed(directory) if self.links else directory
         overlay = self.overlay
         if overlay.unknown or overlay.lookup(directory) is not None:
             return Unavailable.CHANGED

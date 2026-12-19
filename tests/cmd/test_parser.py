@@ -145,7 +145,8 @@ def test_ctrl_z_and_carriage_returns():
 
 @pytest.mark.parametrize("source", [
     "& echo", "echo a &&", "x | | y", "(echo a", "if a==b", "if a", "for %%i in (a) do x",
-    "for %i in a do x", "for %i in (a) x", "echo >", "echo 2>&",
+    "for %i in a do x", "for %i in (a) x", "echo >", "echo 2>&", "if exist", "if defined", "if errorlevel",
+    "if not exist",
 ])
 def test_syntax_errors(source):
     assert any(line.errors for line in lines(source))
@@ -274,3 +275,11 @@ def test_bare_if_and_for_fail_and_their_help_is_quiet(source, expected):
     from command_inspector import Analyzer
     report = Analyzer().analyze_report(source, "C:\\w", shell="cmd")
     assert sorted({f.rule for f in report.findings}) == expected
+
+
+@pytest.mark.parametrize("source", ["^\n", "^\n\n", "^\n\nx", "a^\n\n", "^\n ", "^\n\n\n", "\n^\n\n", "echo ^\n\n",
+                                    '"^\n\n"', '^\n\n"'],
+                         ids=["one", "two", "then-word", "after-word", "space", "three", "after-blank", "echo",
+                              "quoted", "quote-after"])
+def test_a_caret_before_empty_lines_ends_the_source(source):
+    lines(source)

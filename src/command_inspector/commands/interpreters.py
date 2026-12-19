@@ -111,6 +111,7 @@ class Python:
         if mode == "module":
             return self.module(call, operand, rest)
         effects: list[Effect] = []
+        script: Text | None = None
         if mode == "code":
             source, origin = operand.known, f"{call.name} -c"
             if source is None:
@@ -133,9 +134,11 @@ class Python:
             if source is None:
                 effects.append(_unavailable(call, f"the script {operand.describe()}", possible=True))
                 return _output(call, effects)
+            # __file__ of the main script is its absolute path.
+            script = path.as_text() if isinstance(path, FsPath) else operand.text
         if origin == f"{call.name} -c":
             effects += _written_secret(call, source)
-        result = python_code(call, source, origin)
+        result = python_code(call, source, origin, script)
         result.effects[:0] = effects
         return result
 
@@ -161,10 +164,111 @@ class Python:
                 effects.append(Effect(Action.WRITE, call.paths.target(files[1].text),
                                       Value.opaque(TextKind.ANY, "formatted JSON")))
             return _output(call, effects)
-        if name in ("py_compile", "compileall", "ensurepip", "site", "this", "timeit", "platform", "sysconfig"):
+        if name == "timeit":
+            return _timeit(call, rest)
+        if name in ("py_compile", "compileall"):
+            return _compile(call, name, rest)
+        if name in ("ensurepip", "site", "this", "platform", "sysconfig"):
             return _output(call, [])
         shown = operand.describe()
         return _output(call, [_unavailable(call, f"the module {shown}")])
+
+
+_TIMEIT_VALUED = {"-n": "number", "-r": "repeat", "-s": "setup", "-u": "unit"}
+_TIMEIT_LONG = {"--number", "--repeat", "--setup", "--unit"}
+_COMPILEALL_VALUED = {"-r", "-d", "-s", "-p", "-x", "-i", "-j", "-o", "-e", "--invalidation-mode"}
+
+
+def _timeit(call: Invocation, rest: list[Arg]) -> CommandResult:
+    """``python -m timeit [-s SETUP] STATEMENT...``: the setup and the
+    statements run as Python code."""
+    setup: list[Arg] = []
+    statements: list[Arg] = []
+    index = 0
+    while index < len(rest):
+        word = rest[index].known
+        if statements or word is None or not word.startswith("-") or word == "-":
+            statements.append(rest[index])
+        elif word == "--":
+            statements.extend(rest[index + 1:])
+            break
+        elif word in _TIMEIT_VALUED or word in _TIMEIT_LONG:
+            if index + 1 < len(rest):
+                (setup if word in ("-s", "--setup") else []).append(rest[index + 1])
+            index += 1
+        elif "=" in word and word.split("=", 1)[0] in _TIMEIT_LONG:
+            if word.startswith("--setup="):
+                setup.append(Arg(Text.literal(word.split("=", 1)[1])))
+        elif len(word) > 2 and word[:2] in _TIMEIT_VALUED and not word.startswith("--"):
+            if word.startswith("-s"):
+                setup.append(Arg(Text.literal(word[2:])))
+        index += 1
+    parts = setup + statements
+    if any(a.known is None or a.spread for a in parts):
+        return _output(call, [_unavailable(call, "the code given to timeit")])
+    source = "\n".join(a.known for a in parts if a.known is not None) or "pass"
+    return python_code(call, source, f"{call.name} -m timeit")
+
+
+def _compile(call: Invocation, name: str, rest: list[Arg]) -> CommandResult:
+    """``python -m py_compile FILE...`` and ``python -m compileall PATH...``:
+    the sources are read and their bytecode written to ``__pycache__`` next
+    to them (``-b``: next to each source); a folder is compiled with all
+    below it. No path (compileall: the folders of sys.path; a
+    ``-`` or ``-i LIST``: names read from input) writes where is not known."""
+    operands: list[Arg] = []
+    effects: list[Effect] = []
+    legacy = False
+    lists = False
+    index = 0
+    while index < len(rest):
+        word = rest[index].known
+        if word is not None and word.startswith("-") and word != "-":
+            legacy = legacy or word == "-b"
+            if name == "compileall" and word in _COMPILEALL_VALUED:
+                if word == "-i" and index + 1 < len(rest):
+                    lists = True
+                    if rest[index + 1].known != "-":
+                        effects.append(Effect(Action.READ, call.paths.target(rest[index + 1].text)))
+                index += 1
+        else:
+            operands.append(rest[index])
+        index += 1
+    windows = call.paths.style.name == "WINDOWS"
+    join = (lambda *p: "\\".join(p)) if windows else posixpath.join
+    bytecode = Value.opaque(TextKind.ANY, "Python bytecode")
+    for operand in operands:
+        text = operand.known
+        if text == "-" or operand.spread:
+            lists = True
+            continue
+        folder = name == "compileall" and not (text or "").lower().endswith((".py", ".pyw"))
+        if folder:
+            # Only its .py files are read, and only __pycache__ folders written (the one at the top stands
+            # for those below; -b writes .pyc files beside the sources instead).
+            if text is None:
+                effects.append(Effect(Action.WRITE, call.paths.target(operand.text), bytecode, recursive=True))
+            elif legacy:
+                effects.append(Effect(Action.WRITE, call.paths.target(Text.literal(join(text, "*.pyc"))), bytecode))
+            else:
+                effects.append(Effect(Action.WRITE, call.paths.target(Text.literal(join(text, "__pycache__"))),
+                                      bytecode, recursive=True))
+            continue
+        effects.append(Effect(Action.READ, call.paths.target(operand.text)))
+        if text is None:
+            written = Text.opaque(TextKind.ANY, f"the bytecode of {operand.describe()}")
+        elif legacy:
+            written = Text.literal(text + "c")
+        else:
+            head, _, tail = text.replace("\\", "/").rpartition("/") if windows else text.rpartition("/")
+            stem = tail.rsplit(".", 1)[0]
+            written = Text.literal(join(head, "__pycache__", f"{stem}.*.pyc") if head else
+                                   join("__pycache__", f"{stem}.*.pyc"))
+        effects.append(Effect(Action.WRITE, call.paths.target(written), bytecode))
+    if lists or (name == "compileall" and not operands):
+        effects.append(Effect(Action.WRITE, call.paths.target(Text.opaque(TextKind.ANY, "Python bytecode files")),
+                              bytecode))
+    return _output(call, effects)
 
 
 class WindowsPython(Python):
@@ -191,6 +295,35 @@ _NODE_FLAG_FAMILIES = ("--experimental-", "--no-", "--trace-", "--max-", "--insp
                        "--prof", "--completion-bash", "--node-memory-debug", "--strip-types")
 
 
+_NODE_PRELOAD = ("-r", "--require", "--import", "--loader", "--experimental-loader")
+
+
+def _node_options(call: Invocation) -> list[Effect]:
+    """``NODE_OPTIONS`` in node's environment: options read before the
+    command line's. A module it preloads (``--require ./a.js``) runs, not
+    read. A value the command set that is not known may preload one; one
+    the caller gave and the command never changed is the caller's choice."""
+    value = call.env.get("NODE_OPTIONS")
+    if value is None:
+        return []
+    known = value.known
+    if known is None:
+        inherited = all(getattr(segment, "variable", None) == "NODE_OPTIONS"
+                        for text in value for segment in text.segments if not isinstance(segment, str))
+        return [] if inherited else [_unavailable(call, "modules NODE_OPTIONS may preload", possible=True)]
+    effects = []
+    for options in set(known):
+        words = options.split()
+        for position, word in enumerate(words):
+            name, sep, given = word.partition("=")
+            if name not in _NODE_PRELOAD:
+                continue
+            module = given if sep else (words[position + 1] if position + 1 < len(words) else None)
+            if module is None or module.strip("'\"").removeprefix("node:") not in ("fs", "path", "os", "util"):
+                effects.append(_unavailable(call, f"the module NODE_OPTIONS preloads ({module or 'none given'})"))
+    return effects
+
+
 class Node:
     """node: ``-e``/``-p`` code, a script (``.js``, ``.mjs``, ``.cjs``) and
     code on standard input are analyzed when the ``javascript`` extra is
@@ -201,7 +334,7 @@ class Node:
 
     def run(self, call: Invocation) -> CommandResult:
         args = list(call.args)
-        index, effects = 0, []
+        index, effects = 0, _node_options(call)
         code: Arg | None = None
         check = test = False
         while index < len(args):
@@ -294,13 +427,25 @@ class Node:
         return result
 
 
-def python_code(call: Invocation, source: str, origin: str) -> CommandResult:
+def _too_large(call: Invocation, source: str) -> bool:
+    return len(source.encode("utf-8", "surrogatepass")) > call.limits.source_bytes
+
+
+def _budget(call: Invocation, origin: str) -> Effect:
+    """Code past ``source_bytes`` is not read, as a shell's own source is not."""
+    return Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.BUDGET_EXCEEDED,
+                                                f"{origin}: source exceeds {call.limits.source_bytes} bytes"))
+
+
+def python_code(call: Invocation, source: str, origin: str, file: Text | None = None) -> CommandResult:
     """What Python ``source`` does when ``call`` runs it; ``origin`` names
-    the code in diagnostics (``python -c``, a file). Invalid Python runs
-    nothing (execution.syntax-error)."""
+    the code in diagnostics (``python -c``, a file); ``file`` is the script's
+    path (``__file__``). Invalid Python runs nothing (execution.syntax-error)."""
     from ..languages.python import PythonAnalysis
+    if _too_large(call, source):
+        return _output(call, [_budget(call, origin)])
     analysis = PythonAnalysis(call, origin=origin)
-    if not analysis.run(source):
+    if not analysis.run(source, file=file):
         effect = Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.SYNTAX_ERROR, f"{origin}: not valid Python"))
         return CommandResult(effects=[effect], stderr=Value.literal(f"{call.name}: SyntaxError\n"),
                              status=Status.FAILURE)
@@ -314,6 +459,8 @@ def javascript_code(call: Invocation, source: str, origin: str, base: Text | Non
     from ..languages.javascript import JavaScriptAnalysis, available
     if not available():
         return _output(call, [_unavailable(call, "JavaScript (install the javascript extra to analyze it)")])
+    if _too_large(call, source):
+        return _output(call, [_budget(call, origin)])
     analysis = JavaScriptAnalysis(call, origin=origin)
     if base is not None:
         analysis.base = base

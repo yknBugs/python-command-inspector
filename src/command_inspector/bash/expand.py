@@ -22,17 +22,22 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from ..core.numbers import parse_int
+from .braces import PAST_BUDGET, expand_braces, has_braces
 from ..commands.base import Arg
 from ..core.effects import Action, Effect, Span
 from ..core.limits import Limits
 from ..core.paths import FsPath
 from ..core.state import ShellOption, State, Status, Var, unknown_var
+from ..core.targets import Stream
 from ..core.text import EMPTY, Glob, Opaque, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, split_empty, widen
 from ..shell import ast
 from ..shell.patterns import compile_pattern, expand_pathname
 from ..shell.runtime import Io
 from .arith import ArithError, evaluate
+from .arith import _number as _arith_number
+from .ifs import ifs_of, join_character, runs
 
 if TYPE_CHECKING:
     from .interpreter import BashInterpreter
@@ -123,7 +128,7 @@ class Expander:
         different values at once are left out."""
         combined: list[list[Item]] = [[]]
         aborts: bool | None = False
-        for word in words:
+        for word in self._braced(words):
             expansion = self._word(word, state, io)
             state = expansion.state
             aborts = _either(aborts, expansion.aborts)
@@ -139,14 +144,41 @@ class Expander:
             if len(combined) > self.ctx.limits.invocations:
                 combined = [_collapse(combined, self.ctx.limits)]
         vectors = []
+        failed = 0
         for items in combined:
             bindings = _bindings(items)
             if bindings is None:
                 continue                  # $X used twice with two different values
-            args = self._split(items[1:] if items and items[0] is BREAK else items)
-            expanded, state = self._glob(args, state, span)
+            args = self._split(items[1:] if items and items[0] is BREAK else items, ifs_of(state))
+            expanded, state, unmatched = self._glob(args, state, span)
+            if unmatched:
+                failed += 1               # failglob: an expansion error, the shell exits
+                continue
             vectors.append((tuple(expanded), bindings))
+        if failed:
+            state = self.ctx.write_output(state, io.stderr, Value.literal("no match\n"), command=None, span=span,
+                                          stream=Stream.STDERR)
+            aborts = True if not vectors or aborts is True else None     # every reading fails, or some
         return list(dict.fromkeys(vectors)), state, aborts
+
+    def _braced(self, words: tuple[ast.Word, ...]) -> list[ast.Word]:
+        """Brace expansion, first of all (bash/braces.py): one word may become
+        many arguments, as many as the argument budget allows in all; past
+        it, a word that is not known stands for the rest."""
+        budget = self.ctx.limits.arguments
+        out: list[ast.Word] = []
+        for word in words:
+            if not has_braces(word):
+                out.append(word)
+                continue
+            self.ctx.coverage.visit(word)        # expanded as the words its braces make
+            limits = self.ctx.limits
+            expanded, _ = expand_braces(word, max(budget, 0), limits.value_bytes, limits.syntax_nesting)
+            if budget <= 0:
+                expanded = [ast.Word((ast.Unknown(PAST_BUDGET),), word.span)]
+            budget -= len(expanded)
+            out.extend(expanded)
+        return out
 
     def single(self, word: ast.Word, state: State, io: Io, mode: Mode = Mode.SINGLE) -> tuple[Value, State, bool | None]:
         expansion = self._word(word, state, io)
@@ -155,6 +187,7 @@ class Expander:
 
     # Word -> alternatives of chunks -----------------------------------------------
     def _word(self, word: ast.Word, state: State, io: Io) -> Expansion:
+        self.ctx.coverage.visit(word)
         alternatives: list[list[Item]] = [[]]
         aborts: bool | None = False
         for part in word.parts:
@@ -229,13 +262,24 @@ class Expander:
             alternate, state, aborts = self.single(part.arg or ast.Word((), _NO_SPAN), state, io)
             return _chunks(_choose(unset_or_null, EMPTY_VALUE, alternate, limits), part.quoted), state, aborts
         if op in {ast.ParamOp.ERROR, ast.ParamOp.ERROR_IF_EMPTY}:
-            # ${x:?}: a non-interactive shell exits when x is unset or empty.
+            # ${x:?message}: a non-interactive shell prints the message and exits when x is unset or empty.
+            if part.arg is not None and unset_or_null is not False:
+                message, state, _ = self.single(part.arg, state, io)
+                if unset_or_null is True:
+                    state = self.ctx.write_output(state, io.stderr, message, command=None, span=part.arg.span,
+                                                  stream=Stream.STDERR)
+            elif part.arg is not None:
+                self.ctx.coverage.skip([part.arg])
             return _chunks(_non_empty(base, limits) if colon else base, part.quoted), state, unset_or_null
         pattern, state, aborts = self.single(part.arg or ast.Word((), _NO_SPAN), state, io, Mode.PATTERN)
         if op in {ast.ParamOp.REPLACE_FIRST, ast.ParamOp.REPLACE_ALL}:
             replacement, state, more = self.single(part.replacement or ast.Word((), _NO_SPAN), state, io)
             aborts = _either(aborts, more)
-            result = Value([_replace(t, p, r, op is ast.ParamOp.REPLACE_ALL) for t in base for p in pattern for r in replacement], limits)
+            # ${x/#p/r}, ${x/%p/r}: an unquoted # or % first anchors the pattern; a quoted one is a character.
+            first = part.arg.parts[0] if part.arg is not None and part.arg.parts else None
+            anchored = isinstance(first, ast.Lit) and not first.quoted and first.text[:1] in ("#", "%")
+            result = Value([_replace(t, p, r, op is ast.ParamOp.REPLACE_ALL, anchored)
+                            for t in base for p in pattern for r in replacement], limits)
             return _chunks(result, part.quoted), state, aborts
         if op in {ast.ParamOp.UPPER_ALL, ast.ParamOp.UPPER_FIRST, ast.ParamOp.LOWER_ALL, ast.ParamOp.LOWER_FIRST}:
             return _chunks(Value([_case(t, op) for t in base], limits), part.quoted), state, aborts
@@ -244,6 +288,8 @@ class Expander:
 
     def _lookup(self, part: ast.Param, state: State, io: Io) -> tuple[Var | None, Value]:
         name = part.name
+        # The index is expanded whatever the name (${BASH_REMATCH[$(cmd)]} runs cmd).
+        index_value = self.single(part.subscript, state, io)[0] if part.subscript is not None else None
         if name == "?":
             text = {Status.SUCCESS: Text.literal("0")}.get(state.status, Text.opaque(TextKind.SAFE, "$?"))
             return Var(Value.of(text)), Value.of(text)
@@ -256,8 +302,11 @@ class Expander:
         if name == "-":
             value = Value.literal("hB")
             return Var(value), value
+        if name.isdigit() and parse_int(name) == 0:
+            value = Value.literal("bash")                # ${00} is $0
+            return Var(value), value
         if name.isdigit():
-            index = int(name) - 1
+            index = parse_int(name) - 1
             if index < len(state.positional):
                 return Var(state.positional[index]), state.positional[index]
             return Var(EMPTY_VALUE, is_set=False), EMPTY_VALUE
@@ -267,11 +316,10 @@ class Expander:
         var = state.var(name)
         if var is None:
             var = unknown_var(name)
-        if part.subscript is not None:
-            index_value, _, _ = self.single(part.subscript, state, io)
+        if index_value is not None:
             known = index_value.known
             if var.elements is not None and known is not None and len(known) == 1 and known[0].isdigit():
-                position = int(known[0])
+                position = parse_int(known[0])
                 element = var.elements[position] if position < len(var.elements) else EMPTY_VALUE
                 return Var(element, is_set=position < len(var.elements)), element
             if name == "PIPESTATUS":
@@ -283,17 +331,22 @@ class Expander:
 
     def _positional(self, part: ast.Param, state: State) -> list[list[Item]]:
         values = state.positional
-        if part.quoted and part.name == "@":
+        ifs = ifs_of(state)
+        # "$@" (and $@ / $* with IFS=): one field each. "$*": joined by IFS's first
+        # character; unquoted $* and $@: so joined, then split.
+        if (part.quoted and part.name == "@") or (not part.quoted and ifs == ""):
             combined: list[list[Item]] = [[]]
             for index, value in enumerate(values):
                 prefix: list[Item] = [BREAK] if index else []
-                combined = [a + prefix + [Chunk(t, True, True)] for a in combined for t in value]
+                combined = [a + prefix + [Chunk(t, part.quoted, True)] for a in combined for t in value]
                 if len(combined) > self.ctx.limits.invocations:
                     combined = [_collapse(combined, self.ctx.limits)]
             return combined
+        joiner = join_character(ifs)
+        between = Text.literal(joiner) if joiner is not None else Text.opaque(TextKind.ANY, "first character of IFS")
         joined: list[Text] = [EMPTY]
         for index, value in enumerate(values):
-            joined = [a + (Text.literal(" ") if index else EMPTY) + t for a in joined for t in value]
+            joined = [a + (between if index else EMPTY) + t for a in joined for t in value]
         return [[Chunk(t, part.quoted, True)] for t in Value(joined, self.ctx.limits)]
 
     def _array(self, part: ast.Param, state: State) -> list[list[Item]]:
@@ -304,10 +357,20 @@ class Expander:
                 return [[Chunk(Text.opaque(TextKind.SAFE, origin), part.quoted, True)]]
             return [[Chunk(Text.opaque(TextKind.ANY, origin), False, True)]]   # any number of fields
         items: list[list[Item]] = [[]]
+        ifs = ifs_of(state)
+        joiner = join_character(ifs)
         for index, value in enumerate(var.elements):
-            separator: list[Item] = [BREAK] if part.quoted and part.elements == "@" else \
-                [Chunk(Text.literal(" "), part.quoted, True)]
-            items = [a + (separator if index else []) + [Chunk(t, part.quoted, True)] for a in items for t in value]
+            # "${a[@]}" (and unquoted with IFS=): one field each. "${a[*]}": joined by IFS's
+            # first character; unquoted ${a[@]} and ${a[*]}: so joined, then split.
+            separator: list[Item] = [BREAK] if (part.quoted and part.elements == "@") or \
+                (not part.quoted and ifs == "") else \
+                [Chunk(Text.literal(joiner) if joiner is not None else Text.opaque(TextKind.ANY, "IFS"), part.quoted,
+                       True)]
+            texts = list(value)
+            if len(items) == 1 and len(texts) == 1:       # one way so far: extend it, not copy it
+                items[0] += (separator if index else []) + [Chunk(texts[0], part.quoted, True)]
+                continue
+            items = [a + (separator if index else []) + [Chunk(t, part.quoted, True)] for a in items for t in texts]
             if len(items) > self.ctx.limits.invocations:
                 items = [_collapse(items, self.ctx.limits)]
         return items
@@ -343,7 +406,7 @@ class Expander:
             if text == "":
                 return 0
             if re.fullmatch(r"[0-9]+", text):
-                return int(text, 8) if len(text) > 1 and text.startswith("0") else int(text)
+                return _arith_number(text)
             if name in active or len(active) >= depth:
                 raise ArithError("expression recursion level exceeded")
             active.append(name)
@@ -367,16 +430,18 @@ class Expander:
         return Text.literal(str(result.value)), state, False
 
     # Chunks -> fields / text -------------------------------------------------------
-    def _split(self, items: list[Item]) -> list[Arg]:
+    def _split(self, items: list[Item], ifs: str | None = IFS_WHITESPACE) -> list[Arg]:
+        """Fields: unquoted expansions split by ``ifs`` (bash/ifs.py; None:
+        IFS not known, so any expanded text may split anywhere)."""
         items = _merge_literals(items)
         fields: list[Arg] = []
         segments: list = []
         keep = False      # a quoted part makes even an empty field count
         spread = False
 
-        def close() -> None:
+        def close(force: bool = False) -> None:
             nonlocal segments, keep, spread
-            if segments or keep:
+            if segments or keep or force:
                 fields.append(Arg(Text(segments), spread))
             segments, keep, spread = [], False, False
 
@@ -388,23 +453,41 @@ class Expander:
             if item.quoted:
                 segments.extend(text.segments)
                 keep = True
-            elif not item.expansion:
+            elif not item.expansion or ifs == "":
                 segments.extend(_globify(text).segments)
-            elif any(isinstance(s, Opaque) and s.kind is not TextKind.SAFE for s in text.segments):
+            elif ifs is None:
+                # IFS is not known: the text may split anywhere, into any words.
+                if text.segments:
+                    segments.extend(Text.opaque(TextKind.ANY, "word split by an unknown IFS",
+                                                tags=text.tags).segments)
+                    spread = True
+            elif any(isinstance(s, Opaque) and any(s.may_contain(c) for c in ifs) for s in text.segments):
+                # Where it splits is not known: any number of fields.
                 segments.extend(_globify(text).segments)
                 spread = True
             else:
-                pieces = text.split(IFS_WHITESPACE)
-                assert pieces is not None   # safe text never contains whitespace
-                for index, piece in enumerate(pieces):
-                    if index:
-                        close()
-                    segments.extend(_globify(piece).segments)
+                for segment in text.segments:
+                    if not isinstance(segment, str):
+                        segments.extend(_globify(Text((segment,))).segments)
+                        continue
+                    for piece, hard in runs(segment, ifs):
+                        if hard < 0:
+                            segments.extend(_globify(Text.literal(piece)).segments)
+                        elif hard == 0:
+                            close()                      # IFS whitespace: ends a field that has text
+                        else:
+                            close(force=True)            # each other IFS character ends a field, empty too
+                            for _ in range(hard - 1):
+                                close(force=True)
         close()
         return fields
 
-    def _glob(self, args: list[Arg], state: State, span: Span | None) -> tuple[list[Arg], State]:
+    def _glob(self, args: list[Arg], state: State, span: Span | None) -> tuple[list[Arg], State, bool]:
+        """Pathname expansion, with the shopt glob options. The flag: a
+        pattern matched nothing under failglob."""
         out: list[Arg] = []
+        options = state.options
+        unmatched = False
         for arg in args:
             if arg.spread or not arg.text.has_glob or ShellOption.NOGLOB in state.options:
                 out.append(arg)
@@ -412,17 +495,22 @@ class Expander:
             cwd = state.cwd.single
             base = self.ctx.resolve(Text.literal("."), state) if cwd is not None else None
             matches = expand_pathname(arg.text, base if isinstance(base, FsPath) else None,
-                                      self.ctx.fs(state), self.ctx.style, self.ctx.limits)
+                                      self.ctx.fs(state), self.ctx.style, self.ctx.limits,
+                                      dotglob=ShellOption.DOTGLOB in options, nocase=ShellOption.NOCASEGLOB in options,
+                                      globstar=ShellOption.GLOBSTAR in options)
             found = tuple(self.ctx.file_target(m, state) for m in matches or ())
             state = self.ctx.emit(state, Effect(Action.SEARCH, self.ctx.file_target(arg.text, state),
                                                 found=found), span=span)
             if matches is None:
                 out.append(arg)                               # unknown: the pattern stays a pattern
             elif not matches:
-                out.append(Arg(_literal_pattern(arg.text)))   # no match: Bash passes the pattern text
+                if ShellOption.FAILGLOB in options:
+                    unmatched = True
+                elif ShellOption.NULLGLOB not in options:
+                    out.append(Arg(_literal_pattern(arg.text)))   # no match: Bash passes the pattern text
             else:
                 out.extend(Arg(match) for match in matches)
-        return out, state
+        return out, state, unmatched
 
     @staticmethod
     def _join(items: list[Item], mode: Mode) -> Text:
@@ -513,11 +601,37 @@ def _choose(condition: bool | None, when_true: Value, when_false: Value, limits:
     return when_true.join(when_false, limits)
 
 
+# A pattern with * is matched at each position against the rest of the text: on a longer
+# text the work grows with its square, and the result is not followed.
+_LONGEST_SCAN = 4096
+
+
+def _fixed_width(pattern: Text) -> int | None:
+    """How many characters ``pattern`` matches, when it has no ``*``."""
+    width = 0
+    for segment in pattern.segments:
+        if isinstance(segment, str):
+            width += len(segment)
+        elif getattr(segment, "pattern", "*") == "*":
+            return None
+        else:
+            width += 1                     # ? or [...]
+    return width
+
+
 def _remove(text: Text, pattern: Text, op: ast.ParamOp) -> Text:
     known = text.known
     regex = compile_pattern(pattern)
     if known is None or regex is None:
         # Trimming may leave anything, including the empty string.
+        return Text.opaque(TextKind.ANY, "trimmed " + text.describe())
+    width = _fixed_width(pattern)
+    if width is not None:
+        if op in {ast.ParamOp.REMOVE_SHORT_PREFIX, ast.ParamOp.REMOVE_LONG_PREFIX}:
+            return Text.literal(known[width:]) if width <= len(known) and regex.fullmatch(known, 0, width) else text
+        start = len(known) - width
+        return Text.literal(known[:start]) if start >= 0 and regex.fullmatch(known, start) else text
+    if len(known) > _LONGEST_SCAN:
         return Text.opaque(TextKind.ANY, "trimmed " + text.describe())
     if op in {ast.ParamOp.REMOVE_SHORT_PREFIX, ast.ParamOp.REMOVE_LONG_PREFIX}:
         lengths = range(len(known) + 1) if op is ast.ParamOp.REMOVE_SHORT_PREFIX else range(len(known), -1, -1)
@@ -532,20 +646,34 @@ def _remove(text: Text, pattern: Text, op: ast.ParamOp) -> Text:
     return text
 
 
-def _replace(text: Text, pattern: Text, replacement: Text, everywhere: bool) -> Text:
+def _replace(text: Text, pattern: Text, replacement: Text, everywhere: bool, anchored: bool = True) -> Text:
+    first = pattern.segments[0] if pattern.segments else None
+    if anchored and not everywhere and isinstance(first, str) and first[:1] in ("#", "%") \
+            and text.known is not None and replacement.known is not None:
+        # ${x/#p/r}: p only at the start; ${x/%p/r}: only at the end.
+        return _replace_anchored(text.known, Text((first[1:], *pattern.segments[1:])), replacement.known,
+                                 first[0] == "#", text)
     known, new = text.known, replacement.known
     regex = compile_pattern(pattern)
     if known is None or new is None or regex is None or pattern.known == "":
         return text if pattern.known == "" else Text.opaque(TextKind.ANY, "replaced " + text.describe())
-    # Shell patterns match the longest text at the leftmost position.
+    # Shell patterns match the longest text at the leftmost position. A pattern of literals,
+    # ?, [...] and * is one regular expression whose greedy match is the longest; one with
+    # no * has a fixed width.
+    width = _fixed_width(pattern)
+    if width is None and len(known) > _LONGEST_SCAN:
+        return Text.opaque(TextKind.ANY, "replaced " + text.describe())
     out, position, replaced = [], 0, False
     while position <= len(known):
         match = None
         if not replaced or everywhere:
-            for end in range(len(known), position, -1):
-                if regex.fullmatch(known[position:end]):
-                    match = end
-                    break
+            if width is not None:
+                if width and position + width <= len(known) and regex.fullmatch(known, position, position + width):
+                    match = position + width
+            else:
+                found = regex.match(known, position)
+                if found is not None and found.end() > position:
+                    match = found.end()
         if match is not None:
             out.append(new)
             position, replaced = match, True
@@ -554,6 +682,22 @@ def _replace(text: Text, pattern: Text, replacement: Text, everywhere: bool) -> 
                 out.append(known[position])
             position += 1
     return Text.literal("".join(out))
+
+
+def _replace_anchored(known: str, pattern: Text, new: str, start: bool, text: Text) -> Text:
+    regex = compile_pattern(pattern)
+    if regex is None:
+        return Text.opaque(TextKind.ANY, "replaced " + text.describe())
+    width = _fixed_width(pattern)
+    if width is None and len(known) > _LONGEST_SCAN:
+        return Text.opaque(TextKind.ANY, "replaced " + text.describe())
+    if start:
+        found = regex.match(known)          # greedy: the longest prefix
+        return Text.literal(new + known[found.end():]) if found is not None else text
+    for begin in range(len(known) + 1) if width is None else [len(known) - width]:
+        if begin >= 0 and regex.fullmatch(known, begin):
+            return Text.literal(known[:begin] + new)     # the leftmost start: the longest suffix
+    return text
 
 
 def _case(text: Text, op: ast.ParamOp) -> Text:

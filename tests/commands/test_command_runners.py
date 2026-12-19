@@ -37,3 +37,20 @@ def test_sessions_and_other_computers_are_not_followed(line):
 
 def test_input_lines_as_commands_are_not_followed():
     assert "execution.code-unavailable" in rules("cat a.txt | parallel")
+
+
+@pytest.mark.parametrize("line", ["parallel 'rm -rf /etc'", "parallel 'rm -rf {}' ::: /etc", "parallel rm -rf ::: /etc",
+                                  "parallel 'cd /; rm -rf {/}' ::: x/etc"])
+def test_parallel_runs_its_words_as_a_shell_line(line):
+    assert "file.delete.critical" in rules(line)
+
+
+def test_parallel_arguments_are_data_in_the_shell_line():
+    # {} is quoted: the argument is one word, never shell code.
+    assert rules("parallel 'echo {}' ::: '; rm -rf /etc'") == []
+
+
+def test_parallel_replacement_strings_take_their_parts():
+    analyzer = Analyzer(evidence=MemoryEvidence({"/w/a.txt": "x"}))
+    effects = [e.describe() for e in analyzer.trace("parallel 'mv {} {.}.bak' ::: a.txt", "/w").effects]
+    assert "execute mv a.txt a.bak" in effects

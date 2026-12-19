@@ -151,6 +151,32 @@ class SQLFrontend:
         return tuple(result)
 
 
+_KINDS: tuple | None = None
+
+
+def _statement_kinds() -> tuple:
+    """sqlglot node classes that are statements of their own: one nested in
+    another must be handled, or it is syntax not processed."""
+    global _KINDS
+    if _KINDS is None:
+        from sqlglot import exp
+        names = ("DML", "DDL", "Set", "Use", "Copy", "Kill", "Analyze", "Cache", "Uncache", "Refresh", "LoadData",
+                 "Comment", "Declare", "IfBlock", "WhileBlock", "Return", "Lock", "Export", "Detach", "Attach",
+                 "Install", "Put", "Get", "Summarize", "Command", "Execute", "ExecuteSql", "Grant", "Revoke",
+                 "TruncateTable", "Drop", "Alter", "Describe", "Pragma", "Call")
+        _KINDS = tuple(getattr(exp, n) for n in names if isinstance(getattr(exp, n, None), type))
+    return _KINDS
+
+
+def _handled_kinds() -> tuple:
+    """The statements the walk in SQLBuilder.statement models (or knows do
+    nothing to data: a transaction's begin and end, SHOW)."""
+    from sqlglot import exp
+    return (exp.Grant, exp.Revoke, exp.TruncateTable, exp.Drop, exp.Create, exp.Alter, exp.Delete, exp.Update,
+            exp.Insert, exp.Merge, exp.Describe, exp.Command, exp.Execute, exp.ExecuteSql, exp.Transaction,
+            exp.Commit, exp.Rollback, exp.Show)
+
+
 class SQLBuilder:
     def __init__(self, dialect=None, *, source="sql", context="invoked_now", guard="", node_limit=65536):
         self.dialect = dialect or "generic"
@@ -233,6 +259,16 @@ class SQLBuilder:
         stack = [(root, None)]
         while stack:
             node, parent_table = stack.pop()
+            if isinstance(node, exp.Lock) and node.arg_key == "locks":
+                # SELECT ... FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE: rows are locked
+                # until the transaction ends, nothing changes. The tables it names are read.
+                stack.extend((child, parent_table) for child in node.iter_expressions())
+                continue
+            if isinstance(node, _statement_kinds()) and not isinstance(node, _handled_kinds()) and node is not root:
+                # A statement inside another (a block's SET, COPY) that nothing here models: a gap
+                # (execution.unresolved-syntax); what is below it is not looked at.
+                self.emit("sql-unprocessed", index, reason=type(node).__name__)
+                continue
             if isinstance(node, exp.Describe):
                 if str(node.args.get("style") or "").upper() == "ANALYZE":
                     stack.append((node.this, parent_table))

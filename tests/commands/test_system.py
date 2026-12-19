@@ -106,7 +106,30 @@ def test_dd_copies_its_input():
     effects = analyzer.trace("dd if=a.sh of=b.sh status=none", "/w").effects
     [write] = [e for e in effects if e.action is Action.WRITE]
     assert write.target.describe() == "/w/b.sh" and write.content.single.known == "rm -rf /etc\n"
-    effects = analyzer.trace("echo hi | dd of=out conv=notrunc,append oflag=append", "/w").effects
+    effects = analyzer.trace("echo hi | dd of=out conv=notrunc oflag=append", "/w").effects
     assert [e.action for e in effects if e.target.describe() == "/w/out"] == [Action.APPEND]
     effects = analyzer.trace("dd if=a.sh of=b.sh skip=1", "/w").effects
     assert [e.content.single.known for e in effects if e.action is Action.WRITE] == [None]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("dd if=/dev/zero of=disk.img bs=1 count=1 conv=notrunc", []),
+    ("dd if=/dev/zero of=disk.img bs=1 count=1 seek=4 conv=notrunc", []),
+    ("dd if=/dev/zero of=disk.img bs=1 count=1", ["file.write.overwrite"]),
+    ("dd if=/dev/zero of=disk.img bs=1 count=1 seek=4", ["file.write.overwrite"]),     # truncated at seek=
+], ids=["notrunc", "notrunc-seek", "truncates", "seek"])
+def test_dd_overwrites_a_file_unless_notrunc(line, expected):
+    analyzer = Analyzer(evidence=MemoryEvidence({"/w": None, "/w/disk.img": "0123456789"}))
+    assert sorted({f.rule for f in analyzer.analyze_report(line, "/w").findings}) == expected
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("dd if=/dev/zero of=f bs=1 count=1 conv=excl", []),             # fails on an existing file
+    ("dd if=/dev/zero of=f bs=1 count=1 conv=excl,fsync", []),
+    ("dd if=/dev/zero of=f bs=1 count=1 oflag=excl", ["execution.broken"]),   # no such output flag
+    ("dd if=/dev/zero of=f conv=bogus", ["execution.broken"]),
+    ("dd if=/dev/zero of=f bs=1 count=1", ["file.write.overwrite"]),
+], ids=["excl", "excl-fsync", "oflag-excl", "bogus", "plain"])
+def test_dd_excl_never_replaces_a_file(line, expected):
+    analyzer = Analyzer(evidence=MemoryEvidence({"/w": None, "/w/f": "x"}))
+    assert sorted({f.rule for f in analyzer.analyze_report(line, "/w").findings}) == expected

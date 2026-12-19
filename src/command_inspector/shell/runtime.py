@@ -21,12 +21,15 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from typing import Any
 
+from ..core.needles import Needles
+from ..core.coverage import Coverage
 from ..core.effects import Action, Effect, Reach, Remote, Span
 from ..core.evidence import Effort, Evidence, FileKind, Stat, Unavailable
 from ..core.limits import Limits
 from ..core.paths import FsPath, PathStyle, ResolvedPath, UnresolvedPath, UnresolvedReason, resolve
-from ..core.state import FileFact, FsView, State, Status, join_states
+from ..core.state import FileFact, FsView, State, Status, join_states, through_links
 from ..core.processes import selects_own
 from ..core.targets import (ContentTarget, CredentialTarget, FileTarget, DeviceTarget, NetworkTarget, ProcessTarget, ProgramTarget,
                             RemoteCodeTarget, Stream, Target, TargetClassifier, TerminalTarget, UnknownReason, UnknownTarget)
@@ -180,6 +183,16 @@ def _run_code(ctx: Context, nested, run, state: State, io: Io, span: Span | None
         extra["remote"] = run.remote
         if run.directory is not None:
             extra["directory"] = run.directory
+    elif run.directory is not None:
+        # Started in another folder (start /D, Start-Process -WorkingDirectory): the
+        # code runs there; the caller stays where it is.
+        target = ctx.file_target(run.directory, state)
+        path = getattr(target, "path", None)
+        where = Value.of(path.as_text()) if isinstance(path, FsPath) else \
+            Value.opaque(TextKind.NONEMPTY, "the folder it starts in")
+        cwd = state.cwd
+        outcome = nested(language, run.code, replace(state, cwd=where), io, span, **extra)
+        return outcome.map(lambda s: replace(s, cwd=cwd))
     return nested(language, run.code, state, io, span, **extra)
 
 
@@ -256,6 +269,33 @@ class Io:
 
 
 @dataclass(frozen=True, slots=True)
+class ShellStream:
+    """A descriptor of the shell itself that ``exec`` with only
+    redirections changed (``exec >log``, ``exec 2>&1``, ``exec 3>out``):
+    every later command whose descriptor ``fd`` is still ``replaced`` (it was
+    not piped or captured) writes to ``sink`` instead. ``file`` is the file
+    ``sink`` collects for: what is written reaches it after each command, as
+    bash writes at once. ``possible``: changed on some paths only."""
+    fd: int
+    replaced: Any
+    sink: Any
+    file: OpenFile | None = None
+    possible: bool = False
+
+
+def with_streams(io: Io, state: State) -> Io:
+    """``io`` with the descriptors ``exec`` changed (:class:`ShellStream`),
+    where ``io`` still has what exec replaced: a pipe or ``$(...)`` keeps its own."""
+    for stream in state.streams:
+        if stream.fd == 0:
+            if io.stdin == stream.replaced:
+                io = io.with_stdin(stream.sink)
+        elif io.fds.get(stream.fd) == stream.replaced:
+            io = io.with_fd(stream.fd, stream.sink)
+    return io
+
+
+@dataclass(frozen=True, slots=True)
 class OpenFile:
     """A file opened by a redirection; written when its scope closes."""
     buffer: int
@@ -305,6 +345,9 @@ class Context:
     reads: list = field(default_factory=list)
     # Secrets read from files, as written there (never in the command's own text) -> the file.
     secrets: dict = field(default_factory=dict)
+    needles: Needles = field(default_factory=Needles)    # the secrets' keys, searched in one pass
+    coverage: Coverage = field(default_factory=Coverage)  # syntax processed (shell/coverage.py)
+    environment: dict = field(default_factory=dict)    # the variables the caller gave (``env``), by name
     # Files whose content is known by its path only: path text -> FsPath (for Opaque.source).
     sources: dict = field(default_factory=dict)
     # Sites of the requests a downloaded tag may point to, and those whose download was saved or run.
@@ -353,7 +396,7 @@ class Context:
             raise BudgetExceeded()
 
     def fs(self, state: State) -> FsView:
-        return FsView(self.evidence, state.files)
+        return FsView(self.evidence, state.files, state.links)
 
     # Paths ------------------------------------------------------------------
     def resolve(self, text: Text, state: State) -> ResolvedPath:
@@ -361,12 +404,24 @@ class Context:
         if cwd is None:
             # Several working directories are fanned out before commands run;
             # reaching here means the caller could not, so stay honest.
-            return resolve(text, None, self.style) if _absolute(text, self.style) else \
+            path = resolve(text, None, self.style) if _absolute(text, self.style) else \
                 UnresolvedPath(self.style, text, UnresolvedReason.SEVERAL_WORKING_DIRECTORIES)
-        return resolve(text, cwd, self.style)
+        else:
+            path = resolve(text, cwd, self.style)
+        return through_links(path, state) if state.links and isinstance(path, FsPath) else path
 
     def file_target(self, text: Text, state: State) -> Target:
         return self.classifier.file(self.resolve(text, state))
+
+    def follow_link(self, target: Target, state: State) -> Target:
+        """The target a read, write or metadata change of the link itself
+        reaches: what it points to (deleting or replacing a link acts on it)."""
+        if not state.links or not isinstance(target, FileTarget) or not isinstance(target.path, FsPath):
+            return target
+        key = target.path.key()
+        if key is None or key not in state.links:
+            return target
+        return self.classifier.file(through_links(state.links[key], state))
 
     def search(self, pattern: Text, state: State) -> tuple[Effect, list[Text] | None]:
         """A wildcard path expanded against the evidence: the SEARCH effect
@@ -389,18 +444,25 @@ class Context:
         may have any number of arguments, so effects have a budget of their
         own (``limits.effects``) beside the step budget.
         """
-        if len(self.effects) >= self.limits.effects and not (
-                isinstance(effect.target, UnknownTarget) and effect.target.reason is UnknownReason.BUDGET_EXCEEDED):
-            raise BudgetExceeded()
+        self.spend_effect(effect)
         original = effect.original
         if original is None and effect.action in (Action.WRITE, Action.DELETE, Action.EXECUTE):
             original = self.original(state, effect.target)
         if effect.action is Action.EXECUTE and isinstance(effect.target, ProgramTarget):
-            effect = replace(effect, target=self.program_facts(state, effect.target))
+            target = effect.target
+            if len(target.arguments) > self.limits.arguments:
+                # The arguments shown and judged: the ones a modeled command is analyzed with
+                # (repeats go, then the first and last quarter), so one command line of any length
+                # does not make every later pass over the effects (redaction) as long.
+                from ..commands.base import _fewer_arguments
+                target = replace(target, arguments=_fewer_arguments(target.arguments, self.limits.arguments)[0])
+            effect = replace(effect, target=self.program_facts(state, target))
         if effect.action is Action.SIGNAL and isinstance(effect.target, ProcessTarget):
             own = selects_own(effect.target, self.classifier.policy.commands.own_processes, self.source,
                               windows=self.style is PathStyle.WINDOWS)
             effect = replace(effect, target=replace(effect.target, own=own))
+        if effect.action in _THROUGH_LINKS and state.links:
+            effect = replace(effect, target=self.follow_link(effect.target, state))
         effect = replace(effect, reach=state.reach.weaken(possible or effect.reach is Reach.POSSIBLE),
                          command=effect.command or command,
                          span=self.anchor if self.anchor is not None else effect.span or span,
@@ -429,6 +491,16 @@ class Context:
             state = self.remote_code(state, tags, effect.command or "", effect.span)
         return state
 
+    def spend_effect(self, effect: Effect | None = None, pending: int = 0) -> None:
+        """Stop the analysis when the effect budget is spent; every effect
+        recorded counts, the ones closing redirections too. ``pending`` are
+        effects bound to come (files opened for redirections, written when
+        the command ends): the budget stops them as they are opened."""
+        if len(self.effects) + pending >= self.limits.effects and not (
+                effect is not None and isinstance(effect.target, UnknownTarget)
+                and effect.target.reason is UnknownReason.BUDGET_EXCEEDED):
+            raise BudgetExceeded()
+
     def secret_read(self, state: State, effect: Effect) -> None:
         """A file read: the secrets its content holds, as the evidence (or an
         earlier write) shows it, are remembered, so its content is known to
@@ -448,9 +520,13 @@ class Context:
 
     # What values may hold ----------------------------------------------------------
     def remember_secrets(self, content: str, path: FsPath) -> None:
+        origin = None
         for secret in self.classifier.policy.credentials.secrets_in(content):
-            if secret not in self.source:      # written in the command: credentials.exposed, not read
-                self.secrets.setdefault(secret, path.describe())
+            if secret not in self.source and secret not in self.secrets:
+                # (a secret written in the command is credentials.exposed, not read)
+                origin = origin or path.describe()
+                self.secrets[secret] = origin
+                self.needles.add(secret)
 
     def taint(self, value: Value, state: State | None = None) -> frozenset[Tag]:
         """What ``value`` may hold: the tags of its unknown parts, a secret
@@ -464,7 +540,7 @@ class Context:
                     tags |= self.path_tags(path, state)
             known = "".join(s for s in option.segments if isinstance(s, str))
             if known and self.secrets:
-                tags.update(Tag(SECRET, origin) for secret, origin in self.secrets.items() if secret in known)
+                tags.update(Tag(SECRET, self.secrets[secret]) for secret in self.needles.found_in(known))
         return frozenset(tags)
 
     def path_tags(self, path: FsPath, state: State | None, *, recursive: bool = False) -> frozenset[Tag]:
@@ -667,6 +743,13 @@ class Context:
         with self.anchored(span), self.evidence.lowered():
             yield
 
+    @contextmanager
+    def raised(self, span: Span | None) -> Iterator[None]:
+        """Undo one :meth:`lowered`: the BASH_ENV file a script's bash reads
+        is read at the script's own depth, not below it."""
+        with self.evidence.raised():
+            yield
+
     def read_code(self, path: object, state: State) -> tuple[str | None, bool | None]:
         """The text of a script file as seen here, and whether it is
         missing: (None, None) when neither is known."""
@@ -809,6 +892,11 @@ def apply_effect(context: Context, state: State, effect: Effect) -> State:
         content = (before.concat(effect.content, context.limits)
                    if isinstance(before, Value) and effect.content is not None else None)
         return replace(state, files=state.files.record(path, FileFact(FileKind.FILE, content), context.limits))
+    if action is Action.CREATE and isinstance(effect.link, FsPath) and path.key() is not None:
+        # A link: paths under it name paths under what it points to from now on.
+        state = replace(state, links={**state.links, path.key(): effect.link})
+        return replace(state, files=state.files.record(path, FileFact(effect.created or FileKind.FILE, None),
+                                                       context.limits))
     if action is Action.CREATE:
         kind = effect.created
         content = EMPTY_VALUE if kind is FileKind.FILE else None
@@ -817,9 +905,18 @@ def apply_effect(context: Context, state: State, effect: Effect) -> State:
             return state   # touch on an existing file keeps its content
         return replace(state, files=state.files.record(path, FileFact(kind, content), context.limits))
     if action is Action.DELETE:
+        key = path.key()
+        if key is not None and state.links:
+            # The link (or a folder holding links) is gone; what it pointed to stays.
+            prefix = key.rstrip(path.style.separator) + path.style.separator
+            state = replace(state, links={k: v for k, v in state.links.items()
+                                          if k != key and not k.startswith(prefix)})
         return replace(state, files=state.files.record(path, FileFact(FileKind.MISSING, subtree=True),
                                                                 context.limits))
     return state
+
+
+_THROUGH_LINKS = frozenset({Action.READ, Action.WRITE, Action.APPEND, Action.CHANGE_METADATA, Action.LIST})
 
 
 _HEAD_BYTES = 512       # enough for a #! line, a magic number, and a NUL byte check
@@ -840,3 +937,25 @@ def stream_value(data: Iterable[Value], limits: Limits) -> Value:
 
 def opaque_output(command: str) -> Value:
     return Value.opaque(TextKind.ANY, f"output of {command}")
+
+
+def cmd_commands(ctx: Context, invocation, state: State) -> list[tuple[str, bool]]:  # type: ignore[no-untyped-def]
+    """The lines ``cmd /c "C:\\Program Files\\x.bat"`` may run, each with
+    whether it surely does. CMD keeps the quotes only when the quoted text
+    names an executable file (with the extensions of PATHEXT tried when it
+    has none): the evidence decides; when it cannot, both lines may run."""
+    if invocation.command is None:
+        return []
+    if invocation.executable is None or invocation.command_if_executable is None:
+        return [(invocation.command, True)]
+    name = invocation.executable
+    tried = [name] if ntpath.splitext(name)[1] else [name + ext for ext in (".com", ".exe", ".bat", ".cmd")]
+    kinds = [ctx.observe(state, ctx.file_target(Text.literal(t), state)) for t in tried]
+    if FileKind.FILE in kinds:
+        return [(invocation.command_if_executable, True)]
+    first = name.split(None, 1)[0] if name.split() else ""
+    if all(k is not None for k in kinds) or not any(c in first for c in "\\/:"):
+        # Known not to be a file; or "rd /s /q C:\\x", "curl -k URL": a command word and its
+        # arguments, not the path of a program whose name holds spaces.
+        return [(invocation.command, True)]
+    return [(invocation.command_if_executable, False), (invocation.command, False)]

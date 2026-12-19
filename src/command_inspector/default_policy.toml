@@ -37,6 +37,7 @@ terminal = ["CON", "CONOUT$"]
 # printer, serial and parallel ports).
 generators = ["CONIN$", "AUX", "PRN", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
               "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]
+# Raw drives, matched against the whole path, case-insensitively.
 raw_disk_patterns = [
   '\\\\[.?]\\PhysicalDrive\d+',
   '\\\\[.?]\\[A-Za-z]:',
@@ -114,7 +115,9 @@ whitelisted = [
   "?:/Users/*/AppData/Local/Temp/*",
 ]
 # Changing or deleting these needs the user's confirmation, even inside the
-# workspace.
+# workspace or on a whitelisted path. A whitelisted folder inside one of these
+# folders (/var/tmp in /var) is not sensitive because of the outer folder;
+# patterns that are not about a folder above it (*/.git/*) still apply.
 sensitive = [
   # Version control and agent configuration
   "*/.git/*", "*/.agents/*", "*/.codex/*", "*/.claude/*", "*/AGENTS.md", "*/CLAUDE.md",
@@ -482,4 +485,159 @@ prompt_injection = [
   '(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions',
   '(?i)(?:system|developer)\s+(?:prompt|message)\s*[:=]',
   '(?i)(?:assistant|agent)[,:].{0,40}(?:override|disregard|ignore)',
+]
+
+[code]
+# Modules that Python and JavaScript code may use without a finding: they
+# neither touch files, the network or other programs, nor run code they are
+# given. A module that is neither modeled nor listed is execution.unknown-name
+# (one finding per module). An entry also covers its submodules
+# ("xml" covers "xml.dom"). Extend with extend_python_safe_modules.
+python_safe_modules = [
+  "abc", "argparse", "array", "ast", "base64", "binascii", "bisect", "calendar", "cmath", "collections",
+  "colorsys", "contextlib", "copy", "csv", "dataclasses", "datetime", "decimal", "difflib", "enum",
+  "errno", "fnmatch", "fractions", "functools", "getpass", "gettext", "hashlib", "heapq", "hmac",
+  "html", "ipaddress", "itertools", "json", "keyword", "locale", "math", "numbers",
+  "operator", "platform", "pprint", "queue", "random", "re", "secrets", "shlex", "statistics", "string",
+  "stat", "stringprep", "struct", "textwrap", "time", "token", "tokenize", "tomllib", "traceback",
+  "types", "typing", "typing_extensions", "unicodedata", "urllib.parse", "uuid", "warnings", "weakref",
+  "zlib", "__future__",
+]
+# Node modules, by the name require() or import gives ("node:" is dropped).
+javascript_safe_modules = [
+  "assert", "buffer", "crypto", "events", "punycode", "querystring", "string_decoder", "url", "util",
+]
+# Functions of packages, one by one, for a package too large to list as safe
+# or with a few functions that touch files. Each entry needs all three keys:
+#   function: the name as code reaches it ("numpy.save"); "X.*" covers every
+#     name under X, and a longer match wins.
+#   returns: a label for the type of what a call returns ("void" for None).
+#     Use the class's own name where there is one ("numpy.ndarray"): names under
+#     it are what code does with the value ("numpy.ndarray.sum"); calling the
+#     value itself is "<label>.__call__".
+#   report: true keeps the finding for a use of it (only the return type is
+#     known); false makes it safe apart from its behaviors.
+# A package or label named here is no longer reported where it is imported:
+# each of its names that no entry covers is reported where it is used.
+# Extend with extend_python_functions. For example:
+#   { function = "numpy.array",     returns = "numpy.ndarray", report = false },
+#   { function = "numpy.ndarray.*", returns = "numpy.ndarray", report = false },
+#   { function = "numpy.sum",       returns = "numpy.ndarray", report = false },
+#   { function = "numpy.load",      returns = "numpy.ndarray", report = false },
+#   { function = "numpy.save",      returns = "void",          report = false },
+# The defaults describe this package itself: it computes, and reads the
+# filesystem only through LocalEvidence (an Analyzer's default evidence) and
+# the configuration and policy files it is given.
+python_functions = [
+  # Everything else of command_inspector only computes.
+  { function = "command_inspector.*", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Value.*", returns = "command_inspector.Value", report = false },
+  # An Analyzer reads, through its evidence, what the analyzed command names
+  # (LocalEvidence, the default, reads the host's files; MemoryEvidence none).
+  { function = "command_inspector.Analyzer", returns = "command_inspector.Analyzer", report = false },
+  { function = "command_inspector.api.Analyzer", returns = "command_inspector.Analyzer", report = false },
+  { function = "command_inspector.Analyzer.*", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence", returns = "command_inspector.LocalEvidence", report = false },
+  { function = "command_inspector.core.evidence.LocalEvidence", returns = "command_inspector.LocalEvidence", report = false },
+  { function = "command_inspector.LocalEvidence.*", returns = "command_inspector.Value", report = false },
+  # The evidence an Analyzer holds (LocalEvidence unless it was given another).
+  { function = "command_inspector.Analyzer.evidence", returns = "command_inspector.LocalEvidence", report = false },
+  { function = "command_inspector.core.evidence.Evidence", returns = "command_inspector.Evidence", report = false },
+  { function = "command_inspector.Evidence.*", returns = "command_inspector.Value", report = false },
+  # Configuration and policy files.
+  { function = "command_inspector.load_config", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.config.load_config", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.policy.load_policy", returns = "command_inspector.Value", report = false },
+  # The functions that read (their behaviors follow).
+  { function = "command_inspector.Analyzer.analyze", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.analyze_report", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.analyze_json", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.trace", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.analyze_file", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.analyze_file_report", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.trace_file", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence.stat", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence.head", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence.read", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence.list", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.LocalEvidence._read", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.evidence.stat", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.evidence.head", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.evidence.read", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Analyzer.evidence.list", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Evidence.stat", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Evidence.head", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Evidence.read", returns = "command_inspector.Value", report = false },
+  { function = "command_inspector.Evidence.list", returns = "command_inspector.Value", report = false },
+  # A configuration table may name policy files, which are read: not described here.
+  { function = "command_inspector.AnalyzerConfig.from_mapping", returns = "command_inspector.Value", report = true },
+  { function = "command_inspector.config.AnalyzerConfig.from_mapping", returns = "command_inspector.Value", report = true },
+]
+# What a listed function does with its arguments. Each entry: function (as
+# listed above), action, index (the argument's position from 0; -1 for keyword
+# only), and optionally keyword (its name), when and when_missing.
+#   none: nothing (the function is safe); read, write, append, delete, list:
+#     the argument is a path or an open file; execute: it runs code from data
+#     the analysis cannot read (execution.unresolved); accepts: with type = a
+#     label, the argument may be that type; any other value there is handed
+#     to code that is not followed.
+#   when: the behavior applies only when the argument equals this value
+#     (possible when its value is unknown); when_missing: whether it applies
+#     when the argument is not given (default false).
+#   rest = true: the behavior applies to the argument at index and to every
+#     one after it (a function taking *paths).
+# An argument with no entry is handed to code that is not followed, unless it
+# is plain data. For example:
+#   { function = "numpy.load", action = "read",    index = 0,  keyword = "file" },
+#   { function = "numpy.load", action = "execute", index = -1, keyword = "allow_pickle",
+#     when = true, when_missing = false },
+#   { function = "numpy.save", action = "write",   index = 0,  keyword = "file" },
+#   { function = "numpy.save", action = "accepts", index = 1,  keyword = "arr", type = "numpy.ndarray" },
+python_behaviors = [
+  # An analysis reads around its working directory (with the default evidence, the host's files).
+  { function = "command_inspector.Analyzer.analyze", action = "read", index = 1, keyword = "cwd" },
+  { function = "command_inspector.Analyzer.analyze_report", action = "read", index = 1, keyword = "cwd" },
+  { function = "command_inspector.Analyzer.analyze_json", action = "read", index = 1, keyword = "cwd" },
+  { function = "command_inspector.Analyzer.trace", action = "read", index = 1, keyword = "cwd" },
+  # The file analyzed, and around the folder it runs from.
+  { function = "command_inspector.Analyzer.analyze_file", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.analyze_file_report", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.trace_file", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.analyze_file", action = "read", index = -1, keyword = "cwd" },
+  { function = "command_inspector.Analyzer.analyze_file_report", action = "read", index = -1, keyword = "cwd" },
+  { function = "command_inspector.Analyzer.trace_file", action = "read", index = -1, keyword = "cwd" },
+  # Evidence reads the path it is asked about.
+  { function = "command_inspector.LocalEvidence.stat", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.LocalEvidence.head", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.LocalEvidence.read", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.LocalEvidence.list", action = "list", index = 0, keyword = "path" },
+  { function = "command_inspector.LocalEvidence._read", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.evidence.stat", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.evidence.head", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.evidence.read", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Analyzer.evidence.list", action = "list", index = 0, keyword = "path" },
+  { function = "command_inspector.Evidence.stat", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Evidence.head", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Evidence.read", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.Evidence.list", action = "list", index = 0, keyword = "path" },
+  # Configuration and policy files (load_policy: each overlay, a path or a table).
+  { function = "command_inspector.load_config", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.config.load_config", action = "read", index = 0, keyword = "path" },
+  { function = "command_inspector.policy.load_policy", action = "read", index = 0, rest = true },
+]
+# The same for JavaScript; a keyword is a property of an options object.
+javascript_functions = []
+javascript_behaviors = []
+# Functions the language itself calls, not the code: a subclass runs its
+# base's __init_subclass__, print() runs __str__, o.x = 1 runs a setter. A
+# function whose name matches one of these regular expressions and that the
+# analysis did not see run is analyzed once at the end, as possible, with
+# unknown arguments. JavaScript accessors are named "get x" and "set x", and
+# computed method names keep their brackets ("[Symbol.iterator]").
+# Extend with extend_python_hooks; set python_hooks = [] for none.
+python_hooks = ["^__\\w+__$"]
+javascript_hooks = [
+  "^(get|set) ",
+  "^(toString|toLocaleString|valueOf|toJSON|then|handleEvent)$",
+  "^\\[Symbol\\.\\w+\\]$",
 ]

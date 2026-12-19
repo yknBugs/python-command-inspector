@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import fnmatch
 
+from ..core.numbers import parse_int
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath
@@ -99,7 +100,7 @@ class Find:
                 if word in ("-name", "-iname", "-type"):
                     start_tests.append((word, values[0].known))
                 if word == "-mindepth":
-                    mindepth = int(values[0].known) if (values[0].known or "").isdigit() else 0
+                    mindepth = parse_int(values[0].known) if (values[0].known or "").isdigit() else 0
                 if word in _TESTS and word not in ("-maxdepth",) or word == "-mindepth" or word in _FILE_TESTS \
                         or _newer(word):
                     selective = selective or not (word == "-mindepth" and values[0].known == "0")

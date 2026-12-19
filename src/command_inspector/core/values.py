@@ -108,6 +108,27 @@ def _bounded(text: Text, limits: Limits, origin: str) -> Text:
     return text if length <= limits.value_bytes else widen((text,), origin, keep=min(256, limits.value_bytes))
 
 
+def concat(texts: Iterable[Text], limit: int, origin: str) -> Text:
+    """The texts one after another, joined once (adding them one by one is
+    quadratic). Past ``limit`` characters of known text the rest is not
+    built: the result widens, with the tags of every part."""
+    segments: list = []
+    length = 0
+    rest: list[Text] = []
+    for text in texts:
+        if length > limit:
+            rest.append(text)
+            continue
+        segments.extend(text.segments)
+        length += sum(len(s) for s in text.segments if isinstance(s, str))
+    joined = Text(segments)
+    if length <= limit:
+        return joined
+    tags = tags_of(rest)
+    tail = Text.opaque(TextKind.ANY, origin, tags=tags) if tags else EMPTY
+    return widen((joined,), origin, keep=min(256, limit)) + tail
+
+
 def widen(texts: Iterable[Text], origin: str, keep: int | None = None) -> Text:
     """One text that covers every given text.
 

@@ -28,7 +28,8 @@ def budget(trace):
 @pytest.mark.parametrize("line, shell", [
     ("rm -rf " + " ".join(f"f{i}" for i in range(20000)) + "; rm -rf /etc", "bash"),
     ("Remove-Item " + ",".join(f"/w/f{i}" for i in range(20000)) + "; Remove-Item -Recurse /etc", "pwsh"),
-    ("del " + " ".join(f"f{i}" for i in range(20000)) + " & rd /s /q C:\\Windows", "cmd"),
+    # cmd runs no line longer than 8191 characters: 1000 arguments fit.
+    ("del " + " ".join(f"f{i}" for i in range(1000)) + " & rd /s /q C:\\Windows", "cmd"),
 ], ids=["bash", "pwsh", "cmd"])        # the lines themselves are too long for a test id (see conftest)
 def test_too_many_arguments_is_analyzed_in_part_and_what_follows_is(line, shell):
     trace, report, seconds = analyze(line, shell)
@@ -44,7 +45,7 @@ def test_the_argument_budget_is_configurable():
 
 @pytest.mark.parametrize("line, shell", [
     ("rm -rf " + " ".join(["/etc"] * 8192), "bash"),
-    ("rd /s /q " + " ".join(["C:\\Windows"] * 8192), "cmd"),
+    ("rd /s /q " + " ".join(["C:\\Windows"] * 700), "cmd"),         # within cmd's 8191 characters
     ("Remove-Item -Recurse " + ",".join(["/etc"] * 8192), "pwsh"),
 ], ids=["bash", "cmd", "pwsh"])
 def test_repeated_arguments_count_once(line, shell):
@@ -92,3 +93,18 @@ def test_a_value_of_many_unknown_pieces_stays_fast(shell, line):
     # Each piece may be empty; splitting them all would double the work per piece.
     _, _, seconds = analyze(line, shell)
     assert seconds < 5
+
+
+@pytest.mark.parametrize("line", ["echo " + "a " * 2000, "printf '%s\\n' " + "a " * 2000, "test " + "a " * 2000],
+                         ids=["echo", "printf", "test"])
+def test_a_builtin_that_prints_does_not_run_over_the_argument_budget(line):
+    # What it prints depends on every argument: none is left out to give a wrong output as a known one.
+    trace, _, seconds = analyze(line + " > f")
+    assert budget(trace) and seconds < 5
+    assert not [e for e in trace.effects if e.action is Action.WRITE and e.content is not None
+                and e.content.single is not None and e.content.single.known is not None]
+
+
+def test_a_builtin_that_changes_the_shell_runs_with_every_argument():
+    trace, _, _ = analyze("set -- " + "x " * 2000 + "; echo $#")
+    assert [e.content.describe() for e in trace.effects if e.action is Action.OUTPUT] == ["2000\n"]

@@ -258,3 +258,16 @@ def test_pr_column_and_page_forms_are_options_until_the_end_of_options():
 def test_getconf_reads_no_file_it_names():
     effects = Analyzer(evidence=MemoryEvidence(TEXT_FILES)).trace("getconf PATH_MAX /etc", "/w").effects
     assert [e.action for e in effects if e.action is Action.READ] == [Action.READ]      # the system query only
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("echo a | xclip -sel clip", []),
+    ("echo a | xclip -selection clipboard", []),
+    ("xclip -o -sel c", []),
+    ("xclip -in -selection primary a.txt", []),
+    ("xclip -se c", ["execution.unknown-option"]),             # -selection or -sensitive
+    ("xsel -bi", []),
+    ("xsel --clipboard --output", []),
+], ids=["sel", "selection", "out", "in-file", "ambiguous", "xsel", "xsel-long"])
+def test_clipboard_tools(line, expected):
+    assert rules(line) == expected

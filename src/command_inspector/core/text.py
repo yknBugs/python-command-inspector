@@ -108,6 +108,7 @@ class Glob:
 
 Segment = str | Opaque | Glob
 
+_SPACE = re.compile(r"\s")
 _GLOB_PIECE = re.compile(r"\*|\?|\[(?:!|\^)?\]?[^\]]*\]")
 
 
@@ -116,15 +117,21 @@ class Text:
     segments: tuple[Segment, ...]
 
     def __init__(self, segments: Iterable[Segment] = ()):
+        # Adjacent strings are joined once per run: adding them one by one
+        # copies the run each time (quadratic for many pieces).
         merged: list[Segment] = []
+        run: list[str] = []
         for segment in segments:
             if isinstance(segment, str):
-                if not segment:
-                    continue
-                if merged and isinstance(merged[-1], str):
-                    merged[-1] = merged[-1] + segment
-                    continue
+                if segment:
+                    run.append(segment)
+                continue
+            if run:
+                merged.append(run[0] if len(run) == 1 else "".join(run))
+                run = []
             merged.append(segment)
+        if run:
+            merged.append(run[0] if len(run) == 1 else "".join(run))
         object.__setattr__(self, "segments", tuple(merged))
 
     def candidates(self) -> tuple[str, ...]:
@@ -315,6 +322,6 @@ class Arg:
     def describe(self) -> str:
         text = self.text.describe()
         known = self.text.known
-        if known is not None and (not known or any(c.isspace() for c in known)):
+        if known is not None and (not known or _SPACE.search(known)):
             text = repr(known)
         return text + ("..." if self.spread else "")

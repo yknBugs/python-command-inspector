@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from ..core.numbers import parse_int
 from ..core.effects import Span
 from ..core.limits import Limits, SourceTooLarge
 from . import ast
@@ -161,7 +162,10 @@ class _Parser:
             elif c == "<" and self.peek(1) == "#":
                 end = src.find("#>", self.pos + 2)
                 if end < 0:
-                    raise self.error("missing end of block comment")
+                    # The comment runs to the end of the script: a syntax error, wherever it starts.
+                    self.record(ast.Unsupported("missing end of block comment", True, Span(self.pos, len(src))))
+                    self.pos = len(src)
+                    return
                 self.pos = end + 2
             else:
                 return
@@ -715,11 +719,14 @@ class _Parser:
 
     def parameter(self) -> ast.CommandParameter | None:
         """``-Name``, ``-Name:value``. Returns None (and moves nothing) when the
-        token is an ordinary argument such as ``-5`` or ``--name="a b"``."""
+        token is an ordinary argument such as ``-5`` or ``--name="a b"``.
+        Two dashes never start a parameter (PowerShell's tokenizer scans
+        ``--format=csv,noheader`` as a generic token), so a comma after one
+        continues an array argument; after ``-x=a`` it is a syntax error."""
         start = self.pos
         index = self.pos + 1
-        while index < len(self.src) and self.src[index] in DASHES:
-            index += 1
+        if index < len(self.src) and self.src[index] in DASHES:
+            return None
         if index >= len(self.src) or not (self.src[index].isalpha() or self.src[index] in "_?"):
             return None
         while index < len(self.src) and self.src[index] not in _ARGUMENT_END and self.src[index] != ":":
@@ -948,7 +955,9 @@ class _Parser:
             digits = self.src[self.pos + 1:end] if end > 0 else ""
             if re.fullmatch(r"[0-9A-Fa-f]{1,6}", digits) and int(digits, 16) <= 0x10FFFF:
                 self.pos = end + 1
-                return chr(int(digits, 16))
+                value = int(digits, 16)
+                # A lone UTF-16 surrogate: .NET keeps it, but it is no character once written out.
+                return "\ufffd" if 0xD800 <= value <= 0xDFFF else chr(value)
             raise self.error("invalid unicode escape")
         return _ESCAPES.get(following, following)
 
@@ -1583,10 +1592,10 @@ def _number(text: str, span: Span) -> ast.Number | None:
     value: int | float | None
     try:
         if match.group("hex"):
-            value = int(match.group("hex"), 16)
+            value = parse_int(match.group("hex"), 16)
         else:
             digits = match.group("dec")
-            value = float(digits) if any(c in digits for c in ".eE") else int(digits)
+            value = float(digits) if any(c in digits for c in ".eE") else parse_int(digits)
             if match.group("type") and match.group("type").lower() == "d":
                 value = float(value)
         if match.group("mult"):

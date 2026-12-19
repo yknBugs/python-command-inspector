@@ -39,7 +39,8 @@ def file_language(name: str, content: str) -> str | None:
 
 
 def run_code(language: str, source: str, ctx: Context, state: State, io: Io, nested,  # type: ignore[no-untyped-def]
-             *, origin: str, base: Text | None = None, dialect: str | None = None) -> Outcome:
+             *, origin: str, base: Text | None = None, dialect: str | None = None,
+             file: str | None = None) -> Outcome:
     """What ``source`` in ``language`` does. ``origin`` names it in
     diagnostics; ``base`` is the folder JavaScript's ``require("./x")``
     starts from; ``dialect`` is the SQL dialect (sqlglot's name)."""
@@ -52,7 +53,7 @@ def run_code(language: str, source: str, ctx: Context, state: State, io: Io, nes
     call = Invocation(language, (), Value.opaque(TextKind.ANY, "standard input"), cwd, state.environment(),
                       ctx.fs(state), _PathTools(ctx, state), ctx.limits)
     if language == "python":
-        result = python_code(call, source, origin)
+        result = python_code(call, source, origin, Text.literal(file) if file is not None else None)
     elif language == "javascript":
         result = javascript_code(call, source, origin, base)
     else:

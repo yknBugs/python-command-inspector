@@ -5,7 +5,6 @@ Every target is a small frozen record. Files are classified once, here, by
 """
 from __future__ import annotations
 
-import ntpath
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -35,12 +34,14 @@ class Stream(Enum):
 
 class UnknownReason(Enum):
     UNMODELED_COMMAND = "unmodeled_command"
+    UNMODELED_API = "unmodeled_api"              # code uses a module or function not modeled (python: os.fork)
     UNRESOLVED_COMMAND = "unresolved_command"
     UNSUPPORTED_ARGUMENTS = "unsupported_arguments"
     UNRESOLVED_OPTIONS = "unresolved_options"    # a word that may be an option (rm $OPTS f)
     UNMODELED_OPTIONS = "unmodeled_options"      # an option the command's model does not know (rm --frobnicate)
     AMBIGUOUS_ARGUMENTS = "ambiguous_arguments"  # words that may be options or operands of the shell (set $X)
-    UNSUPPORTED_SYNTAX = "unsupported_syntax"
+    UNSUPPORTED_SYNTAX = "unsupported_syntax"    # recognized syntax whose behavior is not modeled
+    UNRESOLVED_SYNTAX = "unresolved_syntax"      # syntax the analysis did not process at all (core/coverage.py)
     SYNTAX_ERROR = "syntax_error"
     BUDGET_EXCEEDED = "budget_exceeded"
     CODE_UNAVAILABLE = "code_unavailable"     # eval/source/script text cannot be read
@@ -508,7 +509,13 @@ class TargetClassifier:
         target = shape(path)
         home = self.home.get(path.style)
         whitelisted, whitelist = match_any(paths.whitelisted, target, home)
-        sensitive, sensitive_patterns = match_any(paths.sensitive, target, home, recursive=recursive)
+        sensitive_list = paths.sensitive
+        if whitelisted is Match.YES:
+            # A whitelisted folder inside a sensitive one (/var/tmp in /var) is not sensitive because of
+            # that folder; patterns that are not about a folder above it (*/.git/*) still apply.
+            folders = [p.anchor(path.style, home) for p in paths.whitelisted if p.text in whitelist]
+            sensitive_list = tuple(p for p in paths.sensitive if not _above(p.anchor(path.style, home), folders))
+        sensitive, sensitive_patterns = match_any(sensitive_list, target, home, recursive=recursive)
         critical, critical_patterns = match_any(paths.critical, target, home, recursive=recursive)
         workspace = contains(target, self.workspace)
         every_entry = bool(path.parts) and path.parts[-1].segments == (Glob("*"),)
@@ -518,7 +525,7 @@ class TargetClassifier:
             # not because "*" might be named AGENTS.md.
             folder = shape(path.parent)
             if sensitive is Match.MAYBE:
-                sensitive, sensitive_patterns = match_any(paths.sensitive, folder, home, recursive=True)
+                sensitive, sensitive_patterns = match_any(sensitive_list, folder, home, recursive=True)
             if critical is not Match.YES:
                 whole, whole_patterns = match_any(paths.critical, folder, home)
                 if whole is Match.YES:
@@ -546,7 +553,8 @@ class TargetClassifier:
             return None
         devices = self.policy.devices[path.style]
         if path.style is PathStyle.WINDOWS:
-            stem = ntpath.splitext(known.rsplit("\\", 1)[-1])[0].rstrip(" ").casefold()
+            # The name before the first dot: NUL.txt and NUL.tar.gz are both the null device.
+            stem = known.replace("/", "\\").rsplit("\\", 1)[-1].split(".", 1)[0].rstrip(" ").casefold()
             if stem in {name.casefold() for name in devices.null}:
                 return DeviceKind.NULL
             if stem in {name.casefold() for name in devices.terminal}:
@@ -574,3 +582,13 @@ class TargetClassifier:
             if isinstance(device, Stream):
                 return TerminalTarget(device)
         return FileTarget(path, self.location(path))
+
+
+def _above(anchor: str | None, folders: list) -> bool:
+    """Whether ``anchor`` (a sensitive pattern's folder) is above one of the
+    whitelisted ``folders``: /var for /var/tmp."""
+    if anchor is None:
+        return False
+    base = anchor.rstrip("/\\")
+    return any(f is not None and len(f.rstrip("/\\")) > len(base) and f[len(base):len(base) + 1] in ("/", "\\")
+               and f.casefold().startswith(base.casefold()) for f in folders)

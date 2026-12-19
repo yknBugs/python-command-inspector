@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
+from ..core.numbers import parse_int
 from ..core.effects import Action, Effect
 from ..core.targets import ContentTarget, FileTarget, TerminalTarget, VariableTarget
 from ..core.text import Opaque
@@ -21,7 +22,7 @@ def world_writable(mode: str) -> bool:
     """A chmod mode that lets every user write: 777, 666, o+w, a=rwx. A
     plain +w obeys the umask, so it does not count."""
     if _OCTAL.fullmatch(mode):
-        return bool(int(mode, 8) & 0o002)
+        return bool(parse_int(mode, 8) & 0o002)
     for clause in mode.split(","):
         match = _CLAUSE.fullmatch(clause)
         if match is None:

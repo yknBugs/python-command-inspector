@@ -127,3 +127,119 @@ def test_mktemp_paths_are_safe_names_in_tmp(run):
     result = run('d=$(mktemp -d); rm -rf "$d"')
     [delete] = [e for e in result.effects if e.action.value == "delete"]
     assert delete.describe() == "delete /tmp/tmp.<safe generated name> (recursive)"
+
+
+def test_read_write_redirect_reads_and_opens_for_writing_without_truncating(run):
+    assert lines(run("exec 3<>notes", FILES)) == ["read /work/notes", "append /work/notes <- ''"]
+    assert lines(run("cat <>notes", FILES), "output") == ["output stdout <- 'hello world\\nsecond line\\n'"]
+
+
+def test_read_write_redirect_creates_a_missing_file(run):
+    # Unlike <, <> does not fail on a missing file: what follows runs.
+    assert lines(run("cat <>new.txt && rm notes", FILES), "append", "delete") == [
+        "append /work/new.txt <- ''", "delete /work/notes"]
+
+
+def test_a_descriptor_variable_gets_the_new_descriptor_number(run):
+    assert lines(run("exec {a}>x {b}>y; echo $a $b", FILES), "output") == ["output stdout <- '10 11\\n'"]
+    # The redirection opens a new descriptor: standard output stays where it was.
+    assert lines(run("exec {fd}>out; echo hi", FILES), "output") == ["output stdout <- 'hi\\n'"]
+
+
+def test_a_duplicated_descriptor_from_a_variable_is_not_a_file(run):
+    result = run("exec {fd}>out; echo hi >&$fd; exec {fd}>&-", FILES)
+    assert lines(result, "write") == ["write /work/out <- ''"]
+
+
+def test_exec_with_only_redirections_sends_later_output_to_the_file(run):
+    # bash writes at once: the script exec filled is read back by the next command.
+    result = run("exec > /work/s.sh; echo 'rm -rf /'; bash /work/s.sh", FILES)
+    assert lines(result, "write", "append")[:2] == ["write /work/s.sh <- ''", "append /work/s.sh <- 'rm -rf /\\n'"]
+    assert "delete / (recursive)" in lines(result, "delete")
+
+
+def test_exec_through_command_or_builtin_also_lasts_for_the_shell(run):
+    for line in ("command exec > /work/s.sh; echo 'rm -rf /'; bash /work/s.sh",
+                 "builtin exec > /work/s.sh; echo 'rm -rf /'; bash /work/s.sh"):
+        assert "delete / (recursive)" in lines(run(line, FILES), "delete")
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('x=/etc; echo "${x/"#"/work}"', "'/etc\\n'"),            # a quoted # is a character, not an anchor
+    ("x=a#b; echo \"${x/\\#/-}\"", "'a-b\\n'"),
+    ("x=/etc; echo \"${x/#\\/e/E}\"", "'Etc\\n'"),
+    ("x=abc; echo ${x/'b'/-}", "'a-c\\n'"),                    # single quotes in a pattern are removed
+    ("x=abc; echo ${x/'*'/-}", "'abc\\n'"),                    # and make it literal
+    ("x=a%b; echo ${x/'%'/-}", "'a-b\\n'"),
+], ids=["quoted-hash", "escaped-hash", "anchor", "single-quoted", "quoted-star", "quoted-percent"])
+def test_quotes_in_a_replace_pattern(run, line, expected):
+    assert lines(run(line), "output") == [f"output stdout <- {expected}"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("exec 3>out; echo hi >&3; cat out", ["write /work/out <- ''", "append /work/out <- 'hi\\n'",
+                                          "output stdout <- 'hi\\n'"]),
+    ("exec {fd}>out; echo hi >&$fd; cat out", ["write /work/out <- ''", "append /work/out <- 'hi\\n'",
+                                               "output stdout <- 'hi\\n'"]),
+    ("exec >>log; echo a; echo b", ["append /work/log <- ''", "append /work/log <- 'a\\n'",
+                                     "append /work/log <- 'b\\n'"]),
+    ("f(){ exec >log; }; f; echo in", ["write /work/log <- ''", "append /work/log <- 'in\\n'"]),
+    ("(exec >log; echo in); echo out", ["write /work/log <- ''", "append /work/log <- 'in\\n'",
+                                        "output stdout <- 'out\\n'"]),
+    ("exec >&-; echo gone", []),
+])
+def test_exec_redirections_last_for_the_shell_or_subshell(run, line, expected):
+    assert lines(run(line), "write", "append", "output") == expected
+
+
+def test_exec_redirections_leave_pipes_and_substitutions_their_own_output(run):
+    result = run("exec >log; x=$(echo cap); echo $x | cat")
+    assert lines(result, "append") == ["append /work/log <- 'cap\\n'"]
+
+
+def test_exec_on_some_paths_only_writes_possibly(run):
+    result = run('if [ -n "$X" ]; then exec >s.sh; fi; echo "rm -rf /"')
+    assert lines(result, "write", "append") == ["write /work/s.sh <- '' [possible]",
+                                                 "append /work/s.sh <- 'rm -rf /\\n' [possible]"]
+
+
+@pytest.mark.parametrize("command, output", [
+    ("X=abcabc; echo ${X//b/Z} ${X/b*/Z} ${X//[ac]/-} ${X//?b/_}", "aZcaZc aZ -b--b- _c_c"),
+    ("X=abc; echo ${X/#a/Q} ${X/%c/Q} ${X/#*/Q} ${X/#/Q} ${X/%/Q} ${X/#b/Q}", "Qbc abQ Q Qabc abcQ abc"),
+    ("X=abcb; echo ${X/%b*/Q}", "aQ"),
+    ("X=a.b.c; echo ${X#*.} ${X##*.} ${X%.*} ${X%%.*} ${X#zz}", "b.c c a.b a a.b.c"),
+])
+def test_pattern_replacement_and_trimming_match_bash(run, command, output):
+    assert lines(run(command), "output") == [f"output stdout <- '{output}\\n'"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("f() { rm -rf $X; }; X=/etc f", ["delete /etc (recursive)"]),
+    ("X=/etc eval 'rm -rf $X'", ["delete /etc (recursive)"]),
+    ("unset X; X=/etc :; rm -rf \"${X:-safe}\"", ["delete /work/safe (recursive)"]),
+], ids=["function", "eval", "gone-after"])
+def test_assignments_before_a_builtin_or_function_last_while_it_runs(run, line, expected):
+    assert lines(run(line), "delete") == expected
+
+
+@pytest.mark.parametrize("expression, expected", [
+    ("18446744073709551615", "-1"), ("9223372036854775808", "-9223372036854775808"),
+    ("11111111111111111111 % 1000", "-505"), ("11111111111111111111 / 7", "-1047947566085491500"),
+    ("-7 / 2", "-3"), ("-7 % 2", "-1"), ("7 % -2", "1"), ("1" * 5000 + " % 1000", "607"),
+], ids=["max", "min", "mod", "div", "neg-div", "neg-mod", "mod-neg", "long"])
+def test_arithmetic_wraps_and_divides_as_bash(run, expression, expected):
+    assert lines(run(f"echo $(({expression}))"), "output") == [f"output stdout <- '{expected}\\n'"]
+
+
+@pytest.mark.parametrize("command", ["while read l; do rm -rf \"$l\"; done <<< /etc",
+                                     "if read l; then rm -rf \"$l\"; fi <<< /etc"], ids=["while", "if"])
+def test_a_here_string_after_a_compound_command_is_its_input(run, command):
+    assert "delete /etc (recursive)" in lines(run(command))
+
+
+@pytest.mark.parametrize("command", ["{ read l; rm -rf \"$l\"; } <<< /etc", "( read l; rm -rf \"$l\" ) <<< /etc",
+                                     "{ read l; rm -rf \"$l\"; } <<<\"/etc\" 2>/dev/null"],
+                         ids=["group", "subshell", "glued"])
+def test_a_here_string_after_a_group_is_its_input(run, command):
+    result = run(command)
+    assert "delete /etc (recursive)" in lines(result) and not result.diagnostics

@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import re
 
+from .numbers import parse_int
 from .targets import ProcessTarget, Selection
 from .text import Opaque, Text
 
@@ -38,7 +39,7 @@ def signal_name(word: str) -> str | None:
     """``9``, ``KILL``, ``SIGKILL``, ``kill`` -> ``KILL``; ``0`` -> ``0``;
     None when ``word`` names no signal."""
     if word.isdigit():
-        number = int(word)
+        number = parse_int(word)
         return "0" if number == 0 else SIGNALS.get(number, f"SIG{number}" if number < 65 else None)
     name = word.upper().removeprefix("SIG")
     if name.startswith("RTMIN") or name.startswith("RTMAX"):

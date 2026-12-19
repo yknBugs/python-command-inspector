@@ -44,3 +44,16 @@ def test_a_policy_cannot_be_changed_after_loading():
         policy.variables["bash"] = None
     with pytest.raises(AttributeError):
         policy.devices.clear()
+
+
+@pytest.mark.parametrize("mapping, message", [
+    ([], "must be a table"), ({"rules": []}, "rules must be a table"), ({"rules": 5}, "rules must be a table"),
+    ({"rules": {"disabled": 5}}, "list of rule ids"), ({"rules": {"disabled": "file.*"}}, "list of rule ids"),
+    ({"limits": []}, "limits must be a table"), ({"limits": {"steps": "5"}}, "positive integer"),
+    ({"limits": {5: 1}}, "unknown limits"), ({"shell": 5}, "shell must be a string"),
+], ids=["list", "rules-list", "rules-int", "disabled-int", "disabled-str", "limits-list", "limit-str", "limit-key",
+        "shell"])
+def test_a_malformed_configuration_is_a_configuration_error(mapping, message):
+    from command_inspector import ConfigurationError
+    with pytest.raises(ConfigurationError, match=message):
+        AnalyzerConfig.from_mapping(mapping)

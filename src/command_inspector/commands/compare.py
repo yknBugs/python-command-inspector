@@ -8,7 +8,7 @@ from ..core.state import Status
 from ..core.text import Opaque, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
 from .base import CodeRun, CommandResult, Invocation, broken, information, unmodeled_options
-from .cat import read_target
+from .cat import listed_names, read_target
 from .options import OptionSpec, parse
 
 
@@ -88,10 +88,11 @@ class Sort:
             return information(call)
         result = CommandResult()
         statuses: set[Status] = set()
-        for option in ("--random-source", "--files0-from"):
-            for value in parsed.options.get(option, []):
-                if value is not None and value.known != "-":
-                    result.effects.append(Effect(Action.READ, call.paths.target(value.text)))
+        for value in parsed.options.get("--random-source", []):
+            if value is not None and value.known != "-":
+                result.effects.append(Effect(Action.READ, call.paths.target(value.text)))
+        listed = [name for value in parsed.options.get("--files0-from", []) if value is not None
+                  for name in listed_names(call, value, result, call.limits.arguments)]
         program = parsed.value("--compress-program")
         if program is not None:
             result.runs.append(CodeRun(program.known, certain=False) if program.known is not None else
@@ -103,6 +104,10 @@ class Sort:
                 contents.append(call.stdin)
                 continue
             content, status = read_target(call, operand.text, result)
+            contents.append(content)
+            statuses.add(status)
+        for name in listed:                     # the files --files0-from names, sorted with the rest
+            content, status = read_target(call, name, result)
             contents.append(content)
             statuses.add(status)
         if not parsed.operands and not parsed.has("--files0-from"):

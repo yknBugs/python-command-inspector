@@ -101,3 +101,9 @@ def test_files_in_a_copied_tree_are_no_longer_known_missing():
     assert "execution.missing" not in found and "execution.code-unavailable" in found
     found = {f.rule for f in analyzer.analyze_report("cp -r d e && bash e/f", "/work").findings}
     assert "execution.missing" not in found
+
+
+def test_input_redirection_is_read_after_the_output_is_emptied(run):
+    # "cat < f > f": bash opens both, then cat reads the already empty f.
+    result = run("cat < old.txt > old.txt", FILES)
+    assert lines(result, "write") == ["write /work/old.txt <- ''"]

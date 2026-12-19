@@ -31,8 +31,8 @@ def test_negation_covers_the_whole_pipeline():
 
 
 @pytest.mark.parametrize("source, assignments, words", [
-    ("time A=1 B=$X ls -l", ["A", "B"], ["time", "ls", "-l"]),
-    ("time -p LC_ALL=C grep x f", ["LC_ALL"], ["time", "-p", "grep", "x", "f"]),
+    ("time A=1 B=$X ls -l", ["A", "B"], ["ls", "-l"]),     # the reserved word times them: not a word
+    ("time -p LC_ALL=C grep x f", ["LC_ALL"], ["grep", "x", "f"]),
     ("time A=1", ["A"], []),                                  # a timed assignment
     ("'time' A=1 ls", [], ["time", "A=1", "ls"]),             # quoted: the time program
     ("ls A=1", [], ["ls", "A=1"]),
@@ -60,6 +60,57 @@ def test_unterminated_heredoc_is_closed():
     result = parse("cat <<EOF\nhello")
     assert isinstance(result.root, ast.SimpleCommand)
     assert result.root.redirects[0].op is ast.RedirectOp.HEREDOC
+
+
+@pytest.mark.parametrize("source", [
+    "case x in a) :;;& esac", "case x in a) :;& esac", "case x in\n  a) echo a\n  ;;&\nesac",
+    "exec {fd}<>file", "exec 3<>file; echo hi", "cat <>file", "exec {fd}>&-",
+])
+def test_syntax_the_grammar_lacks_parses_without_errors(source):
+    assert parse(source).errors == []
+
+
+def test_read_write_redirect():
+    [redirect] = parse("exec 3<>file").root.redirects
+    assert (redirect.op, redirect.fd, redirect.target.literal) == (ast.RedirectOp.READ_WRITE, 3, "file")
+
+
+def test_read_write_text_in_quotes_is_kept():
+    root = parse('echo "<>" 3<>f').root
+    assert [w.literal for w in root.words] == ["echo", "<>"]
+    assert root.redirects[0].op is ast.RedirectOp.READ_WRITE
+
+
+@pytest.mark.parametrize("source, name, op", [
+    ("exec {fd}<>file", "fd", ast.RedirectOp.READ_WRITE),
+    ("exec {out}>log", "out", ast.RedirectOp.WRITE),
+    ("exec {fd}>&-", "fd", ast.RedirectOp.DUPLICATE_OUTPUT),
+])
+def test_a_descriptor_variable_names_the_redirect_and_is_not_a_word(source, name, op):
+    root = parse(source).root
+    assert [w.literal for w in root.words] == ["exec"]
+    assert [(r.fd_var, r.op) for r in root.redirects] == [(name, op)]
+
+
+def test_a_brace_word_before_a_space_is_a_word():
+    root = parse("echo {x} >f").root
+    assert [w.literal for w in root.words] == ["echo", "{x}"] and root.redirects[0].fd_var is None
+
+
+def test_the_last_case_terminator_before_esac_keeps_the_items():
+    [arm] = parse('case $x in a) echo ";;&";;& esac').root.arms
+    assert [w.literal for w in arm.body.words] == ["echo", ";;&"]
+
+
+@pytest.mark.parametrize("escape, text", [
+    ("\\u00e9", "\u00e9"), ("\\U0001F600", "\U0001F600"),
+    ("\\UFFFFFFFF", ""),                                  # past 31 bits: bash writes nothing
+    ("\\U7FFFFFFF", "\ufffd"), ("\\U00110000", "\ufffd"),  # bytes that are no character
+    ("\\uD800", "\ufffd"),
+])
+def test_ansi_c_unicode_escapes(escape, text):
+    [_, word] = parse(f"echo $'{escape}'").root.words
+    assert word.literal == text
 
 
 def test_c_style_for_becomes_a_while_loop():
@@ -199,3 +250,26 @@ def test_a_reserved_word_that_ends_a_construct_is_not_a_command(source):
 ])
 def test_a_reserved_word_quoted_or_in_its_construct_is_fine(source):
     assert parse(source).errors == []
+
+
+@pytest.mark.parametrize("source, words, fd", [
+    ("rm 0< /dev/null", ["rm"], 0), ("rm 0> x", ["rm"], 0), ("rm 0>> x", ["rm"], 0), ("rm a 0<&- b", ["rm", "a", "b"], 0),
+    ("rm 10> x", ["rm"], 10),
+    ("rm 0 > x", ["rm", "0"], None),     # a space: an argument
+    ('rm "0"> x', ["rm", "0"], None),    # quoted: an argument
+], ids=["read", "write", "append", "close", "ten", "spaced", "quoted"])
+def test_digits_glued_to_a_redirection_are_its_descriptor(source, words, fd):
+    root = parse(source).root
+    assert [w.literal for w in root.words] == words
+    assert root.redirects[0].fd == fd
+
+
+@pytest.mark.parametrize("source", ["00<", "01<", "?0<", "rm 00< x"], ids=["zero", "one", "glob", "command"])
+def test_a_descriptor_with_leading_zeros_does_not_break_the_parser(source):
+    parse(source)
+
+
+def test_without_braces_a_positional_parameter_is_one_digit(run):
+    from conftest import lines
+    result = run("set -- a b; echo $10 ${10} ${00} $00")
+    assert lines(result, "output") == ["output stdout <- 'a0 bash bash0\\n'"]

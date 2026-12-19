@@ -378,7 +378,7 @@ def test_syntax_errors_in_a_sourced_file_are_reported():
 
 
 @pytest.mark.parametrize("command, shell", [
-    ("select x in a b; do echo; done", "bash"), ("class A {}", "pwsh"), ("using module x", "pwsh"),
+    ("echo ${!x}", "bash"), ("class A {}", "pwsh"), ("using module x", "pwsh"),
     ("data { }", "pwsh"),
 ])
 def test_unsupported_syntax(command, shell):

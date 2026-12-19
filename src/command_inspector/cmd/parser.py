@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 
+from ..core.numbers import parse_int
 from ..core.effects import Span
 from ..core.limits import Limits, SourceTooLarge
 from . import ast
@@ -112,6 +113,8 @@ class _Line:
             if line is None:
                 return None
             self.s += line                      # the caret joins the next line
+            if self.i >= len(self.s):
+                return None                     # an empty last line
         if self.s[self.i] == "\n":              # an escaped line break is dropped
             self.i += 1
             if self.i >= len(self.s):
@@ -182,7 +185,7 @@ class _Line:
 
     def redirect(self, handle: int | None, start: int) -> ast.Redirect:
         if self.at().isdigit():
-            handle = int(self.at())
+            handle = parse_int(self.at())
             self.i += 1
         c = self.at()
         self.i += 1
@@ -197,7 +200,7 @@ class _Line:
             self.skip_delimiters()
             merge = None
             if self.at().isdigit():
-                merge = int(self.at())
+                merge = parse_int(self.at())
                 self.i += 1
             else:
                 self.error("redirection needs a handle after '&'", start)
@@ -236,7 +239,7 @@ class _Line:
             if c in "<>":
                 handle = None
                 if out and out[-1].isdigit() and not escaped_last and (len(out) == 1 or out[-2] in DELIMITERS):
-                    handle = int(out.pop())
+                    handle = parse_int(out.pop())
                 redirects.append(self.redirect(handle, self.i - (1 if handle is not None else 0)))
                 escaped_last = False
                 continue
@@ -438,8 +441,9 @@ class _Line:
             operand = self.word()
             if operand is None:
                 self.error(f"if {word} needs an operand", start)
-            else:
-                operands.append(operand)
+                self.rest_of_physical_line()
+                return ast.Unsupported(f"if {word} without an operand", Span(start, self.i))
+            operands.append(operand)
         else:
             left = self.word()
             while self.at() in " \t,;" and self.at():

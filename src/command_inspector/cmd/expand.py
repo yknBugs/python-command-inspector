@@ -23,6 +23,8 @@ from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import TypeVar
 
+from ..core.numbers import parse_int
+
 T = TypeVar("T")
 
 
@@ -36,6 +38,15 @@ class ExpansionError(ValueError):
     batch mode the whole script."""
 
 
+class LineTooLong(ValueError):
+    """The expanded line is longer than cmd accepts (LONGEST_LINE): it says
+    "The input line is too long." and runs none of it."""
+
+
+#: The longest command line cmd.exe runs, after expansion.
+LONGEST_LINE = 8191
+
+
 _SUBSTRING = re.compile(r"~([+-]?\d+)?(?:,([+-]?\d+))?%")
 _REPLACE = re.compile(r"(\*?)([^=]+)=([^%]*)%")
 _ARGUMENT = re.compile(r"~((?:[fdpnxsatz]|\$[^:%]+:)*)([0-9])", re.IGNORECASE)
@@ -43,11 +54,11 @@ _ARGUMENT = re.compile(r"~((?:[fdpnxsatz]|\$[^:%]+:)*)([0-9])", re.IGNORECASE)
 
 def substring(value: str, offset: str | None, length: str | None) -> str:
     size = len(value)
-    start = int(offset or 0)
+    start = parse_int(offset or "0")
     start = max(0, size + start) if start < 0 else min(start, size)
     if length is None:
         return value[start:]
-    count = int(length)
+    count = parse_int(length)
     end = size + count if count < 0 else start + count
     return value[start:max(start, min(end, size))]
 
@@ -62,20 +73,26 @@ def replace(value: str, star: bool, search: str, replacement: str) -> str:
 
 def expand(line: str, lookup: Callable[[str], str | T | None], *, mode: Mode,
            arguments: Callable[[int, str], str | T | None] | None = None,
-           derive: Callable[[T, str], T] | None = None) -> list[str | T]:
+           derive: Callable[[T, str], T] | None = None, longest: int | None = None) -> list[str | T]:
     """Expand ``line``. ``lookup(name)`` gives a variable's value or None when
     undefined (names are case-insensitive: fold them in ``lookup``).
     ``arguments(index, modifiers)`` gives batch arguments; index -1 is ``%*``;
     ``modifiers`` is empty for ``%1`` and starts with ``~`` for ``%~dp1``.
     ``derive(value, operation)`` handles ``:~`` and ``:s=r`` on a non-string
-    value; without it, such a value is passed through unchanged."""
+    value; without it, such a value is passed through unchanged.
+    ``longest``: past this many characters, LineTooLong (checked as values
+    are added, so a line that would be huge is never built)."""
     pieces: list[str | T] = []
     text: list[str] = []
     batch = mode is Mode.BATCH
+    added = [0]
 
     def emit(value: str | T | None) -> None:
         if value is None:
             return
+        added[0] += len(value) if isinstance(value, str) else 1
+        if longest is not None and added[0] > longest:
+            raise LineTooLong()
         if isinstance(value, str):
             text.append(value)
             return
@@ -104,14 +121,14 @@ def expand(line: str, lookup: Callable[[str], str | T | None], *, mode: Mode,
                 i += 2
                 continue
             if following.isdigit():
-                emit(arguments(int(following), "") if arguments else None)
+                emit(arguments(parse_int(following), "") if arguments else None)
                 i += 2
                 continue
             if following == "~":
                 match = _ARGUMENT.match(line, i + 1)
                 if match is None:
                     raise ExpansionError(f"invalid argument modifier at {line[i:i + 8]!r}")
-                emit(arguments(int(match[2]), "~" + match[1].lower()) if arguments else None)
+                emit(arguments(parse_int(match[2]), "~" + match[1].lower()) if arguments else None)
                 i = match.end()
                 continue
         end = i + 1
@@ -155,6 +172,8 @@ def expand(line: str, lookup: Callable[[str], str | T | None], *, mode: Mode,
         i += 1
     if text:
         pieces.append("".join(text))
+    if longest is not None and sum(len(p) if isinstance(p, str) else 1 for p in pieces) > longest:
+        raise LineTooLong()
     return pieces
 
 

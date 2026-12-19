@@ -23,7 +23,9 @@ def compile_pattern(pattern: Text, *, fold: bool = False, path: bool = False) ->
         if isinstance(segment, str):
             pieces.append(re.escape(segment))
         elif segment.pattern == "*":
-            pieces.append("[^/]*" if path else ".*")
+            star = "[^/]*" if path else ".*"
+            if not pieces or pieces[-1] != star:      # ** matches what * does; a run only backtracks
+                pieces.append(star)
         elif segment.pattern == "?":
             pieces.append("[^/]" if path else ".")
         else:
@@ -99,11 +101,15 @@ def _matches_partly(text: Text, pattern: Text, fold: bool) -> bool | None:
 
 
 def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathStyle,
-                    limits: Limits) -> list[Text] | None:
+                    limits: Limits, *, dotglob: bool = False, nocase: bool = False,
+                    globstar: bool = False) -> list[Text] | None:
     """Expand a glob against the filesystem view.
 
     Returns the sorted matches, ``[]`` when nothing matches, or ``None`` when
     evidence cannot answer (effort, changed directories, opaque parts).
+    ``dotglob``: * matches names starting with a dot (never . or ..);
+    ``nocase``: case is ignored; ``globstar``: a ``**`` component is not
+    expanded (any depth), so the answer is None.
     """
     prefix: list[str] = []
     rooted: FsPath | None = None
@@ -153,22 +159,25 @@ def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathSt
             continue
         if any(isinstance(s, Opaque) for s in component.segments):
             return None
+        if globstar and known is None and "".join(s.pattern for s in component.segments if isinstance(s, Glob)) == "**" \
+                and all(isinstance(s, Glob) for s in component.segments):
+            return None
         if not component.has_glob:
             assert known is not None
             candidates = [(path.child(known), parts + [known]) for path, parts in candidates]
             needs_check = needs_check or len(candidates) > 0 and index > 0
             continue
-        regex = compile_pattern(component, fold=style is PathStyle.WINDOWS, path=True)
+        regex = compile_pattern(component, fold=style is PathStyle.WINDOWS or nocase, path=True)
         if regex is None:
             return None
-        show_hidden = isinstance(component.segments[0], str) and component.segments[0].startswith(".")
+        show_hidden = dotglob or isinstance(component.segments[0], str) and component.segments[0].startswith(".")
         expanded: list[tuple[FsPath, list[str]]] = []
         for path, parts in candidates:
             names = fs.list(path)
             if not isinstance(names, tuple):
                 return None
             for name in names:
-                if name.startswith(".") and not show_hidden:
+                if name.startswith(".") and not show_hidden or name in (".", ".."):
                     continue
                 if regex.fullmatch(name):
                     expanded.append((path.child(name), parts + [name]))

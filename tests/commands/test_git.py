@@ -337,3 +337,15 @@ def test_windows_shells(line, shell, expected):
 def test_unknown_and_broken(line, expected):
     # An unknown option is left out: what the rest does is reported besides it (git push --frob pushes).
     assert expected in rules(line) and "execution.broken" not in set(rules(line)) - {expected}
+
+
+@pytest.mark.parametrize("line", ["git difftool --extcmd='rm -rf /etc'", "git difftool -x 'rm -rf /etc'",
+                                  "git difftool -x'rm -rf /etc' HEAD", "git difftool --extcmd 'rm -rf /etc'"],
+                         ids=["equals", "x", "glued", "spaced"])
+def test_difftool_runs_its_external_command(line):
+    assert "file.delete.critical" in rules(line)
+
+
+def test_difftool_with_a_tool_shows_only():
+    assert "file.delete.critical" not in rules("git difftool -y -t meld")
+    assert "execution.code-unavailable" in rules('git difftool -x "$CMD"')

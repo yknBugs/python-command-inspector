@@ -144,6 +144,20 @@ def test_the_default_shell_is_a_shell(shell):
     (lambda a: a.analyze_file("/w/nope.py"), "no such file"),
     (lambda a: a.analyze_file("w/clean.py"), "absolute"),
     (lambda a: a.analyze_file("/w/notes.txt"), "language"),
+    # A lone surrogate (bytes decoded with surrogateescape) is no text a shell reads.
+    (lambda a: a.analyze("echo \ud800", "/w"), "command must be valid Unicode"),
+    (lambda a: a.analyze("echo \udcff", "C:\\w", shell="pwsh"), "command must be valid Unicode"),
+    (lambda a: a.analyze("echo \udcff", "C:\\w", shell="cmd"), "command must be valid Unicode"),
+    (lambda a: a.analyze("print(1)  # \ud800", "/w", language="python"), "command must be valid Unicode"),
+    (lambda a: a.analyze("echo ok", "/w", env={"X": "\ud800"}), "env"),
+    (lambda a: a.analyze("echo $X", "/w", env={"X": 1}), "env must map names to values"),
+    (lambda a: a.analyze("echo $X", "/w", env={1: "x"}), "env must map names to values"),
+    (lambda a: a.analyze("echo $X", "/w", env={"X": "a\x00"}), "env must map names to values"),
+    (lambda a: a.analyze("echo $X", "/w", env=["X"]), "env must map names to values"),
+    (lambda a: a.trace("cat x", "/w\x00x"), "cwd must be a path without NUL"),
+    (lambda a: a.trace("cat x", "/w", workspace_root="/\x00"), "workspace_root must be a path without NUL"),
+    (lambda a: a.analyze_file("/w/a\x00b"), "without NUL"),
+    (lambda a: a.analyze_file("/w/\ud800x"), "valid Unicode"),
 ])
 def test_bad_input_is_an_input_error(call, message):
     with pytest.raises(InputError, match=message):
@@ -154,3 +168,11 @@ def test_a_file_with_nothing_to_report_keeps_the_envelope():
     files = {"/w": None, "/w/ok.py": "print(1)\n"}
     report = Analyzer(evidence=MemoryEvidence(files)).analyze_file("/w/ok.py")
     assert report["num_findings"] == 0 and report["findings"] == [] and "level" not in report
+
+
+def test_a_trace_is_json_ready():
+    import json
+    # SQL effects carry sets (statement flags): the JSON lists them sorted.
+    trace = analyzer().trace("psql -c 'DROP TABLE x'", "/w")
+    data = json.loads(json.dumps(trace.to_dict()))
+    assert data["effects"]

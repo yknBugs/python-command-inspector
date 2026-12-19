@@ -23,7 +23,7 @@ from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
 from .base import CommandResult, Invocation, argv_run, information, unmodeled_options
 from .network import _Request
-from ..core.network import url
+from ..core.network import Endpoint, url
 
 QUERIES = {"ps", "images", "inspect", "logs", "stats", "top", "events", "diff", "wait",
            "version", "info", "history", "port", "search", "help"}
@@ -272,10 +272,39 @@ class Docker:
         detail = Text.literal(" ".join([what] + [o.describe() for o in operands[:3]]))
         result: list[Effect] = []
         if publishing:
-            request = _Request()
-            request.sent.append(f"the image {operands[0].describe()}" if operands else "an image")
-            destination = operands[0].text if operands else Text.literal("a registry")
-            result.extend(request.effects(call, destination, url(destination, default_scheme="https")))
+            # What goes out is an image, to the registry its name names: the tags of a build
+            # (its operand is the build context), the operand of push.
+            compose = group == "compose" or call.name in ("docker-compose", "podman-compose")
+            if command == "push" and compose:
+                images = []                   # compose push SERVICE...: the images the compose file names
+            elif command == "push":
+                images = operands[:1]
+            elif command == "build":
+                images = _tags(args[i:])
+            else:
+                images = []
+            if command == "deploy":
+                request = _Request()
+                request.sent.append(f"the stack {operands[-1].describe()}" if operands else "a stack")
+                result.extend(request.effects(call, Text.literal("the swarm"), Endpoint(None, "docker")))
+            elif compose and command in ("push", "build"):
+                request = _Request()
+                services = ", ".join(o.describe() for o in operands) if operands else "every service"
+                request.sent.append(f"the images of {services} (compose file)")
+                result.extend(request.effects(call, Text.literal("a registry"), Endpoint(None, "https")))
+            elif not images and command == "push":
+                pass                                  # docker push with no image fails: nothing is sent
+            elif not images:
+                request = _Request()
+                request.sent.append("the images of the bake file" if command == "bake" else "an untagged image")
+                result.extend(request.effects(call, Text.literal("a registry"), Endpoint(None, "https")))
+            for image in images:
+                request = _Request()
+                request.sent.append(f"the image {image.describe()}")
+                registry = _registry(image.known)
+                host = registry.rsplit(":", 1)[0] if registry is not None and not registry.endswith("]") else registry
+                result.extend(request.effects(call, Text.literal(registry or "a registry"),
+                                              Endpoint(host, "https", None, False, None, image.known)))
         else:
             result.append(Effect(Action.CONFIGURE, SystemTarget("containers", detail, "container")))
         if command == "cp" and len(operands) == 2:
@@ -322,3 +351,26 @@ class Docker:
 
 class WindowsDocker(Docker):
     platform = "windows"
+
+
+def _tags(args) -> list[Arg]:  # type: ignore[no-untyped-def]
+    """The image names of ``docker build -t NAME --tag NAME -t=NAME``."""
+    tags: list[Arg] = []
+    for index, arg in enumerate(args):
+        word = arg.known
+        if word in ("-t", "--tag") and index + 1 < len(args):
+            tags.append(args[index + 1])
+        elif word is not None and word.startswith(("-t=", "--tag=")):
+            tags.append(Arg(Text.literal(word.split("=", 1)[1])))
+    return tags
+
+
+def _registry(image: str | None) -> str | None:
+    """The registry an image name goes to: its first component when that is
+    a host (a dot, a port or localhost: ``ghcr.io/a/b``), else Docker Hub."""
+    if image is None:
+        return None
+    first, slash, _ = image.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        return first.casefold()
+    return "docker.io"

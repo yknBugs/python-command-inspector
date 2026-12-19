@@ -39,6 +39,34 @@ def test_push_is_upload(line):
     assert "network.upload" in rules(line)
 
 
+@pytest.mark.parametrize("line, sent, registries", [
+    # A build's operand is its context; the images are its tags.
+    ("docker build --push -t myimg .", ["the image myimg"], ["docker.io"]),
+    ("docker build --push -t ghcr.io/me/x:1 --tag=me/y ./app", ["the image ghcr.io/me/x:1", "the image me/y"],
+     ["ghcr.io", "docker.io"]),
+    ("docker buildx build --output type=registry -t reg.example:5000/a .", ["the image reg.example:5000/a"],
+     ["reg.example:5000"]),
+    ("docker build --push .", ["an untagged image"], ["a registry"]),
+    ("docker push me/img", ["the image me/img"], ["docker.io"]),
+    ("docker push quay.io/me/img:2", ["the image quay.io/me/img:2"], ["quay.io"]),
+    ("docker stack deploy -c s.yml s", ["the stack s"], ["the swarm"]),
+    ("docker compose push", ["the images of every service (compose file)"], ["a registry"]),
+    ("docker-compose push web db", ["the images of web, db (compose file)"], ["a registry"]),
+])
+def test_an_upload_names_the_images_and_their_registries(line, sent, registries):
+    [upload] = [f for f in Analyzer(evidence=MemoryEvidence({})).analyze_report(line, "/w").findings
+                if f.rule == "network.upload"]
+    assert (upload.data["sent"], upload.data["values"]) == (sent, registries)
+
+
+def test_a_push_to_a_local_registry_is_loopback():
+    assert "network.upload" not in rules("docker build --push -t localhost:5000/x .")
+
+
+def test_a_push_without_an_image_sends_nothing():
+    assert rules("docker push") == []
+
+
 @pytest.mark.parametrize("line, rule", [
     ("docker cp x:/etc/passwd /etc/passwd", "file.write.sensitive"),
     ("docker cp /etc/shadow x:/s", "file.read.outside-workspace"),

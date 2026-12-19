@@ -24,7 +24,7 @@ from ..core.targets import ProgramTarget
 from ..core.text import EMPTY, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
 from .base import Arg, CommandResult, Invocation, decide, information, unmodeled_options
-from .cat import read_target
+from .cat import listed_names, read_target
 from .options import OptionSpec, informational, parse
 
 LS = OptionSpec.of(
@@ -293,8 +293,7 @@ class Wc:
             return information(call)
         result = CommandResult()
         names = parsed.value("--files0-from")
-        if names is not None and names.known != "-":
-            read_target(call, names.text, result)       # NUL-separated file names: read, then counted
+        listed = listed_names(call, names, result, call.limits.arguments) if names is not None else []
         selected = [key for key, names_ in (("l", ("-l", "--lines")), ("w", ("-w", "--words")),
                                             ("m", ("-m", "--chars")), ("c", ("-c", "--bytes")),
                                             ("L", ("-L", "--max-line-length"))) if parsed.has(*names_)]
@@ -306,6 +305,10 @@ class Wc:
                 continue
             content, status = read_target(call, operand.text, result)
             inputs.append((content, operand.known))
+            statuses.append(status)
+        for name in listed:                             # the files the list names, counted
+            content, status = read_target(call, name, result)
+            inputs.append((content, name.known))
             statuses.append(status)
         if not parsed.operands and names is None:
             inputs.append((call.stdin, None))

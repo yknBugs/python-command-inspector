@@ -96,6 +96,29 @@ def test_shell_escapes_run_commands(line):
 
 
 @pytest.mark.parametrize("line, rule", [
+    ("sqlite3 app.db '.sh rm -rf /etc'", "file.delete.critical"),
+    ("sqlite3 app.db '.sy rm -rf /etc'", "file.delete.critical"),
+    ("sqlite3 app.db '.o /etc/x' 'SELECT 1;'", "file.write.sensitive"),
+    ("sqlite3 app.db '.outp /etc/x' 'SELECT 1;'", "file.write.sensitive"),
+], ids=["sh", "sy", "o", "outp"])
+def test_sqlite_takes_a_dot_command_by_a_prefix(line, rule):
+    assert rule in rules(line)
+
+
+def test_a_client_command_word_ends_at_a_tab():
+    assert "file.delete.critical" in rules("sqlite3 app.db $'.shell\\trm -rf /etc'")
+
+
+def test_statements_of_one_kind_report_all_their_objects():
+    found = [f for f in findings("sqlite3 x.db 'DROP TABLE a; DROP TABLE b'") if f.rule == "sql.drop-object"]
+    assert [(f.data["objects"], f.title) for f in found] == [(["a", "b"], "Drops whole SQL objects: a, b")]
+
+
+def test_a_prefix_of_another_sqlite_command_is_not_a_shell_escape():
+    assert rules("sqlite3 app.db '.s'") == []           # .schema
+
+
+@pytest.mark.parametrize("line, rule", [
     ("psql -o /etc/out.txt -c 'SELECT 1'", "file.write.sensitive"),
     ("psql -L /etc/log -c 'SELECT 1'", "file.write.sensitive"),
     ("psql -c '\\copy t to /etc/x'", "file.write.sensitive"),
@@ -130,3 +153,37 @@ def test_without_the_extra(monkeypatch):
     monkeypatch.setitem(sys.modules, "sqlglot", None)
     [found] = findings('psql -c "DROP TABLE x"')
     assert (found.rule, found.data["reason"]) == ("sql.unresolved", "missing_parser")
+
+
+@pytest.mark.parametrize("line", [
+    "psql postgres://user:abcdefgh1234@host/db -c 'select 1'",
+    "psql 'postgresql://user:abcdefgh1234@host/db'",
+    "psql -d 'postgresql://u@h/db?password=abcdefgh1234'",
+    "psql --dbname=postgres://u:abcdefgh1234@h/d",
+    "psql 'host=h user=u password=abcdefgh1234 dbname=d'",
+])
+def test_a_password_in_the_connection_string_is_exposed(line):
+    report = Analyzer(evidence=MemoryEvidence(FILES)).analyze_json(line, "/w")
+    assert "credentials.exposed" in rules(line) and "abcdefgh1234" not in report
+
+
+@pytest.mark.parametrize("line", ["psql postgres://user:$PW@host/db", "psql postgres://user@host/db",
+                                  'psql "host=h password=$PW"'])
+def test_a_connection_string_without_a_written_password_is_not(line):
+    assert "credentials.exposed" not in rules(line)
+
+
+@pytest.mark.parametrize("line", ['psql -p 5432 -c "SELECT 1"', 'psql --port 5432 -c "SELECT 1"',
+                                  'sqlcmd -p -Q "SELECT 1"'], ids=["psql-p", "psql-port", "sqlcmd-p"])
+def test_a_port_or_statistics_option_is_not_a_password(line):
+    assert "credentials.exposed" not in rules(line)
+
+
+def test_mysql_p_is_a_password():
+    assert "credentials.exposed" in rules('mysql -psecretpw -e "SELECT 1"')
+
+
+def test_copy_of_a_query_to_a_file_writes_the_file():
+    found = findings("psql -c \"\\copy (SELECT * FROM users WHERE n = ')') TO '/etc/out.csv'\"")
+    assert {f.rule for f in found} == {"file.write.outside-workspace", "file.write.sensitive"}
+    assert found[0].data["targets"] == ["/etc/out.csv"]

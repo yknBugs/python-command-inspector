@@ -10,6 +10,7 @@ and the options that name a file it writes.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.effects import Action, Effect
@@ -36,6 +37,7 @@ class Tool:
     minimum: int = 0               # operands required
     recursive: tuple[str, ...] = ()  # options that make a directory listing recursive (tree is always)
     page_forms: bool = False       # pr's -COLUMN and +FIRST_PAGE[:LAST_PAGE], before "--"
+    rewrite: Callable[[tuple[Arg, ...]], tuple[Arg, ...]] | None = None   # arguments before parsing
 
 
 def _spec(flags: str = "", valued: str = "", long_flags: str = "", long_valued: str = "", *,
@@ -43,6 +45,27 @@ def _spec(flags: str = "", valued: str = "", long_flags: str = "", long_valued: 
     return OptionSpec.of(flags, valued, long_flags=tuple(long_flags.split()), long_valued=tuple(long_valued.split()),
                          long_optional=tuple(long_optional.split()), short_optional=short_optional,
                          posix=posix, gnu=gnu)
+
+
+_XCLIP_FLAGS = ("-in", "-out", "-filter", "-help", "-quiet", "-silent", "-verbose", "-version", "-noutf8",
+                "-rmlastnl", "-sensitive")
+_XCLIP_VALUED = ("-selection", "-display", "-target", "-loops")
+_XCLIP_NAMES = _XCLIP_FLAGS + _XCLIP_VALUED
+
+
+def _xclip_names(args: tuple[Arg, ...]) -> tuple[Arg, ...]:
+    """xclip reads its options with X's resource parser, which takes any
+    unambiguous prefix of a name: -sel is -selection, -o is -out."""
+    out: list[Arg] = []
+    for arg in args:
+        word = arg.known
+        if word is not None and word.startswith("-") and not word.startswith("--") and len(word) > 2 and \
+                word not in _XCLIP_NAMES:
+            found = [name for name in _XCLIP_NAMES if name.startswith(word)]
+            if len(found) == 1:
+                arg = Arg(Text.literal(found[0]))
+        out.append(arg)
+    return tuple(out)
 
 
 _PAGE_FORM = re.compile(r"-[0-9]+|\+[0-9]+(:[0-9]+)?")
@@ -182,9 +205,11 @@ TOOLS: tuple[Tool, ...] = (
                               "--query --filter --height --preview --preview-window --layout --delimiter "
                               "--nth --with-nth --prompt --header --bind --color --tiebreak --walker "
                               "--walker-root --scheme"), NONE),
-    Tool(("xclip", "xsel"), _spec("iobcpsfrnalkv", "", "-in -out -selection -silent -quiet -verbose -filter -rmlastnl "
-                                  "--input --output --clipboard --primary --secondary --append --clear --delete "
-                                  "--keep --exchange --logfile", "-d -display -target -t -loops -l -noutf8"), FILES),
+    Tool(("xclip",), _spec("ioqhrf", "dtl", " ".join(_XCLIP_FLAGS), " ".join(_XCLIP_VALUED)), FILES,
+         rewrite=_xclip_names),
+    Tool(("xsel",), _spec("iaofpsbcdkxnv", "lwt", "--input --append --output --follow --primary --secondary "
+                          "--clipboard --clear --delete --keep --exchange --nodetach --verbose --trim --keep-crlf "
+                          "--help --version", "--logfile --display --selectionTimeout --window-name"), NONE),
 )
 
 
@@ -197,7 +222,8 @@ class ToolModel:
 
     def run(self, call: Invocation) -> CommandResult:
         tool = self.tool
-        parsed = parse(_without_page_forms(call.args) if tool.page_forms else call.args, tool.spec)
+        args = tool.rewrite(call.args) if tool.rewrite is not None else call.args
+        parsed = parse(_without_page_forms(args) if tool.page_forms else args, tool.spec)
         if parsed.unknown:
             return unmodeled_options(call, parsed.unknown)
         if informational(parsed):

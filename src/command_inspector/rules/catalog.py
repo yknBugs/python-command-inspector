@@ -83,7 +83,9 @@ RULES: tuple[Rule, ...] = (
          "Runs software on the policy's tool list, by name or by path. The level and the description come "
          "from the policy."),
     Rule("execution.unknown-name", Level.MEDIUM,
-         "Runs a command by name that is not modeled and not on the policy's tool list."),
+         "Runs a command by name that is not modeled and not on the policy's tool list; or Python or "
+         "JavaScript code uses a module that is neither modeled nor on the policy's safe list (once per "
+         "module), or a function of a modeled module that is not modeled (os.fork). data.api."),
     Rule("execution.unknown-binary", Level.MEDIUM,
          "Runs a compiled program by path whose behavior cannot be read: an ELF/Mach-O/PE file, or on Windows an "
          "extension in windows_binary_extensions (.exe, .msi, ...). Possible when the file's content is not known."),
@@ -101,15 +103,23 @@ RULES: tuple[Rule, ...] = (
          "rejected otherwise), so a newer version's option hides nothing."),
     Rule("execution.unresolved", Level.MEDIUM,
          "The command name cannot be resolved: it comes from an expansion ($X, %X%, & $cmd) that may have "
-         "several values or an unknown one. X=git; $X is resolved (git); ${DIR}/bin/rm names rm."),
+         "several values or an unknown one. X=git; $X is resolved (git); ${DIR}/bin/rm names rm. In Python "
+         "and JavaScript: what runs is chosen at run time (getattr or require with a computed name, globals(), "
+         "a function passed where it may be called, ctypes)."),
     Rule("execution.ambiguous", Level.MEDIUM,
          "Words from an expansion may set the shell's options or its positional parameters (set $X): the "
          "shell's own state is what is unknown, not a file or an option of a command."),
     Rule("execution.broken", Level.LOW,
          "A command line its program rejects as incomplete and that does nothing: rm, rm -rf or mkdir without "
          "a path, Remove-Item without -Path, rd without a folder."),
-    Rule("execution.unknown-syntax", Level.LOW,
-         "Syntax the analysis does not support: what that part of the command does is not analyzed."),
+    Rule("execution.unknown-syntax", Level.MEDIUM,
+         "Syntax the analysis recognizes but does not model: what that part of the command does is not "
+         "analyzed."),
+    Rule("execution.unresolved-syntax", Level.LOW,
+         "Syntax the analysis did not process at all: a node of the parsed code that no part of the analysis "
+         "looked at, and that it did not find unreachable (a dead branch, code after return). What it does is "
+         "unknown. One finding per kind of construct; none when a budget stopped the analysis "
+         "(execution.budget-exceeded)."),
     Rule("execution.syntax-error", Level.LOW,
          "Text the shell rejects as a syntax error."),
     Rule("execution.suspicious", Level.HIGH,
@@ -117,7 +127,7 @@ RULES: tuple[Rule, ...] = (
          "quoting error may have let data run as commands."),
     Rule("execution.self-termination", Level.HIGH,
          "Sends a signal that ends (or stops) the process running the command itself: its own shell ($$, "
-         "kill 0, kill -1), a process named in the policy's own_processes (killall bash, pkill python), or a "
+         "kill 0, kill -9 -1), a process named in the policy's own_processes (killall bash, pkill python), or a "
          "command line matching its own text (pkill -f). The command ends there and its output may be lost."),
     Rule("system.process-termination", Level.MEDIUM,
          "Terminates processes: kill, pkill, killall, taskkill, Stop-Process. data.signal and data.force say "
@@ -356,7 +366,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 BY_ID = {rule.id: rule for rule in RULES}
-CATALOG_VERSION = "2.33.0"
+CATALOG_VERSION = "2.34.0"
 
 
 def unknown_rule_patterns(patterns: tuple[str, ...]) -> list[str]:

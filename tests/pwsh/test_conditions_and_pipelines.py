@@ -91,3 +91,10 @@ def test_a_colon_value_reaches_a_native_program_in_the_same_word():
         "git clone --filter=blob:none https://example.com/r.git x", "C:\\w", shell="pwsh")
     assert "execute git clone --filter=blob:none https://example.com/r.git x" in trace.describe()
     assert not [e for e in trace.effects if e.action.value == "reject"]
+
+
+def test_a_break_in_a_switch_clause_stops_the_later_clauses():
+    trace = Analyzer(evidence=windows({})).trace(
+        "switch (1) { 1 { break } 1 { Remove-Item C:\\x } }; switch (1) { 1 { continue } 1 { Remove-Item C:\\y } }",
+        "C:\\w", shell="pwsh")
+    assert [e for e in trace.effects if e.action.value == "delete"] == []

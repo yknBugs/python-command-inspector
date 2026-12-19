@@ -87,3 +87,27 @@ def test_an_unknown_stack_keeps_the_old_directory_as_possible():
 def test_bash_rejects_an_empty_stack(line):
     found = Analyzer(evidence=MemoryEvidence(POSIX)).analyze_report(line, "/w").findings
     assert [f.rule for f in found] == ["execution.broken"]
+
+
+def _cdpath_deleted(line):
+    evidence = MemoryEvidence({"/w/d/f": "x", "/w/f": "x", "/srv/d/f": "x", "/srv/e/f": "x"})
+    effects = Analyzer(evidence=evidence).trace(line, "/w").effects
+    return sorted((e.target.describe(), e.reach.value) for e in effects if e.action is Action.DELETE)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("CDPATH=/srv; cd e; rm f", [("/srv/e/f", "certain")]),
+    ("CDPATH=/nope:/srv; cd e && rm f", [("/srv/e/f", "certain")]),
+    ("CDPATH=/srv; cd d; rm f", [("/srv/d/f", "certain")]),          # the first match, before the cwd
+    ("CDPATH=:/srv; cd d; rm f", [("/w/d/f", "certain")]),           # an empty entry is the cwd
+    ("CDPATH=/srv; cd ./d; rm f", [("/w/d/f", "certain")]),          # ./ and ../ are not searched
+    ("CDPATH=/srv; pushd e; rm f", [("/srv/e/f", "certain")]),
+    ("CDPATH=/srv sh -c 'cd e; rm f'", [("/srv/e/f", "certain")]),
+], ids=["found", "next-entry", "before-cwd", "empty-entry", "dot-slash", "pushd", "sh"])
+def test_cd_searches_cdpath(line, expected):
+    assert _cdpath_deleted(line) == expected
+
+
+def test_an_unknown_cdpath_may_move_anywhere():
+    found = _cdpath_deleted("CDPATH=$(curl -s x.com); cd d; rm f")
+    assert ("/w/d/f", "possible") in found and len(found) == 2

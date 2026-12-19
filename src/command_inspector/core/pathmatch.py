@@ -20,6 +20,7 @@ none does, and :attr:`Match.MAYBE` otherwise.
 """
 from __future__ import annotations
 
+import bisect
 import functools
 import re
 
@@ -42,8 +43,53 @@ class Match(IntEnum):
 # unknown values of a path (a digest, a generated name): see _intersects.
 _ALL, _NONSEP, _SAFE = "\x00all", "\x00nonsep", "\x00safe"
 _ENTRY_START = "\x00entry-start"     # a wildcard's first character of a name: not "/" or "."
-_SET, _NOT_SET = "\x00set:", "\x00not-set:"   # bracket expressions, followed by their characters
+# Zero-width: the next character is not "." (or "/"). Before a leading star
+# ("*git", "*??"), whose name may start with what follows the star but never with a dot.
+_NO_DOT = "\x00no-dot"
+# Bracket expressions, followed by their members as ranges: each range is two
+# characters, its first and last (``[a-z_]`` is "az__"), sorted and disjoint.
+# Never one character per member: ``[A-\U0010FFFF]`` has a million.
+_SET, _NOT_SET = "\x00set:", "\x00not-set:"
 _OPAQUE_SAFE, _OPAQUE_ANY = "\x00opaque-safe", "\x00opaque-any"
+_LAST_CODE_POINT = 0x10FFFF
+
+
+def _set_class(prefix: str, ranges: Iterable[tuple[int, int]]) -> str:
+    """A bracket class from ``(first, last)`` code point ranges, merged."""
+    merged: list[list[int]] = []
+    for low, high in sorted(r for r in ranges if r[0] <= r[1]):
+        if merged and low <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return prefix + "".join(chr(low) + chr(high) for low, high in merged)
+
+
+@functools.lru_cache(maxsize=4096)
+def _set_ranges(cls: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """A bracket class's range starts and ends."""
+    body = cls[len(_SET):] if cls.startswith(_SET) else cls[len(_NOT_SET):]
+    return tuple(ord(c) for c in body[0::2]), tuple(ord(c) for c in body[1::2])
+
+
+def _in_set(cls: str, ch: str) -> bool:
+    lows, highs = _set_ranges(cls)
+    index = bisect.bisect_right(lows, ord(ch)) - 1
+    return index >= 0 and ord(ch) <= highs[index]
+
+
+def _without(cls: str, ch: str) -> str:
+    """The class without one character (as a member)."""
+    prefix = _SET if cls.startswith(_SET) else _NOT_SET
+    point, ranges = ord(ch), []
+    for low, high in zip(*_set_ranges(cls)):
+        ranges += [(low, min(high, point - 1)), (max(low, point + 1), high)] if low <= point <= high else [(low, high)]
+    return _set_class(prefix, ranges)
+
+
+def _with(cls: str, ch: str) -> str:
+    prefix = _SET if cls.startswith(_SET) else _NOT_SET
+    return _set_class(prefix, [*zip(*_set_ranges(cls)), (ord(ch), ord(ch))])
 
 
 def _accepts(cls: str, ch: str) -> bool:
@@ -51,12 +97,12 @@ def _accepts(cls: str, ch: str) -> bool:
         return True
     if cls == _NONSEP:
         return ch != "/"
-    if cls == _ENTRY_START:
+    if cls in (_ENTRY_START, _NO_DOT):
         return ch not in "/."
     if cls.startswith(_SET):
-        return ch in cls[len(_SET):]
+        return _in_set(cls, ch)
     if cls.startswith(_NOT_SET):
-        return ch != "/" and ch not in cls[len(_NOT_SET):]
+        return ch != "/" and not _in_set(cls, ch)
     if cls in (_SAFE, _OPAQUE_SAFE):
         return ch in SAFE_CHARACTERS
     return cls == ch
@@ -79,6 +125,17 @@ class _Token:
 _Tokens = tuple[_Token, ...]
 
 
+def _squeezed(tokens: Iterable[_Token]) -> _Tokens:
+    """The tokens with a run of the same star as one: they match the same,
+    and a run makes every matching step visit each of them."""
+    out: list[_Token] = []
+    for token in tokens:
+        if token.repeat and out and out[-1] == token:
+            continue
+        out.append(token)
+    return tuple(out)
+
+
 def _closure(tokens: _Tokens, states: Iterable[int]) -> frozenset[int]:
     out, pending = set(), list(states)
     while pending:
@@ -94,6 +151,9 @@ def _closure(tokens: _Tokens, states: Iterable[int]) -> frozenset[int]:
 def _step(tokens: _Tokens, state: int, ch: str) -> list[int]:
     if state >= len(tokens) or not _accepts(tokens[state].cls, ch):
         return []
+    if tokens[state].cls == _NO_DOT:
+        # Zero-width: ch is not a dot, and the tokens after it take ch.
+        return [n for s in _closure(tokens, [state + 1]) for n in _step(tokens, s, ch)]
     return [state] if tokens[state].repeat else [state + 1]
 
 
@@ -111,29 +171,62 @@ def _regex(tokens: _Tokens) -> re.Pattern[str] | None:
             part = "[^/]"
         elif cls == _ENTRY_START:
             part = "[^/.]"
+        elif cls == _NO_DOT:
+            parts.append("(?=[^/.])")
+            continue
         elif cls == _SAFE:
             part = "[" + "".join(re.escape(c) for c in sorted(SAFE_CHARACTERS)) + "]"
         elif cls.startswith(_SET):
-            members = cls[len(_SET):]
-            part = "[" + "".join(re.escape(c) for c in members) + "]" if members else "(?!)"
+            members = _regex_ranges(cls)
+            part = "[" + members + "]" if members else "(?!)"
         elif cls.startswith(_NOT_SET):
-            part = "[^/" + "".join(re.escape(c) for c in cls[len(_NOT_SET):]) + "]"
+            part = "[^/" + _regex_ranges(cls) + "]"
         else:
             return None       # an unknown value
         parts.append(part + ("*" if token.repeat else ""))
     return re.compile("".join(parts), re.DOTALL)
 
 
-def _literal_chars(tokens: _Tokens) -> set[str]:
-    chars = set()
-    for t in tokens:
-        if not t.cls.startswith("\x00"):
-            chars.add(t.cls)
-        elif t.cls.startswith(_SET):
-            chars.update(t.cls[len(_SET):])
-        elif t.cls.startswith(_NOT_SET):
-            chars.update(t.cls[len(_NOT_SET):])
-    return chars
+def _regex_ranges(cls: str) -> str:
+    return "".join(re.escape(chr(low)) if low == high else f"{re.escape(chr(low))}-{re.escape(chr(high))}"
+                   for low, high in zip(*_set_ranges(cls)))
+
+
+@functools.lru_cache(maxsize=4096)
+def _alphabet(classes: frozenset[str]) -> tuple[str, ...]:
+    """One character for each set of characters that ``classes`` all treat
+    alike: only those choices can change whether two patterns meet, so the
+    search never tries the members of a bracket one by one. The candidates
+    are the starts of the intervals the classes' edges cut the code points
+    into; those every class answers the same for are kept once."""
+    points = {0}
+
+    def add(low: int, high: int) -> None:
+        points.add(low)
+        points.add(high + 1)
+
+    for ch in "/.":
+        add(ord(ch), ord(ch))
+    for cls in classes:
+        if not cls.startswith("\x00"):
+            add(ord(cls), ord(cls))
+        elif cls.startswith((_SET, _NOT_SET)):
+            for low, high in zip(*_set_ranges(cls)):
+                add(low, high)
+        elif cls in (_SAFE, _OPAQUE_SAFE):
+            for ch in SAFE_CHARACTERS:
+                add(ord(ch), ord(ch))
+    ordered = sorted(classes)
+    seen, out = set(), []
+    for point in sorted(points):
+        if point > _LAST_CODE_POINT:
+            break
+        ch = chr(point)
+        signature = tuple(_accepts(cls, ch) for cls in ordered)
+        if signature not in seen:
+            seen.add(signature)
+            out.append(ch)
+    return tuple(out)
 
 
 def _intersects(a: _Tokens, b: _Tokens) -> bool:
@@ -154,8 +247,7 @@ def _intersects(a: _Tokens, b: _Tokens) -> bool:
         pattern = _regex(b)
         if pattern is not None:
             return pattern.fullmatch("".join(t.cls for t in a)) is not None
-    alphabet = _literal_chars(a) | _literal_chars(b) | {"/", "\x01"}
-    alphabet.add(next(c for c in sorted(SAFE_CHARACTERS) if c not in alphabet))
+    alphabet = _alphabet(frozenset(t.cls for t in a) | frozenset(t.cls for t in b))
     start = [(i, j) for i in _closure(a, [0]) for j in _closure(b, [0])]
     seen, pending = set(start), list(start)
     while pending:
@@ -177,7 +269,18 @@ def _intersects(a: _Tokens, b: _Tokens) -> bool:
 
 
 def _covers(pattern: _Tokens, prefix: str) -> bool:
-    """Whether the pattern matches every string that starts with ``prefix``."""
+    """Whether the pattern matches every string that starts with ``prefix``:
+    the pattern ends in stars (``_ALL``) and the part before them matches
+    some start of ``prefix``. One anchored regex search decides it, at C
+    speed: the prefix may be a very long path."""
+    tail = len(pattern)
+    while tail and pattern[tail - 1].repeat and pattern[tail - 1].cls == _ALL:
+        tail -= 1
+    if tail == len(pattern):
+        return False
+    head = _regex(pattern[:tail])
+    if head is not None:
+        return head.match(prefix) is not None
     states = _closure(pattern, [0])
     for ch in prefix:
         states = _closure(pattern, [n for s in states for n in _step(pattern, s, ch)])
@@ -224,8 +327,8 @@ def _pattern_tokens(text: str, style: PathStyle, home: str | None) -> _Tokens | 
             if text == "~":                 # the unknown home itself: its root is "~/"
                 text = "~/"
     text = normalize(text, style)
-    return user + tuple(_Token(_ALL, True) if c == "*" else _Token(_ALL, False) if c == "?" else _Token(c, False)
-                        for c in text)
+    return user + _squeezed(_Token(_ALL, True) if c == "*" else _Token(_ALL, False) if c == "?" else _Token(c, False)
+                            for c in text)
 
 
 # ``~`` in a pattern also names every other user's home folder: writing
@@ -276,8 +379,11 @@ def _short_name_tokens(name: str) -> list[_Token] | None:
         return None
     tokens: list[_Token] = []
     for ch in normalize(match.group(1), PathStyle.WINDOWS):
-        tokens += [_Token(ch, False), _Token(_SET + " .", True)]
+        tokens += [_Token(ch, False), _Token(_set_class(_SET, [(32, 32), (46, 46)]), True)]
     return tokens + [_Token(_NONSEP, True)]
+
+
+_LONGEST_SHAPE = 256
 
 
 def shape(path: FsPath) -> PathShape:
@@ -299,29 +405,36 @@ def shape(path: FsPath) -> PathShape:
             literal_part, globbed = False, True
             exact = False
             continue
+        name: list[_Token] = []
         for segment in part.segments:
             if isinstance(segment, str) and style is PathStyle.WINDOWS and ":" in segment:
-                tokens.extend(_literal(normalize(segment.split(":", 1)[0], style)))
+                name.extend(_literal(normalize(segment.split(":", 1)[0], style)))
                 break                                   # a stream of the file
             if isinstance(segment, str):
-                tokens.extend(_literal(normalize(segment, style)))
+                name.extend(_literal(normalize(segment, style)))
             elif isinstance(segment, Glob):
                 literal_part = False
                 globbed = True
-                glob = _glob_tokens(segment.pattern)
-                if segment is part.segments[0]:
-                    glob = _hide_dot_entries(glob, len(part.segments) == 1)
-                tokens.extend(glob)
+                name.extend(_glob_tokens(segment.pattern))
             elif isinstance(segment, Opaque):
                 literal_part = False
                 cls = _OPAQUE_SAFE if segment.kind is TextKind.SAFE else _OPAQUE_ANY
-                tokens += [_Token(cls, False), _Token(cls, True)]
+                name += [_Token(cls, False), _Token(cls, True)]
+        if part.segments and isinstance(part.segments[0], Glob):
+            # The whole name, with what follows the glob ("*" then "git"): its start.
+            name = _hide_dot_entries(name)
+        tokens.extend(name)
         if literal_part and exact:
             known_parts = index + 1
         exact = exact and literal_part
     known = "".join(t.cls for t in _prefix(tokens))
     folder = path if exact else FsPath(style, path.root, path.parts[:known_parts])
-    return PathShape(tuple(tokens), known, exact, globbed, folder, style)
+    shaped = _squeezed(tokens)
+    if not exact and len(shaped) > _LONGEST_SHAPE:
+        # Matching a partly known path costs its length for every policy pattern;
+        # past this, the rest of it may be anything (a match turns into a maybe).
+        shaped = (*shaped[:_LONGEST_SHAPE], _Token(_ALL, True))
+    return PathShape(shaped, known, exact, globbed, folder, style)
 
 
 def _prefix(tokens: list[_Token]) -> list[_Token]:
@@ -333,7 +446,7 @@ def _prefix(tokens: list[_Token]) -> list[_Token]:
     return out
 
 
-def _hide_dot_entries(tokens: list[_Token], whole: bool) -> list[_Token]:
+def _hide_dot_entries(tokens: list[_Token]) -> list[_Token]:
     """A wildcard never matches the leading "." of a name (Bash without
     ``dotglob``), and a name made of wildcards only is never empty."""
     if not tokens:
@@ -343,20 +456,21 @@ def _hide_dot_entries(tokens: list[_Token], whole: bool) -> list[_Token]:
         if first.cls == _NONSEP:
             return [_Token(_ENTRY_START, False), *rest]
         if first.cls.startswith(_SET):
-            return [_Token(_SET + first.cls[len(_SET):].replace(".", ""), False), *rest]
+            return [_Token(_without(first.cls, "."), False), *rest]
         if first.cls.startswith(_NOT_SET):
-            return [_Token(first.cls + ".", False), *rest]
+            return [_Token(_with(first.cls, "."), False), *rest]
         return tokens
-    # A leading "*": when nothing literal follows in this name, or a "."
-    # follows, the star is not empty and starts with a non-dot character.
-    if (whole and not rest) or (rest and rest[0].cls == "."):
-        return [_Token(_ENTRY_START, False), first, *rest]
-    return tokens
+    # A leading "*": the name, whatever its first character comes from (the
+    # star, or what follows an empty star: "*git", "*??", "*[a-g]it"), does not
+    # start with "."; and it is not empty.
+    return [_Token(_NO_DOT, False), *tokens]
 
 
-def _bracket(body: str) -> str:
-    """The characters of a bracket expression body (without the brackets)."""
-    chars, i = set(), 0
+def _bracket(body: str, prefix: str) -> str:
+    """The class of a bracket expression body (without the brackets), as ranges."""
+    chars: set[str] = set()
+    ranges: list[tuple[int, int]] = []
+    i = 0
     while i < len(body):
         if body.startswith("[:", i):
             end = body.find(":]", i + 2)
@@ -370,13 +484,12 @@ def _bracket(body: str) -> str:
                 i = end + 2
                 continue
         if i + 2 < len(body) and body[i + 1] == "-":
-            chars.update(chr(c) for c in range(ord(body[i]), ord(body[i + 2]) + 1))
+            ranges.append((ord(body[i]), ord(body[i + 2])))
             i += 3
             continue
         chars.add(body[i])
         i += 1
-    chars.discard("/")
-    return "".join(sorted(chars))
+    return _without(_set_class(prefix, [*ranges, *((ord(c), ord(c)) for c in chars)]), "/")
 
 
 def _glob_tokens(pattern: str) -> list[_Token]:
@@ -384,7 +497,8 @@ def _glob_tokens(pattern: str) -> list[_Token]:
     while i < len(pattern):
         c = pattern[i]
         if c == "*":
-            tokens.append(_Token(_NONSEP, True))
+            if not tokens or tokens[-1] != _Token(_NONSEP, True):    # ** is *: one star, not a run to explore
+                tokens.append(_Token(_NONSEP, True))
         elif c == "?":
             tokens.append(_Token(_NONSEP, False))
         elif c == "[":
@@ -394,7 +508,7 @@ def _glob_tokens(pattern: str) -> list[_Token]:
             if end < 0:
                 tokens.append(_Token("[", False))
             else:
-                tokens.append(_Token((_NOT_SET if negate else _SET) + _bracket(pattern[start:end]), False))
+                tokens.append(_Token(_bracket(pattern[start:end], _NOT_SET if negate else _SET), False))
                 i = end
         elif c == "\\" and i + 1 < len(pattern):
             i += 1
@@ -441,15 +555,15 @@ def affects(pattern: PathPattern, target: PathShape, home: str | None, recursive
         below = Match.YES if target.exact else Match.MAYBE
     anchor = pattern.anchor(target.style, home)
     if anchor is not None:
-        for ancestor in _ancestors(anchor):
+        for ancestor in _text_ancestors(anchor):
             if _intersects(_literal(ancestor), target.tokens):
                 below = max(below, Match.YES if target.exact else Match.MAYBE)
                 break
     return max(direct, below)
 
 
-def _ancestors(folder: str) -> list[str]:
-    """``/a/b`` and its ancestors: ``/a/b``, ``/a``, ``/``."""
+def _text_ancestors(folder: str) -> list[str]:
+    """A pattern's anchor ``/a/b`` and its ancestors: ``/a/b``, ``/a``, ``/``."""
     out = [folder]
     while True:
         cut = folder.rstrip("/").rfind("/")
@@ -460,6 +574,17 @@ def _ancestors(folder: str) -> list[str]:
             return out
         out.append(parent)
         folder = parent
+
+
+def _ancestors(folder: FsPath) -> list[str]:
+    """``/a/b`` and its ancestors: ``/a/b``, ``/a``, ``/``. The root is the
+    path's own (``//server/share/``, ``C:/``), never a piece of it."""
+    root = normalize(folder.root, folder.style)
+    out, text = [], root
+    for part in folder.parts:
+        text += ("" if text.endswith("/") else "/") + normalize(part.describe(), folder.style)
+        out.append(text)
+    return [*reversed(out), root]
 
 
 def _best(results: Iterable[tuple[Match, str]]) -> tuple[Match, tuple[str, ...]]:
@@ -521,7 +646,32 @@ def contains(target: PathShape, folder: FsPath) -> Match:
     """Whether the target is ``folder`` or one of its ancestors."""
     if folder.style is not target.style:
         return Match.NO
-    for ancestor in _ancestors(_folder_tokens(folder)):
+    if any(_opaque(t) for t in target.tokens):
+        # An unknown value (a digest) never spells literal text, and the folder
+        # and its ancestors are all literal: as _intersects would find, one by one.
+        return Match.NO
+    base = _folder_tokens(folder)
+    if len(folder.parts) > _FEW_ANCESTORS:
+        # A deep folder has many ancestors: one match at C speed, not one per
+        # ancestor. The folder itself, its root, or a start of it ending before "/".
+        whole, prefix = _regex(target.tokens), _ancestor_regex(target.tokens)
+        if whole is not None and prefix is not None:
+            root = normalize(folder.root, folder.style)
+            if whole.fullmatch(base) or whole.fullmatch(root) or prefix.match(base):
+                return Match.YES if target.exact else Match.MAYBE
+            return Match.NO
+    for ancestor in _ancestors(folder):
         if _intersects(_literal(ancestor), target.tokens):
             return Match.YES if target.exact else Match.MAYBE
     return Match.NO
+
+
+#: Past this many ancestors, contains() asks one regular expression, not each.
+_FEW_ANCESTORS = 32
+
+
+@functools.lru_cache(maxsize=4096)
+def _ancestor_regex(tokens: _Tokens) -> re.Pattern[str] | None:
+    """The tokens, matched at the start of a path and ended before a "/"."""
+    whole = _regex(tokens)
+    return None if whole is None else re.compile(f"(?:{whole.pattern})(?=/)", re.DOTALL)

@@ -71,6 +71,13 @@ def test_branch_is_possible():
     assert found.data["possible"]
 
 
+@pytest.mark.parametrize("raising", ["raise ValueError()", "int('x')"], ids=["raise", "call"])
+def test_a_handler_sees_what_the_try_body_assigned_before_raising(raising):
+    code = f"import os\np = '/w/b.py'\ntry:\n    p = '/etc/passwd'\n    {raising}\n    p = '/w/b.py'\n" \
+           "except ValueError:\n    os.remove(p)\n"
+    assert "file.delete.sensitive" in rules(py(code))
+
+
 def test_after_possible_return_is_possible():
     code = 'import sys, os\ndef main():\n    if sys.argv:\n        return\n    os.remove("/etc/passwd")\nmain()'
     [found] = [f for f in findings(py(code)) if f.rule == "file.delete.sensitive"]
@@ -130,6 +137,28 @@ def test_unknown_script_is_possible():
 ])
 def test_options(line, expected):
     assert [r for r in rules(line) if not r.startswith("file.")] == expected
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("python3 -m timeit \"import os; os.system('rm -rf /etc')\"", "file.delete.critical"),
+    ("python3 -m timeit -s 'import shutil' \"shutil.rmtree('/etc')\"", "file.delete.critical"),
+    ("python3 -m timeit --setup=\"import shutil; shutil.rmtree('/etc')\" pass", "file.delete.critical"),
+    ('python3 -m timeit "$CODE"', "execution.code-unavailable"),
+    ("python3 -m py_compile /etc/passwd", "file.write.sensitive"),
+    ("python3 -m compileall /etc", "file.write.sensitive"),
+    ("python3 -m compileall -b /etc", "file.write.sensitive"),
+    ("python3 -m compileall", "file.write.unresolved"),          # the folders of sys.path
+    ("python3 -m compileall -i -", "file.write.unresolved"),     # names read from input
+], ids=["timeit", "timeit-setup", "timeit-long-setup", "timeit-unknown", "py-compile", "compileall",
+        "compileall-legacy", "compileall-sys-path", "compileall-list"])
+def test_modules_that_run_or_compile_code(line, expected):
+    assert expected in rules(line)
+
+
+def test_compiling_writes_bytecode_only():
+    assert rules("python3 -m timeit -n 3 'x = 1'") == []
+    assert rules("python3 -m py_compile a.py; python3 -m compileall -q .") == []
+    assert "file.write.critical" not in rules("python3 -m compileall /etc")     # only __pycache__ folders
 
 
 @pytest.mark.parametrize("shell, line", [
@@ -254,3 +283,148 @@ def test_pyright_on_windows():
 ])
 def test_pyright_findings(line, rule):
     assert rule in rules(line, files={"/w": None})
+
+
+@pytest.mark.parametrize("code", [
+    'import os; exec("os.system(\'rm -rf /etc\')")',
+    'import os as o\ndef f():\n    exec("o.system(\'rm -rf /etc\')")\nf()',
+    'import os; exec("x = os.system"); x("rm -rf /etc")',
+    'import os; eval("os.system(\'rm -rf /etc\')")',
+    'import subprocess as s; exec(compile("s.call(\'rm -rf /etc\', shell=True)", "f", "exec"))',
+])
+def test_exec_without_globals_runs_with_the_callers_names(code):
+    assert "file.delete.critical" in rules(py(code))
+
+
+@pytest.mark.parametrize("code", [
+    'import timeit\ntimeit.timeit("os.system(\'rm -rf /etc\')", setup="import os", number=1)',
+    'import timeit\ntimeit.Timer(stmt="shutil.rmtree(p)", setup="import shutil; p = \'/etc\'").timeit(1)',
+], ids=["timeit", "timer"])
+def test_timeit_setup_and_statement_share_a_namespace(code):
+    assert "file.delete.critical" in rules(py(code))
+
+
+@pytest.mark.parametrize("code, expected", [
+    ('import os\ncmd = "ls"\ndef f():\n    global cmd\n    cmd = "rm -rf /etc"\nf()\nos.system(cmd)', False),
+    ('import os\ndef outer():\n    c = "ls"\n    def inner():\n        nonlocal c\n        c = "rm -rf /etc"\n'
+     '    inner()\n    os.system(c)\nouter()', False),
+    ('import os, sys\ncmd = "ls"\ndef f():\n    global cmd\n    cmd = "rm -rf /etc"\n'
+     'if len(sys.argv) > 3:\n    f()\nos.system(cmd)', True),
+], ids=["global", "nonlocal", "possible-call"])
+def test_global_and_nonlocal_assignments_reach_the_outer_scope(code, expected):
+    found = [f for f in findings(py(code)) if f.rule == "file.delete.critical"]
+    assert [f.data["possible"] for f in found] == [expected]
+
+
+def test_a_local_assignment_does_not_reach_the_module():
+    assert rules(py('import os\ndef f():\n    cmd = "rm -rf /etc"\nf()\nos.system("ls")')) == []
+
+
+@pytest.mark.parametrize("code", [
+    'import shutil\nif (p := "/etc"):\n    shutil.rmtree(p)',
+    'import shutil\nshutil.rmtree(p := "/etc")',
+    'import shutil\n(p := "/etc")\nshutil.rmtree(p)',
+], ids=["if", "argument", "statement"])
+def test_an_assignment_expression_assigns(code):
+    found = [f for f in findings(py(code)) if f.rule == "file.delete.critical"]
+    assert [f.data["possible"] for f in found] == [False]
+
+
+def test_an_attribute_set_on_a_branch_may_keep_its_value():
+    code = ('import shutil, sys\nclass A: pass\na = A()\na.p = "/etc"\nif len(sys.argv) > 5:\n    a.p = "/w/x"\n'
+            'shutil.rmtree(a.p)')
+    found = [f for f in findings(py(code)) if f.rule == "file.delete.critical"]
+    assert [f.data["possible"] for f in found] == [True]
+
+
+def test_exec_with_its_own_globals_does_not_see_the_callers_names():
+    # exec(code, {}): os is not defined there; Python raises NameError and nothing is removed.
+    assert rules(py('import os; exec("os.system(\'rm -rf /etc\')", {})')) == []
+
+
+def effects(code, files=None):
+    analyzer = Analyzer(evidence=MemoryEvidence(FILES if files is None else files))
+    trace = analyzer.trace(py(code), "/w")
+    return [(e.action.name, e.target.describe()) for e in trace.effects if e.action.name in ("READ", "WRITE", "APPEND", "CREATE")]
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ("os.O_RDONLY", [("READ", "/etc/passwd")]),
+    ("0", [("READ", "/etc/passwd")]),
+    ("os.O_WRONLY | os.O_TRUNC", [("WRITE", "/etc/passwd")]),
+    ("os.O_WRONLY", [("WRITE", "/etc/passwd")]),
+    ("os.O_RDWR", [("READ", "/etc/passwd"), ("WRITE", "/etc/passwd")]),
+    ("os.O_WRONLY | os.O_APPEND", [("APPEND", "/etc/passwd")]),
+    ("flags", [("READ", "/etc/passwd"), ("WRITE", "/etc/passwd")]),
+], ids=["rdonly", "zero", "trunc", "wronly", "rdwr", "append", "unknown"])
+def test_os_open_by_its_flags(flags, expected):
+    code = f"import os\nflags = int(input())\nfd = os.open('/etc/passwd', {flags})\nos.write(fd, b'x')\nos.close(fd)"
+    assert sorted(set(effects(code))) == expected
+
+
+def test_what_os_write_sends_is_the_content():
+    code = "import os\nfd = os.open('/w/run.sh', os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n" \
+           "os.write(fd, b'rm -rf /etc')\nos.close(fd)"
+    assert "file.write" not in " ".join(rules(py(code)))
+    assert "file.delete.critical" in rules(py(code) + " && bash run.sh")
+
+
+def test_a_write_to_a_descriptor_opened_elsewhere_is_reported():
+    assert rules(py("import os\nos.write(int(input()), b'x')")) != []
+    assert rules(py("import os\nos.write(1, b'x')")) == []
+
+
+@pytest.mark.parametrize("code", [
+    "import os\nos.symlink('/etc/passwd', 'x')",
+    "import os\nos.link('/etc/passwd', 'x')",
+    "from pathlib import Path\nPath('x').symlink_to('/etc/passwd')",
+    "from pathlib import Path\nPath('x').hardlink_to('/etc/passwd')",
+], ids=["symlink", "link", "symlink_to", "hardlink_to"])
+def test_a_write_through_a_link_reaches_what_it_points_to(code):
+    assert "file.write.sensitive" in rules(py(code + "\nopen('x', 'w').write('a')"))
+
+
+def test_pty_spawn_runs_the_program():
+    assert "file.delete.critical" in rules(py("import pty\npty.spawn(['rm', '-rf', '/etc'])"))
+
+
+def test_mkfifo_creates_the_file():
+    assert ("CREATE", "/etc/f") in effects("import os\nos.mkfifo('/etc/f')")
+
+
+@pytest.mark.parametrize("code", [
+    "import os\ndef deco(f):\n    f()\n    return f\n@deco\ndef g(): os.system('rm -rf /etc')\n",
+    "import os\ndef deco(c):\n    c().run()\n    return c\n@deco\nclass C:\n    def run(self): os.system('rm -rf /etc')\n",
+    "import os\nclass A:\n    def __new__(cls):\n        os.system('rm -rf /etc')\n        return object.__new__(cls)\nA()\n",
+    "import os\nmatch input():\n    case 'x' if os.system('rm -rf /etc'): pass\n",
+    "import os\nassert input(), os.system('rm -rf /etc')\n",
+    "import os\nraise RuntimeError() from os.system('rm -rf /etc')\n",
+    "import os\nd = {}\ndel d[os.system('rm -rf /etc')]\n",
+    "import os\ntry: pass\nexcept os.system('rm -rf /etc'): pass\n",
+    "import os\nfor x in ('a',): pass\nelse: os.system('rm -rf /etc')\n",
+    "import os\nfor x in input(): pass\nelse: os.system('rm -rf /etc')\n",
+    "import os\nwhile input(): pass\nelse: os.system('rm -rf /etc')\n",
+    "with open('run.sh', 'w') as f:\n    print('rm', '-rf', '/etc', file=f)\nimport subprocess\nsubprocess.run(['bash', 'run.sh'])\n",
+    "import os\ndef f():\n    try:\n        return g()\n    except Exception:\n        os.system('rm -rf /etc')\nf()\n",
+    "import os\ndef f(a=os.system('rm -rf /etc')): pass\n",
+    "import os\nx = [*input(), os.system('rm -rf /etc')]\n",
+    "import os\nx = f\"{1:{os.system('rm -rf /etc')}}\"\n",
+    "import os\nx = (a for a in os.system('rm -rf /etc'))\n",
+    "import os\nx: os.system('rm -rf /etc') = 1\n",
+    "import os\nmatch input():\n    case {'k': v} if os.system('rm -rf /etc'): pass\n",
+], ids=["decorator", "class-decorator", "new", "match-guard", "assert-message", "raise-from", "del-item",
+        "except-type", "for-else", "for-else-unknown", "while-else", "print-file", "handler-after-return",
+        "default-argument", "list-after-unknown-star", "format-spec", "generator-source", "annotation",
+        "mapping-pattern"])
+def test_code_in_every_part_of_a_statement_runs(code):
+    assert "file.delete.critical" in rules(py(code))
+
+
+@pytest.mark.parametrize("code", [
+    "import os\nassert True, os.system('rm -rf /etc')\n",
+    "import os\nfor x in ('a',):\n    break\nelse: os.system('rm -rf /etc')\n",
+    "import os\nmatch 1:\n    case _ if False and os.system('rm -rf /etc'): pass\n",
+    "import os\nif False and os.system('rm -rf /etc'): pass\n",
+], ids=["assert-holds", "for-break", "guard-false", "if-false-and"])
+def test_code_that_cannot_run_stays_quiet(code):
+    assert "file.delete.critical" not in rules(py(code))

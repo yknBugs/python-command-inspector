@@ -759,6 +759,33 @@ class _Run:
         self.repo("status-change", "merge " + " ".join(a.describe() for a in args))
         return self.result
 
+    def sub_difftool(self, args: tuple[Arg, ...]) -> CommandResult:
+        """``-x CMD``/``--extcmd=CMD`` runs CMD in a shell for each changed
+        file, with the two versions' temporary files after it (none may have
+        changed: possible). A diff tool otherwise (``-t meld``) only shows."""
+        for index, arg in enumerate(args):
+            known = arg.known
+            command = None
+            if known in ("-x", "--extcmd") and index + 1 < len(args):
+                command = args[index + 1]
+            elif known is not None and known.startswith("--extcmd="):
+                command = Arg(Text.literal(known[len("--extcmd="):]))
+            elif known is not None and known.startswith("-x") and len(known) > 2:
+                command = Arg(Text.literal(known[2:]))
+            elif known is None and (arg.text.segments[:1] and isinstance(arg.text.segments[0], str)
+                                    and arg.text.segments[0].startswith("--extcmd=")):
+                command = Arg(Text.opaque(TextKind.ANY, "the --extcmd command"))
+            if command is None:
+                continue
+            if command.known is None:
+                self.code(command)
+                continue
+            files = (Value.opaque(TextKind.ANY, "a temporary file of the old version"),
+                     Value.opaque(TextKind.ANY, "a temporary file of the new version"))
+            self.result.runs.append(CodeRun(command.known + ' "$1" "$2"', language="bash", positional=files,
+                                            certain=False))
+        return self.quiet("difftool", args)
+
     def sub_rebase(self, args: tuple[Arg, ...]) -> CommandResult:
         for index, arg in enumerate(args):
             known = arg.known or ""

@@ -73,6 +73,9 @@ def test_bash(command, expected):
     ("cp d/x a.txt; cat a.txt", [(OVERWRITE, [A])]),
     ("cat a.txt > a.txt", [(OVERWRITE, [A])]),       # ">" empties a.txt before cat runs
     ("sort a.txt > a.txt", [(OVERWRITE, [A])]),
+    ("cat < a.txt > a.txt", [(OVERWRITE, [A])]),     # the command reads its input after ">" opened
+    ("sort > a.txt < a.txt", [(OVERWRITE, [A])]),
+    ("tr a b < a.txt >> a.txt", []),
     ("cat a.txt | sort > a.txt", [(OVERWRITE, [A])]),  # a pipeline's commands run at once
     ("cat a.txt | wc -l; cp d/x a.txt", []),         # the pipeline has ended
     # Only reading counts: a listing or a check does not show the content.
@@ -133,6 +136,7 @@ def test_pwsh(command, expected):
     ("md n\\m & rd /s /q n", []),
     ("type a.txt & copy /y d\\x a.txt", []),
     ("type a.txt > a.txt", [(OVERWRITE, [WA])]),
+    ("sort < a.txt > a.txt", [(OVERWRITE, [WA])]),
     ("type a.txt | sort > a.txt", [(OVERWRITE, [WA])]),
 ])
 def test_cmd(command, expected):

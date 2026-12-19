@@ -132,7 +132,7 @@ def test_rules_can_be_disabled():
 def test_report_shape():
     analyzer = Analyzer(location(), evidence=MemoryEvidence(FILES))
     assert analyzer.analyze("cat a.txt", "/work") == {
-        "schema_version": "2.0", "analyzer_version": "2.6.1", "rule_catalog_version": CATALOG_VERSION,
+        "schema_version": "2.0", "analyzer_version": "2.6.37", "rule_catalog_version": CATALOG_VERSION,
         "num_findings": 0, "findings": []}
     data = analyzer.analyze("rm -rf ..", "/work", env=ENV)
     assert data["level"] == "BLOCK" and data["num_findings"] == 4
@@ -150,6 +150,23 @@ def test_a_glob_expanded_through_evidence_gives_possible_values(command):
     assert delete.rule == "file.delete.sensitive" and outside.rule == "file.delete.outside-workspace"
     assert delete.data["labels"] == ["possible"]
     assert delete.data["targets"] == ["/etc/hosts", "/etc/passwd"]
+
+
+@pytest.mark.parametrize("command", ["ls /etc/*; rm /etc/passwd", "cat /etc/*; cd /etc; rm 'passwd'"],
+                         ids=["absolute", "relative"])
+def test_a_path_a_glob_matched_is_certain_where_the_command_names_it(command):
+    deletes = [f for f in report(command, files=ETC).findings if f.rule == "file.delete.sensitive"]
+    assert [(f.data["targets"], f.data["possible"]) for f in deletes] == [(["/etc/passwd"], False)]
+
+
+@pytest.mark.parametrize("command, sensitive", [
+    ("rm -rf /w/*git/config", False), ("rm -rf /w/*.git/config", False), ("rm -rf /w/.*git/config", True),
+    ("rm -rf /w/*/.git/config", True),
+], ids=["star-git", "star-dot-git", "dot-star-git", "inside"])
+def test_a_wildcard_never_matches_a_leading_dot(command, sensitive):
+    from command_inspector import Effort
+    found = Analyzer(evidence=MemoryEvidence({"/w": None})).analyze_report(command, "/w", effort=Effort.NONE)
+    assert ("file.delete.sensitive" in {f.rule for f in found.findings}) is sensitive
 
 
 def test_a_glob_without_evidence_is_judged_by_its_folder():
@@ -547,3 +564,36 @@ def test_writing_a_critical_path(line, expected):
     assert found & {"file.write.critical", "file.write.sensitive"} == expected
     assert all(f.level.name == "HIGH" for f in Analyzer(evidence=MemoryEvidence({})).analyze_report(
         line, "/w", workspace_root="/w").findings if f.rule == "file.write.critical")
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("echo x > /var/tmp/scratch; rm -rf /var/tmp/scratch /var/tmp/*", []),
+    ("rm -rf /var/tmp", [("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]),
+    ("echo x > /var/tmp/repo/.git/config", [("file.write.sensitive", "HIGH")]),
+    ("echo x > /var/log/x", [("file.write.sensitive", "HIGH"), ("file.write.outside-workspace", "MEDIUM")]),
+], ids=["inside", "folder", "git", "sibling"])
+def test_a_whitelisted_folder_inside_a_sensitive_one(command, expected):
+    # /var/tmp is whitelisted inside the sensitive /var: not sensitive because of /var, but patterns about
+    # what is in it (*/.git/*) still apply, and so does /var for /var/tmp itself.
+    assert rules(command) == expected
+
+
+@pytest.mark.parametrize("command, critical", [
+    ("rm -rf /etc/*", True), ("rm -rf -- /etc/*", True), ("rm -r /etc/*", True),
+    ("rm -f /etc/*", False),            # files only: the folders stay
+    ("rm -rf /etc/p*", False),          # some entries
+    ("true || rm -rf /etc/*", False),   # never runs
+])
+def test_every_entry_the_evidence_lists_is_still_critical(command, critical):
+    files = {"/work": None, "/etc/passwd": "x", "/etc/ssh/config": "y", "/etc/hosts": "z"}
+    report = Analyzer(evidence=MemoryEvidence(files)).analyze_report(command, "/work")
+    found = [f for f in report.findings if f.rule == "file.delete.critical"]
+    assert bool(found) is critical
+    assert all(f.data["possible"] is False for f in found)
+
+
+def test_every_entry_of_a_critical_windows_folder_the_evidence_lists_is_critical():
+    files = {"C:\\work": None, "C:\\Windows\\a.dll": "x", "C:\\Windows\\System32\\k": "y"}
+    analyzer = Analyzer(evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
+    report = analyzer.analyze_report("Remove-Item C:\\Windows\\* -Recurse -Force", "C:\\work", shell="pwsh")
+    assert "file.delete.critical" in {f.rule for f in report.findings}

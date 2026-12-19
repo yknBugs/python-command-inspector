@@ -134,3 +134,9 @@ def test_command_line_matching_uses_the_command_text():
     target = ProcessTarget(Text.literal("deploy --prod"), Selection.COMMAND_LINE)
     assert selects_own(target, frozenset({"bash"}), "pkill -f 'deploy --prod'", windows=False)
     assert not selects_own(target, frozenset({"bash"}), "pkill -f 'deploy --pro[d]'", windows=False)
+
+
+def test_kill_minus_one_alone_is_a_signal_without_a_pid():
+    # bash and procps read -1 as signal 1 (HUP); no PID is left: a usage error.
+    assert rules("kill -1") == ["execution.broken"]
+    assert "execution.self-termination" in rules("kill -- -1")

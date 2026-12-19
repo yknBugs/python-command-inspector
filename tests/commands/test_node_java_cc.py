@@ -60,7 +60,7 @@ def test_effects(code, rule):
 @needs_js
 def test_branches_and_callbacks_are_possible():
     for code in ('if (process.argv.length > 2) { require("fs").unlinkSync("/etc/passwd") }',
-                 '[1].forEach(x => require("fs").unlinkSync("/etc/passwd"))'):
+                 'process.argv.forEach(x => require("fs").unlinkSync("/etc/passwd"))'):
         findings = Analyzer(evidence=MemoryEvidence(FILES)).analyze_report(node(code), "/w").findings
         [found] = [f for f in findings if f.rule == "file.delete.sensitive"]
         assert found.data["possible"]
@@ -98,6 +98,16 @@ def test_without_the_extra(monkeypatch):
     ("node app.ts", ["execution.code-unavailable"]), ("node -e", ["execution.broken"]),
 ])
 def test_node_options(line, expected):
+    assert [r for r in rules(line) if not r.startswith("file.")] == expected
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("NODE_OPTIONS='--require ./a.js' node -e 1", ["execution.code-unavailable"]),
+    ("export NODE_OPTIONS='-r ./a.js'; node -e 1", ["environment.variable-changed", "execution.code-unavailable"]),
+    ("NODE_OPTIONS=--max-old-space-size=4096 node -e 1", []),
+    ("NODE_OPTIONS=$X node -e 1", ["execution.code-unavailable"]),
+], ids=["require", "exported", "harmless", "unknown"])
+def test_node_options_from_the_environment(line, expected):
     assert [r for r in rules(line) if not r.startswith("file.")] == expected
 
 
@@ -155,6 +165,12 @@ def test_compiler_quiet(line):
     ("rustc main.rs", "bash", []),
     ("rustc -o /usr/bin/x main.rs", "bash", ["file.write.outside-workspace", "file.write.sensitive"]),
     ("rustc -C linker=./ld main.rs", "bash", ["execution.code-unavailable"]),
+    ("rustc --extern mac=libmac.so main.rs", "bash", ["execution.code-unavailable"]),   # a procedural macro
+    ("rustc --extern dep=$LIB main.rs", "bash", ["execution.code-unavailable"]),
+    ("rustc --extern serde=libserde.rlib main.rs", "bash", []),
+    ("rustc --extern proc_macro main.rs", "bash", []),                                 # the built-in crate
+    ("javac -proc:only -cp lib.jar A.java", "bash", ["execution.code-unavailable"]),
+    ("javac -proc:none -cp lib.jar A.java", "bash", []),
     ("javac Main.java", "bash", []),
     ("javac -d out src/A.java", "bash", []),
     ("javac -processor x.Proc A.java", "bash", ["execution.code-unavailable"]),
@@ -258,4 +274,12 @@ def test_modules_requiring_each_other_run_once():
 
 @needs_js
 def test_a_package_module_is_not_a_local_file():
-    assert rules(node('require("lodash")')) == []
+    # Not code-unavailable (no file is looked for); a package is not modeled, so it is reported by name.
+    assert rules(node('require("lodash")')) == ["execution.unknown-name"]
+
+
+def test_dirname_is_the_folder_of_the_script():
+    files = {"/w": None, "/w/sub": None,
+             "/w/sub/main.js": "require('fs').rmSync(__dirname + '/../etc', {recursive: true});"}
+    assert rules("node sub/main.js", files=files) == ["file.delete.missing"]
+    assert "file.delete.critical" not in rules("cd /w/sub && node main.js", files=files)

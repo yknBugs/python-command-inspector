@@ -124,7 +124,8 @@ class Ssh:
         if parsed.has("-O"):
             return result                     # a control command for a running master connection
         request = _Request()
-        request.stdin(call)
+        if not parsed.has("-N") and not parsed.has("-n"):
+            request.stdin(call)           # -N runs nothing remotely, -n reads /dev/null: the input is not sent
         result.effects.extend(request.effects(call, destination.text, endpoint))
         if parsed.has("-N"):
             return result

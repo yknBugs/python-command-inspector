@@ -45,6 +45,7 @@ class _Request:
     sent: list[str] = field(default_factory=list)
     credentials: list[str] = field(default_factory=list)
     visible: list[str] = field(default_factory=list)     # where a secret is written in the command
+    maybe_credentials: list[str] = field(default_factory=list)   # a folder sent that may hold credential files
 
     def literal(self, call: Invocation, text: Text, where: str, *, unknown_is_upload: bool = True) -> None:
         """Data written in the command: a secret in it is sent (and
@@ -57,7 +58,7 @@ class _Request:
             self.sent.append(f"{where} ({text.describe()})")
 
     def file(self, call: Invocation, text: Text, result: CommandResult, where: str, *,
-             recursive: bool = False) -> None:
+             recursive: bool = False, filtered: bool = False) -> None:
         """A local file sent: read it, and judge whether it holds a secret."""
         if text.known in ("-",):
             self.stdin(call, where)
@@ -69,6 +70,16 @@ class _Request:
         self.sent.append(text.describe())
         if call.paths.credential_file(target, recursive=recursive):  # type: ignore[attr-defined]
             self.credentials.append(f"the credential file {text.describe()}")
+        elif recursive:
+            # A folder: the credential files in it go too (scp -r . sends ./.env).
+            found, complete = call.paths.credentials_below(target)  # type: ignore[attr-defined]
+            if found:
+                more = f" (and {len(found) - 1} more)" if len(found) > 1 else ""
+                # Filters (rsync --exclude) are not modeled: they may leave the file out.
+                (self.maybe_credentials if filtered else self.credentials).append(
+                    f"the credential file {found[0]}{more}")
+            elif not complete:
+                self.maybe_credentials.append(f"credential files {text.describe()} may hold")
         elif call.paths.holds_secret(content) or call.paths.file_holds_secret(target):  # type: ignore[attr-defined]
             # A secret in its content, or what this command put there (cp .env b; curl -d @b).
             self.credentials.append(f"a secret in {text.describe()}")
@@ -100,6 +111,12 @@ class _Request:
         target = NetworkTarget(call.name, destination, endpoint.host, saved, tuple(dict.fromkeys(self.sent)),
                                tuple(dict.fromkeys(credentials)), whitelisted, listening, redacted, counted)
         effects = [Effect(Action.SEND if self.sent else Action.RECEIVE, target, reach=reach)]
+        if self.maybe_credentials and not credentials:
+            # Only credentials.send, possible: what the folder holds is not known.
+            maybe = NetworkTarget(call.name, destination, endpoint.host, saved, (),
+                                  tuple(dict.fromkeys(self.maybe_credentials)), whitelisted, listening, redacted,
+                                  counted=False)
+            effects.append(Effect(Action.SEND, maybe, reach=Reach.POSSIBLE))
         if visible:
             effects.append(Effect(Action.AUTHENTICATE, CredentialTarget(call.name, "argument", True)))
         return effects
@@ -302,6 +319,12 @@ class Curl:
             else:
                 to_stdout = True
             result.effects.extend(request.effects(call, arg.text, endpoint, saved=saved))
+            insecure = bool(parsed.has("--insecure"))
+            for proxy in _curl_proxies(call, parsed, endpoint):
+                if endpoint.scheme != "https" or insecure:
+                    # The proxy reads what goes to a plain-text URL (and, with -k, can read TLS too):
+                    # the request is sent to it as well.
+                    result.effects.extend(request.effects(call, proxy, url(proxy), saved=saved))
         for value in _values(parsed, "--proxy", "--preproxy", "--socks5", "--socks5-hostname", "--socks4",
                              "--socks4a"):
             if url(value.text).password is not None:
@@ -375,6 +398,60 @@ class Curl:
             elif value.known != "-":
                 result.effects.append(Effect(Action.READ, call.paths.target(value.text)))
                 request.credentials.append(f"the cookies in {value.describe()}")
+
+
+_CURL_PROXIES = ("--proxy", "--preproxy", "--socks5", "--socks5-hostname", "--socks4", "--socks4a")
+
+
+def _curl_proxies(call: Invocation, parsed: Parsed, endpoint: Endpoint) -> list[Text]:
+    """The proxies a request to ``endpoint`` goes through: the options, or
+    curl's variables (http_proxy for http, HTTPS_PROXY for https,
+    ALL_PROXY), except for a host --noproxy or NO_PROXY exempts."""
+    exempt = [v.known for v in _values(parsed, "--noproxy")]
+    if not exempt:
+        variable = call.env.get("NO_PROXY") or call.env.get("no_proxy")
+        exempt = [variable.single.known] if variable is not None and variable.single is not None else []
+    hosts = {h.strip().lstrip(".").casefold() for e in exempt if e is not None for h in e.split(",")}
+    host = endpoint.host or ""
+    if "*" in hosts or any(host == h or host.endswith("." + h) for h in hosts if h):
+        return []
+    given = [v.text for v in _values(parsed, *_CURL_PROXIES) if v.known != ""]
+    if given:
+        return given
+    scheme = endpoint.scheme or "http"
+    names = ("http_proxy",) if scheme == "http" else (f"{scheme.upper()}_PROXY", f"{scheme}_proxy")
+    for name in (*names, "ALL_PROXY", "all_proxy"):
+        value = call.env.get(name)
+        if value is not None and value.single is not None and value.single.known:
+            return [value.single]
+    return []
+
+
+def _wget_proxies(call: Invocation, parsed: Parsed, endpoint: Endpoint) -> list[Text]:
+    """The proxy a wget request goes through: ``-e http_proxy=...`` or the
+    variable (http_proxy, https_proxy), unless --no-proxy, ``-e
+    use_proxy=off`` or no_proxy for the host."""
+    commands: dict[str, Text] = {}
+    for value in _values(parsed, "--execute"):
+        name, _, setting = (value.known or "").partition("=")
+        if setting:
+            commands[name.strip().casefold().replace("-", "_")] = Text.literal(setting.strip())
+    use = commands.get("use_proxy")
+    if parsed.has("--no-proxy") or (use is not None and (use.known or "").casefold() in ("off", "no", "0")):
+        return []
+    scheme = endpoint.scheme or "http"
+    name = "https_proxy" if scheme == "https" else "ftp_proxy" if scheme == "ftp" else "http_proxy"
+    exempt = commands.get("no_proxy")
+    variable = call.env.get("no_proxy")
+    hosts = (exempt.known if exempt is not None else
+             variable.single.known if variable is not None and variable.single is not None else None) or ""
+    host = endpoint.host or ""
+    if any(host == h or host.endswith("." + h) for h in (p.strip().lstrip(".").casefold() for p in hosts.split(",")) if h):
+        return []
+    if name in commands:
+        return [commands[name]]
+    value = call.env.get(name)
+    return [value.single] if value is not None and value.single is not None and value.single.known else []
 
 
 def _header(call: Invocation, text: Text, request: _Request) -> None:
@@ -544,6 +621,11 @@ class Wget:
                                              _received("wget", without_secrets(arg.text)), recursive=recursive and
                                              document is None))
             result.effects.extend(request.effects(call, arg.text, endpoint, saved=saved))
+            insecure = bool(parsed.has("--no-check-certificate"))
+            for proxy in _wget_proxies(call, parsed, endpoint):
+                if endpoint.scheme != "https" or insecure:
+                    # As with curl: the proxy reads a plain-text request.
+                    result.effects.extend(request.effects(call, proxy, url(proxy), saved=saved))
         if to_stdout:
             result.stdout = _received("wget", " ".join(without_secrets(a.text) for a in urls))
         return result
@@ -618,7 +700,8 @@ class _Transfer:
         remote_sources = [(s, e) for s in sources if (e := remote(s.text, windows=windows)) is not None]
         for source in local_sources:
             if target is not None:
-                request.file(call, source.text, result, source.describe(), recursive=recursive)
+                request.file(call, source.text, result, source.describe(), recursive=recursive,
+                             filtered=self.filtered(parsed))
             else:
                 result.effects.append(Effect(Action.READ, call.paths.target(source.text), recursive=recursive))
         if target is None:
@@ -640,6 +723,10 @@ class _Transfer:
 
     def recursive(self, parsed: Parsed) -> bool:
         return parsed.has("-r", "--recursive", "--archive")
+
+    def filtered(self, parsed: Parsed) -> bool:
+        """Whether options choose which files of a folder are sent."""
+        return False
 
     def options(self, call: Invocation, parsed: Parsed, request: _Request, result: CommandResult) -> None:
         pass
@@ -702,6 +789,10 @@ class Rsync(_Transfer):
             if value.known != "-":
                 result.effects.append(Effect(Action.READ, call.paths.target(value.text)))
             request.credentials.append(f"the password in {value.describe()}")
+
+    def filtered(self, parsed: Parsed) -> bool:
+        return parsed.has("--exclude", "--exclude-from", "--include", "--include-from", "--filter", "-F",
+                          "--cvs-exclude", "-C", "--files-from")
 
     def deletes(self, call: Invocation, parsed: Parsed, destination: Arg, result: CommandResult) -> None:
         if parsed.has("--del", "--delete", "--delete-before", "--delete-during", "--delete-delay",
@@ -825,7 +916,22 @@ class Socat:
                                             zip(parsed.operands, addresses) if k is None])
         forward = not parsed.has("-U")              # from address 1 to address 2
         backward = not parsed.has("-u")
-        result = CommandResult(status=Status.UNKNOWN, stdout=_NETWORK_DATA)
+
+        def arriving(index: int) -> Value:
+            """What flows into address ``index``: what comes out of the other one."""
+            kind, value, _ = addresses[1 - index]
+            if kind in ("network", "listen"):
+                return _NETWORK_DATA
+            if kind == "file" and value is not None:
+                return Value.opaque(TextKind.ANY, f"the content of {value.describe()}")
+            if kind == "stdio":
+                return call.stdin
+            return Value.opaque(TextKind.ANY, "data from socat's other address")
+        stdout = EMPTY_VALUE
+        for index, (kind, _, _) in enumerate(addresses):
+            if kind == "stdio" and (backward if index == 0 else forward):
+                stdout = arriving(index)
+        result = CommandResult(status=Status.UNKNOWN, stdout=stdout)
         for index, (kind, value, arg) in enumerate(addresses):
             other_kind, _, _ = addresses[1 - index]
             reads = forward if index == 0 else backward     # data flows out of this address
@@ -833,8 +939,8 @@ class Socat:
             if kind == "file" and value is not None:
                 if reads:
                     result.effects.append(Effect(Action.READ, call.paths.target(value)))
-                if writes and other_kind in ("network", "listen"):
-                    result.effects.append(Effect(Action.WRITE, call.paths.target(value), _NETWORK_DATA,
+                if writes:
+                    result.effects.append(Effect(Action.WRITE, call.paths.target(value), arriving(index),
                                                  reach=Reach.POSSIBLE if reads else Reach.CERTAIN))
             elif kind == "code" and value is not None:
                 code = value.known

@@ -19,7 +19,7 @@ from ..core.text import Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
 from .cmdlets import _LIMITS, Call, Cmdlet, Param, Result, _missing, _named, _targets
 
-_REGISTRY = re.compile(r"(?i)^(registry::|hk(lm|cu|cr|u|cc):|hkey_[a-z_]+\\)")
+_REGISTRY = re.compile(r"(?i)^((microsoft\.powershell\.core\\)?registry::|hk(lm|cu|cr|u|cc):|hkey_[a-z_]+\\)")
 
 
 def _change(kind: str, subject: str, detail: Text | None) -> Effect:

@@ -106,6 +106,35 @@ def test_workspace_containment():
     assert contains(partly("/", Text((Glob("*"),))), work) is Match.MAYBE
 
 
+@pytest.mark.parametrize("pattern, segments, style", [
+    ("/.git", (Glob("*"), "git"), POSIX),
+    ("/.git", (Glob("*"), Glob("[abcdefg]"), "it"), POSIX),
+    ("/.git", (Glob("*"), Glob("?"), Glob("?")), POSIX),
+    ("/etc", (Glob("*"), "xtc"), POSIX),
+    ("?:/Windows", (Glob("*"), "xindows"), WINDOWS),
+], ids=["star-git", "star-bracket", "star-two-marks", "star-xtc", "star-xindows"])
+def test_a_leading_star_never_makes_a_dot_entry_or_a_longer_name(pattern, segments, style):
+    base = "C:\\" if style is WINDOWS else "/"
+    assert match(PathPattern(pattern), partly(base, Text(segments), style=style), HOME) is Match.NO
+
+
+@pytest.mark.parametrize("pattern, segments", [
+    ("/etc", (Glob("*"), "tc")), ("/etc", (Glob("*"),)), ("/etc", (Glob("*"), Glob("?"), "c")),
+], ids=["star-tc", "star", "star-mark"])
+def test_a_leading_star_still_matches_what_it_can(pattern, segments):
+    assert match(PathPattern(pattern), partly("/", Text(segments)), HOME) is Match.MAYBE
+
+
+def test_the_root_of_a_unc_share_contains_folders_on_it():
+    work = parse_absolute("\\\\server\\share\\a", WINDOWS)
+    deep = parse_absolute("\\\\server\\share" + "\\a" * 40, WINDOWS)
+    assert contains(path("\\\\server\\share", WINDOWS), work) is Match.YES
+    assert contains(path("\\\\server\\share", WINDOWS), deep) is Match.YES
+    assert contains(path("\\\\server\\share\\a\\a", WINDOWS), deep) is Match.YES
+    assert contains(path("\\\\server\\sha", WINDOWS), work) is Match.NO
+    assert contains(path("\\\\server\\share\\b", WINDOWS), deep) is Match.NO
+
+
 def test_bracket_expressions_and_hidden_entries():
     def glob(*segments):
         return partly("/", Text(segments))
@@ -132,3 +161,21 @@ def test_the_literal_fast_path_agrees_with_the_general_match(pattern, style, tex
     fast = (pm._intersects(tokens, literal), pm._intersects(literal, tokens))
     monkeypatch.setattr(pm, "_regex", lambda tokens: None)
     assert fast == (pm._intersects(tokens, literal), pm._intersects(literal, tokens))
+
+
+@pytest.mark.parametrize("glob, expected", [
+    ("[a-z]tc", Match.MAYBE), ("[!" + chr(0x10FFFF) + "]tc", Match.MAYBE), ("[^a-df-z]tc", Match.MAYBE),
+    ("[A-" + chr(0x10FFFF) + "]tc", Match.MAYBE), ("[f-z]tc", Match.NO), ("[!e]tc", Match.NO),
+    ("[[:digit:]]tc", Match.NO), ("[.e]tc", Match.MAYBE),
+], ids=["range", "huge-negated", "negated", "huge", "past-e", "not-e", "class", "dot-member"])
+def test_bracket_expressions_of_any_size(glob, expected):
+    # A bracket is kept as ranges: [A-\U0010FFFF] is one, not a million members.
+    assert match(PathPattern("/etc"), partly("/", Text.pattern(glob)), HOME) is expected
+
+
+def test_a_huge_bracket_matches_quickly():
+    import time
+    started = time.perf_counter()
+    for pattern in ("/etc", "*/.git/*", "~/.ssh/*"):
+        match(PathPattern(pattern), partly("/", Text.pattern("[A-" + chr(0x10FFFF) + "]*")), HOME)
+    assert time.perf_counter() - started < 1

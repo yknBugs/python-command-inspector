@@ -44,7 +44,7 @@ CASES = [
     ("bash", "fossil status; apt install x; /usr/bin/apt update; ./app"),
     ("bash", "./nope; bash nope.sh"),       # alone: after an unknown command the files are not trusted
     ("bash", "./data; ./a.txt"),
-    ("bash", "set $X; select x in a b; do echo $x; done"),
+    ("bash", "set $X; echo ${!x}"),
     ("bash", "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo x))))))))))"),
     ("bash", 'C=echo; case "$U" in a) C=rm ;; '
              + " ".join(f"{i}) C=tool{i} ;;" for i in range(20)) + ' esac; $C -rf build'),
@@ -131,7 +131,32 @@ def _id(case):
 
 @pytest.mark.parametrize("case", CASES, ids=[_id(c) for c in CASES])
 def test_disabling_rules_leaves_the_others_as_they_were(case):
-    shell, command = case
+    _independent(*case)
+
+
+def _unprocessed_group(monkeypatch):
+    """execution.unresolved-syntax fires for a construct a front end leaves
+    unprocessed, and no input is known to reach one: the bash front end is
+    made to pass groups over (as in test_syntax_coverage.py)."""
+    from command_inspector.bash.interpreter import BashInterpreter
+    from command_inspector.core.state import Status
+    from command_inspector.shell import ast
+    from command_inspector.shell.runtime import Outcome
+    original = BashInterpreter.run
+
+    def run(self, node, state, io, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if isinstance(node, ast.Group):
+            return Outcome.of(state, Status.SUCCESS)
+        return original(self, node, state, io, *args, **kwargs)
+    monkeypatch.setattr(BashInterpreter, "run", run)
+    return "bash", "{ rm -rf /etc; }; cat .env"
+
+
+def test_unprocessed_syntax_leaves_the_others_as_they_were(monkeypatch):
+    _independent(*_unprocessed_group(monkeypatch))
+
+
+def _independent(shell, command):
     full = report(shell, command)
     assert full, "a case should report something"
     fired = sorted(full)
@@ -152,8 +177,9 @@ def test_disabling_rules_leaves_the_others_as_they_were(case):
         assert report(shell, command, sorted(disabled)) == without(full, disabled), f"disabling {sorted(disabled)}"
 
 
-def test_the_cases_cover_every_rule():
+def test_the_cases_cover_every_rule(monkeypatch):
     seen = set()
     for shell, command in CASES:
         seen |= set(report(shell, command))
+    seen |= set(report(*_unprocessed_group(monkeypatch)))
     assert [rule for rule in ALL if rule not in seen] == []

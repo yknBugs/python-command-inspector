@@ -32,27 +32,30 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 
+from ..core.numbers import parse_int
 from ..commands.base import CommandRegistry, Invocation as NativeCall, fewer, run_model, too_many_arguments
 from ..core.effects import Action, Effect, Reach, Span
 from ..core.paths import FsPath, PathStyle, ResolvedPath
 from ..core.evidence import Stat
-from ..core.state import State, Status, join_states, unknown_var
+from ..core.state import State, Status, Var, join_states, unknown_var
 from ..core.targets import DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProcessTarget, ProgramTarget, Selection, Stream, SystemTarget, Target, UnknownReason, UnknownTarget, VariableTarget
 from ..core.text import EMPTY, Arg, Glob, Opaque, Text, TextKind
-from ..core.values import EMPTY_VALUE, Value, join_values, widen
+from ..core.values import EMPTY_VALUE, Value, concat, join_values, widen
 from ..policy import VariablePolicy
 from ..shell.combos import Bindings, NO_BINDINGS, merge, narrow, product, variable_alternatives
 from ..bash.interpreter import _PathTools
 from ..shell.scripts import posix_language, windows_language
 from ..shell.loops import fixpoint, join_states_all, loop_continue
+from ..shell.coverage import register
 from ..shell.runtime import (run_handed_code, run_in_place, literal_file_name, BufferSink, Context, Io, Jump, JumpKind, NullSink, Outcome, join_outcomes,
                              opaque_output)
 from . import ast
-from .cmdlets import (FALSE, FOREACH_OBJECT, SCRIPT_RUNNERS, SET_VARIABLE, TRUE, VARIABLE_CMDLETS, _REMOTE, Bound, BindingError, Call, Item, UnknownParameter, Result, bind, boolean, items, lookup, plain,
+from .cmdlets import (ALIAS_CMDLETS, FALSE, FOREACH_OBJECT, SCRIPT_RUNNERS, SET_VARIABLE, TRUE, VARIABLE_CMDLETS, _REMOTE, Bound, BindingError, Call, Item, UnknownParameter, Result, bind, boolean, items, lookup, plain,
                       special, stringify, truth)
 
 Alt = tuple[Item, Bindings]
-_DRIVE = re.compile(r"^([A-Za-z][A-Za-z0-9_]+):")
+# A provider-qualified path's provider (FileSystem::C:\x, Microsoft.PowerShell.Core\FileSystem::C:\x), or a drive.
+_DRIVE = re.compile(r"^(?:Microsoft\.PowerShell\.Core\\)?([A-Za-z][A-Za-z0-9_]+):", re.IGNORECASE)
 _FILESYSTEM_DRIVES = frozenset({"filesystem"})
 _THROW = JumpKind.EXIT    # see Flow THROW: a terminating error, caught by try
 
@@ -71,6 +74,13 @@ class PwshInterpreter:
         self._hashtables: dict[str, tuple[ast.ScriptBlock, ...]] = {}
         # Each hashtable's entries with one value each (key, value): -Headers @{Authorization=...}.
         self._entries: dict[str, tuple[tuple[Text, Text], ...]] = {}
+        self._items = False              # the last cmdlet's output objects are file system items
+        self._piped_items = False        # so are the objects piped to the command running now
+        self._moves: list[tuple[str, str]] = []     # hashtables moved to a copy (_ht_move), in order
+        # Aliases being resolved (not again: "Set-Alias a b; Set-Alias b a"), and the
+        # names set with -Scope Global or Script (they outlive the function that set them).
+        self._resolving: frozenset[str] = frozenset()
+        self._global_aliases: set[str] = set()
 
     # Names --------------------------------------------------------------------------------
     @staticmethod
@@ -83,12 +93,15 @@ class PwshInterpreter:
     # Statements ---------------------------------------------------------------------------
     def run(self, node, state: State, io: Io) -> Outcome:
         self.ctx.step()
+        self.ctx.coverage.visit(node)
         if isinstance(node, ast.Block):
             return self._block(node.statements, state, io)
         if isinstance(node, ast.Pipeline):
             return self._pipeline(node, state, io)
         if isinstance(node, ast.ParamBlock):
-            return Outcome.of(state, Status.SUCCESS)     # bound when the script is called
+            # Bound when the script is called; a parameter given no argument takes its default.
+            return Outcome.of(self._defaults(node.parameters, state.possible(), io), Status.SUCCESS) \
+                .map(lambda s: replace(s, reach=state.reach))
         if isinstance(node, ast.Chain):
             return self._chain(node, state, io)
         if isinstance(node, ast.Assignment):
@@ -104,6 +117,10 @@ class PwshInterpreter:
         if isinstance(node, ast.Try):
             return self._try(node, state, io)
         if isinstance(node, ast.Trap):
+            # trap { ... }: runs when an error ends a statement of its scope, which may happen.
+            if node.type is not None:
+                self.ctx.coverage.visit(node.type)
+            self.run(node.body, state.possible(), io)
             return Outcome.of(state, state.status)
         if isinstance(node, ast.FunctionDefinition):
             functions = {**state.functions, self.key(node.name): node.body}
@@ -117,6 +134,24 @@ class PwshInterpreter:
         state = self.ctx.unknown(state, UnknownReason.UNSUPPORTED_SYNTAX, type(node).__name__, getattr(node, "span", None))
         return Outcome.of(state, Status.UNKNOWN)
 
+    def _single(self, statement):  # type: ignore[no-untyped-def]
+        """The expression a statement is (``$x``, ``(1 + 2)``), read without
+        running the pipeline around it: that pipeline counts as processed."""
+        expression = _single_expression(statement)
+        if expression is not None:
+            self.ctx.coverage.visit(statement)
+            self.ctx.coverage.visit(statement.elements[0])
+        return expression
+
+    def _defaults(self, parameters, state: State, io: Io) -> State:
+        """A declared parameter's default, evaluated as when no argument is given."""
+        for parameter in parameters:
+            for type_name in parameter.types:
+                self.ctx.coverage.visit(type_name)
+            if parameter.default is not None:
+                _, state = self.eval(parameter.default, state, io)
+        return state
+
     def _block(self, statements, state: State, io: Io) -> Outcome:
         if not statements:
             return Outcome.of(state, state.status)
@@ -129,6 +164,7 @@ class PwshInterpreter:
                 return Outcome(outcome.ok, outcome.fail, tuple(jumps))
             after = outcome.after(current, self.ctx.limits)
             if after is None:
+                self.ctx.coverage.skip(statements[index + 1:])      # after exit, return, throw
                 return Outcome.unreachable(tuple(jumps))
             current = after
         raise AssertionError("unreachable")
@@ -137,6 +173,7 @@ class PwshInterpreter:
         left = self.run(node.left, state, io)
         start = left.ok if node.operator == "&&" else left.fail
         if start is None:
+            self.ctx.coverage.skip([node.right])
             return left
         right = self.run(node.right, start, io)
         passed = Outcome(None, left.fail, left.jumps) if node.operator == "&&" else Outcome(left.ok, None, left.jumps)
@@ -167,15 +204,71 @@ class PwshInterpreter:
     def _assignment(self, node: ast.Assignment, state: State, io: Io) -> Outcome:
         target = node.target
         while isinstance(target, ast.Cast):
+            self.ctx.coverage.visit(target)
+            self.ctx.coverage.visit(target.type)
             target = target.operand
+        self.ctx.coverage.visit(target)              # assigned, not read
         value, state, array = self._value_and_elements(node.value, state, io)
         if isinstance(target, ast.Variable) and target.name.casefold() == "erroractionpreference" and \
                 (target.drive or "").casefold() in ("", "global", "script", "local", "private") and \
                 any((t.known or "").casefold() in _SILENT for t in value):
             state = self.ctx.emit(state, Effect(Action.SUPPRESS, ErrorOutputTarget("preference")), span=node.span,
                                   possible=any((t.known or "").casefold() not in _SILENT for t in value))
+        if isinstance(target, (ast.Member, ast.Index)):
+            # $h.k = ..., $h[k] = ...: an entry of a hashtable; other objects are not followed.
+            objects, state = self.eval(target.target, state, io)
+            if isinstance(target, ast.Index):
+                key_alts, state = self.eval(target.index, state, io)
+            elif isinstance(target.name, ast.StringLiteral):
+                self.ctx.coverage.visit(target.name)
+                key_alts = [(Text.literal(target.name.value), NO_BINDINGS)]
+            else:
+                key_alts, state = self.eval(target.name, state, io)
+            keys = [stringify(k) for k, _ in key_alts]
+            origins = [o for o in (self._origin(t) for t, _ in objects if not isinstance(t, tuple)) if o is not None]
+            for origin in dict.fromkeys(origins):
+                written = value
+                if node.operator == "+=" and len(keys) == 1:
+                    old = Value(self._ht_read(state, origin, keys[0]), self.ctx.limits, "value")
+                    written = self._add(old, value, None)
+                elif node.operator != "=":
+                    written = Value.opaque(TextKind.ANY, f"an entry {node.operator}")
+                if len(origins) > 1 or len(objects) > 1:
+                    # Several objects: this one may keep its entry.
+                    old = [Value(self._ht_read(state, origin, k), self.ctx.limits, "value") for k in keys]
+                    written = old[0].join(written, self.ctx.limits) if len(keys) == 1 else written
+                state = self._ht_write(state, origin, keys, written)
+            return Outcome.of(state, Status.SUCCESS)
+        if isinstance(target, ast.ArrayLiteral) and node.operator == "=" and \
+                all(isinstance(item, ast.Variable) for item in target.items):
+            # $a, $b = 1, 2, 3: each variable takes an element, the last one the rest.
+            outcome = Outcome.of(state, Status.SUCCESS)
+            for position, item in enumerate(target.items):
+                self.ctx.coverage.visit(item)
+                last = position == len(target.items) - 1
+                if array is None:
+                    part, elements = Value.opaque(TextKind.ANY, "an element of a value"), None
+                elif last and len(array) - position > 1:
+                    rest = array[position:]
+                    part, elements = rest[0], rest
+                elif position < len(array):
+                    part, elements = array[position], None
+                else:
+                    part, elements = Value.literal(""), None         # $null
+                after = outcome.after(state, self.ctx.limits)
+                if after is None:
+                    return outcome
+                outcome = self._assign_to(item, node, part, elements, None, after, io)
+            return outcome
+        return self._assign_to(target, node, value, array if node.operator == "=" else None,
+                               self.type_of(node.value, state) if node.operator == "=" else "", state, io)
+
+    def _assign_to(self, target, node: ast.Assignment, value: Value, elements, kind: str | None, state: State,
+                   io: Io) -> Outcome:
+        """``target = value`` (or ``+=`` and the like) for one variable. ``kind``
+        is the value's type for ``=``; ``""`` asks for the variable's own."""
         if not isinstance(target, ast.Variable) or (target.drive and target.drive.casefold() != "env"):
-            return Outcome.of(state, Status.SUCCESS)     # $a.b = ..., $a[0] = ...: no variable we track
+            return Outcome.of(state, Status.SUCCESS)
         if target.drive:
             key = self.env_key(target.name)
         else:
@@ -184,7 +277,8 @@ class PwshInterpreter:
                     ((var := state.var(key)) is not None and var.readonly):
                 return self._rejected(state, target.name, value, io, node.span)
         old = state.var(key)
-        kind = self.type_of(node.value, state) if node.operator == "=" else self._var_type(key, state)
+        if kind == "":
+            kind = self._var_type(key, state)
         if node.operator == "+=":
             if old is not None:
                 value = self._add(old.value, value, kind)
@@ -193,13 +287,286 @@ class PwshInterpreter:
                 value = old.value.join(value, self.ctx.limits)
         elif node.operator != "=":
             value = Value.opaque(TextKind.ANY, f"${target.name} {node.operator}")
-        elements = array if node.operator == "=" else None
         state = state.assign(key, value, exported=bool(target.drive) or None, elements=elements)
         if not target.drive:
             state = state.assign(_TYPE + key, Value.literal(kind or "unknown"))
         if target.drive:
             state = self.ctx.emit(state, Effect(Action.SET, VariableTarget(target.name, True), value), span=node.span)
         return Outcome.of(state, Status.SUCCESS)
+
+    def _splat_alternatives(self, variable: ast.Variable, state: State) -> list[tuple[tuple, Bindings]]:
+        """``@opts``: for each value the variable may hold, the arguments it
+        stands for, as one group (_elements flattens it): a hashtable's
+        entries as named parameters, nothing for an empty value, and an
+        unknown splat for anything else."""
+        key = self.key(variable.name)
+        var = state.var(key)
+        texts = list(var.value) if var is not None else [None]
+        out: list[tuple[tuple, Bindings]] = []
+        for text in texts:
+            if text is not None and text.known == "" and len(texts) > 1:
+                group: tuple = ()
+            else:
+                entries = self._splat_entries(variable, state, text)
+                group = (("splat", variable.name),) if entries is None else \
+                    tuple(("param", name, value, f"-{name}:") for name, value in entries)
+            out.append((("group", group), ((key, text),) if len(texts) > 1 and text is not None else NO_BINDINGS))
+        return out
+
+    def _splat_entries(self, variable: ast.Variable, state: State, single: Text | None) \
+            -> list[tuple[str, Text]] | None:
+        """``@opts`` of one known hashtable that nothing changed: its entries
+        as named parameters. None when the content is not known."""
+        origin = self._origin(single) if single is not None else None
+        lists = self._ht_key_lists(state, origin) if origin is not None else [None]
+        if len(lists) != 1 or lists[0] is None:
+            return None
+        entries = []
+        for key in lists[0]:
+            value = Value(self._ht_read(state, origin, Text.literal(key)), self.ctx.limits, "value")  # type: ignore[arg-type]
+            entries.append((key, value.single if value.single is not None else
+                            Text.opaque(TextKind.ANY, f"a value of @{variable.name}")))
+        return entries
+
+    def _call_entries(self, text: Text, state: State) -> tuple[tuple[Text, Text], ...] | None:
+        """A hashtable argument's entries as they are now (``$h['k'] = v``
+        after ``$h = @{}`` included): every key any branch may have, with
+        each value it may hold. An entry under an unknown key has no key."""
+        origin = self._origin(text)
+        if origin is None:
+            return None
+        lists = self._ht_key_lists(state, origin)
+        prefix = _HT + origin + "\x00"
+        keys = {k.casefold(): k for keys_ in lists if keys_ is not None for k in keys_}
+        out: list[tuple[Text, Text]] = []
+        if None in lists:
+            # Keys not all known: every entry ever stored may be there.
+            for entry in self._ht_entries(state, origin):
+                folded = entry[len(prefix):]
+                if folded == _HT_ANY_KEY:
+                    var = state.var(entry)
+                    out += [(Text.opaque(TextKind.ANY, "a key of a hashtable"), value)
+                            for value in (var.value if var is not None else ())]
+                else:
+                    keys.setdefault(folded, folded)
+        out += [(Text.literal(key), value) for key in keys.values()
+                for value in self._ht_read(state, origin, Text.literal(key))]
+        return tuple(out)
+
+    def _origin(self, text: Text) -> str | None:
+        """The hashtable a value stands for."""
+        if len(text.segments) == 1 and isinstance(text.segments[0], Opaque) and \
+                text.segments[0].origin.startswith("hashtable #"):
+            return text.segments[0].origin
+        return None
+
+    # Hashtables ---------------------------------------------------------------------------
+    # A hashtable is an object: variables hold its origin ("hashtable #N"), and its
+    # content lives in hidden state variables, so branches join it and every variable
+    # that holds it sees a change. _HT + origin holds its keys as written ("\x01" and
+    # the keys joined by NUL; an unknown value when they are not all known);
+    # _HT + origin + NUL + key (case folded) holds a value.
+
+    def _ht_move(self, state: State, origin: str) -> State:
+        """A literal evaluated again (a function called twice) makes a new
+        object; the one it made before lives on where it is held. It moves
+        to ``origin|NAME``, after the first variable holding it, so that the
+        literal's own origin is free; the name does not depend on how often
+        the literal ran, so loops still reach a fixed point."""
+        table = _HT + origin
+        if state.var(table) is None:
+            return state
+        mine = lambda name: name == table or name.startswith(table + "\x00")      # noqa: E731
+        holders = sorted(name for name, var in state.vars.items() if not mine(name) and _holds(var, origin))
+        if not holders:
+            return state
+        moved = f"{origin}|{holders[0]}"
+        renamed = lambda text: Text.opaque(TextKind.NONEMPTY, moved) if self._origin(text) == origin else text  # noqa: E731
+        for name, var in list(state.vars.items()):
+            if mine(name):
+                state = state.assign(_HT + moved + name[len(table):], var.value, force=True)
+        for name in holders:
+            var = state.vars[name]
+            elements = None if var.elements is None else tuple(v.map(renamed, self.ctx.limits) for v in var.elements)
+            state = state.assign(name, var.value.map(renamed, self.ctx.limits), force=True, elements=elements)
+        self._hashtables[moved] = self._hashtables.get(origin, ())
+        self._entries[moved] = self._entries.get(origin, ())
+        self._moves.append((origin, moved))
+        return state
+
+    def _ht_key_lists(self, state: State, origin: str) -> list[tuple[str, ...] | None]:
+        """The keys in each alternative; None where they are not all known."""
+        var = state.var(_HT + origin)
+        if var is None:
+            return [None]
+        lists: list[tuple[str, ...] | None] = []
+        # A branch where the table did not exist joins in "$" + its hidden name: whoever holds the
+        # table is on a branch where it does (if ($c) { $h = @{...} }), so that one is left out.
+        missing = "$" + _HT + origin
+        texts = [t for t in var.value if not (len(t.segments) == 1 and isinstance(t.segments[0], Opaque)
+                                                and t.segments[0].origin == missing)] or list(var.value)
+        for text in texts:
+            known = text.known
+            if known is not None and known.startswith("\x01"):
+                lists.append(tuple(known[1:].split("\x00")) if len(known) > 1 else ())
+            else:
+                lists.append(None)
+        return lists or [None]
+
+    def _ht_set_lists(self, state: State, origin: str, lists: list[tuple[str, ...] | None]) -> State:
+        # One variable holds the keys: past value_bytes (Value widens it) or the variable limit
+        # (entries past it are dropped anyway) they are no longer all known.
+        lists = [None if keys is not None and (len(keys) > self.ctx.limits.variables or
+                                               sum(map(len, keys)) + len(keys) > self.ctx.limits.value_bytes)
+                 else keys for keys in lists]
+        texts = []
+        for keys in dict.fromkeys(lists):
+            texts.append(Text.literal("\x01" + "\x00".join(keys)) if keys is not None
+                         else Text.opaque(TextKind.ANY, "the keys of a hashtable"))
+        return state.assign(_HT + origin, Value(texts, self.ctx.limits, "value"))
+
+    def _ht_entries(self, state: State, origin: str) -> list[str]:
+        prefix = _HT + origin + "\x00"
+        return [key for key in state.vars if key.startswith(prefix)]
+
+    def _ht_clear(self, state: State, origin: str) -> State:
+        for key in self._ht_entries(state, origin):
+            state = state.assign(key, EMPTY_VALUE)
+        return self._ht_set_lists(state, origin, [()])
+
+    def _ht_write(self, state: State, origin: str, keys: list[Text], value: Value) -> State:
+        """$h[KEY] = VALUE. Several or unknown keys: any entry may get it."""
+        lists = self._ht_key_lists(state, origin)
+        if len(keys) == 1 and keys[0].known is not None:
+            key = keys[0].known
+            folded = key.casefold()
+            state = state.assign(_HT + origin + "\x00" + folded, value)
+            lists = [None if keys_ is None else keys_ if any(k.casefold() == folded for k in keys_) else (*keys_, key)
+                     for keys_ in lists]
+            return self._ht_set_lists(state, origin, lists)
+        for entry in self._ht_entries(state, origin):
+            old = state.var(entry)
+            state = state.assign(entry, old.value.join(value, self.ctx.limits) if old is not None else value)
+        for key in keys:
+            entry = _HT + origin + "\x00" + (key.known.casefold() if key.known is not None else _HT_ANY_KEY)
+            if state.var(entry) is None:
+                state = state.assign(entry, value)          # $h[$k] = v: kept under no key
+        return self._ht_set_lists(state, origin, [None])
+
+    def _ht_remove(self, state: State, origin: str, keys: list[Text]) -> State:
+        lists = self._ht_key_lists(state, origin)
+        if len(keys) == 1 and keys[0].known is not None:
+            folded = keys[0].known.casefold()
+            state = state.assign(_HT + origin + "\x00" + folded, EMPTY_VALUE)
+            return self._ht_set_lists(state, origin, [None if keys_ is None else
+                                                      tuple(k for k in keys_ if k.casefold() != folded)
+                                                      for keys_ in lists])
+        for entry in self._ht_entries(state, origin):
+            old = state.var(entry)
+            if old is not None:
+                state = state.assign(entry, old.value.join(EMPTY_VALUE, self.ctx.limits))
+        return self._ht_set_lists(state, origin, [None])
+
+    def _ht_open(self, state: State, origin: str) -> State:
+        """A method that is not followed may have changed any entry."""
+        unknown = Value.opaque(TextKind.ANY, "a value of a hashtable")
+        for entry in self._ht_entries(state, origin):
+            old = state.var(entry)
+            if old is not None:
+                state = state.assign(entry, old.value.join(unknown, self.ctx.limits))
+        return self._ht_set_lists(state, origin, [None])
+
+    def _ht_read(self, state: State, origin: str, key: Text) -> list[Text]:
+        """$h[KEY]: the value, $null for a key it does not have."""
+        unknown = Text.opaque(TextKind.ANY, "a value of a hashtable")
+        if key.known is None:
+            return [unknown]
+        folded = key.known.casefold()
+        var = state.vars.get(_HT + origin + "\x00" + folded)
+        if var is None and state.untracked is not None:
+            # Dropped past the variable limit: any value, with the tags dropped values had.
+            unknown = Text.opaque(TextKind.ANY, "a value of a hashtable", tags=state.untracked)
+        # A branch that never set the entry joins in "$" + its hidden name: any value.
+        lists = self._ht_key_lists(state, origin)
+        joined = [any(isinstance(s, Opaque) and s.origin.startswith("$" + _HT) for s in t.segments)
+                  for t in var.value] if var is not None else []
+        # With every alternative's keys known, that branch lacks the key: $null below says so.
+        values = [unknown for j in joined if j and None in lists][:1] + \
+            [t for t, j in zip(var.value, joined) if not j] if var is not None else [unknown]
+        out: list[Text] = []
+        for keys in lists:
+            if keys is None or any(k.casefold() == folded for k in keys):
+                out.extend(values)
+            else:
+                out.append(EMPTY)
+        return list(dict.fromkeys(out)) or [unknown]
+
+    def _ht_property(self, state: State, origin: str, name: str) -> list[Item] | None:
+        """.Keys, .Values, .Count: when the keys are known."""
+        lists = self._ht_key_lists(state, origin)
+        if len(lists) != 1 or lists[0] is None:
+            return None
+        keys = lists[0]
+        if name == "keys":
+            return [tuple(Text.literal(k) for k in keys)]
+        if name == "values":
+            values = []
+            for key in keys:
+                read = self._ht_read(state, origin, Text.literal(key))
+                values.append(read[0] if len(read) == 1 else Text.opaque(TextKind.ANY, "a value of a hashtable"))
+            return [tuple(values)]
+        return [Text.literal(str(len(keys)))]
+
+    def _member(self, expression: ast.Member, state: State, io: Io) -> tuple[list[Alt], State]:
+        """obj.name: a hashtable's entry (a key wins over .Keys, .Values and
+        .Count, as in PowerShell); .Path and .FullName of an item stand for
+        the item itself; any other member is unknown."""
+        objects, state = self.eval(expression.target, state, io)
+        if isinstance(expression.name, ast.StringLiteral):
+            names: list[Alt] = [(Text.literal(expression.name.value), NO_BINDINGS)]
+        else:
+            names, state = self.eval(expression.name, state, io)
+        out: list[Alt] = []
+        for item, bindings in objects:
+            origin = self._origin(item) if not isinstance(item, tuple) else None
+            for name_item, name_bindings in names:
+                name = stringify(name_item)
+                merged = merge(bindings, name_bindings) or bindings
+                lowered = (name.known or "").casefold()
+                if origin is not None:
+                    has_key = all(keys is not None and any(k.casefold() == lowered for k in keys)
+                                  for keys in self._ht_key_lists(state, origin))
+                    if lowered in ("keys", "values", "count") and not has_key:
+                        found = self._ht_property(state, origin, lowered)
+                        if found is not None:
+                            out.extend((t, merged) for t in found)
+                            continue
+                        out.append((Text.opaque(TextKind.ANY, f"the {lowered} of a hashtable"), merged))
+                        continue
+                    out.extend((t, merged) for t in self._ht_read(state, origin, name))
+                elif lowered in ("path", "fullname", "providerpath"):
+                    out.append((item, merged))
+                else:
+                    out.append((Text.opaque(TextKind.ANY, "value of member"), merged))
+        return out, state
+
+    def _locked(self, state: State, name: str, force: bool) -> bool:
+        """Whether a cmdlet may not change variable ``name``: Constant ones
+        never, ReadOnly ones (the policy's or -Option ReadOnly) only with
+        -Force."""
+        if self.policy.is_constant(name) or state.var(_CONSTANT + self.key(name)) is not None:
+            return True
+        var = state.var(self.key(name))
+        return not force and (self.policy.is_readonly(name) or (var is not None and var.readonly is True))
+
+    def _set_variable(self, state: State, name: str, value: Value, readonly: bool | None, constant: bool) -> State:
+        """A cmdlet sets variable ``name``; -Option ReadOnly or Constant locks it
+        (None: an option that is not known may)."""
+        key = self.key(name)
+        state = state.assign(key, value, force=True, readonly=True if readonly or constant else None)
+        if readonly is None:
+            state = state.maybe_readonly(key)
+        return state.assign(_CONSTANT + key, EMPTY_VALUE) if constant else state
 
     def _rejected(self, state: State, name: str, value: Value, io: Io, span: Span | None) -> Outcome:
         """PowerShell reports the error and goes on: the variable keeps its value."""
@@ -218,7 +585,7 @@ class PwshInterpreter:
         """A statement's value, and its elements when it is one array: a comma
         list, @(...), or a variable that holds one. The expression is
         evaluated once."""
-        expression = _single_expression(statement)
+        expression = self._single(statement)
         if expression is None:
             value, state = self.capture(statement, state, io)
             return value, state, None
@@ -254,7 +621,8 @@ class PwshInterpreter:
         return true_state, false_state
 
     def _truths_of_statement(self, statement, state: State, io: Io) -> tuple[list[tuple[bool | None, Bindings]], State]:
-        expression = _single_expression(statement)
+        self.ctx.coverage.visit(statement)
+        expression = self._single(statement)
         if expression is not None:
             return self._truths(expression, state, io)
         command = _single_command(statement)
@@ -264,6 +632,7 @@ class PwshInterpreter:
         return [(_value_truth(output), NO_BINDINGS)], state
 
     def _truths(self, expression, state: State, io: Io) -> tuple[list[tuple[bool | None, Bindings]], State]:
+        self._names(expression)
         limit = self.ctx.limits.invocations
         if isinstance(expression, ast.Paren):
             return self._truths_of_statement(expression.body, state, io)
@@ -309,11 +678,14 @@ class PwshInterpreter:
                     if method == "isnullorwhitespace" and empty is False:
                         empty = None if stringify(item).known is None else not stringify(item).known.strip()
                     out.append((empty, bindings))
-                return out, state
+                return out or [(True, NO_BINDINGS)], state         # no value: $null is empty
         alts, state = self.eval(expression, state, io)
-        return [(_item_truth(item), bindings) for item, bindings in alts], state
+        # No value at all (a void method's call) is $null: false.
+        return [(_item_truth(item), bindings) for item, bindings in alts] or [(False, NO_BINDINGS)], state
 
     def _test_path(self, command: ast.Command, state: State, io: Io) -> tuple[list[tuple[bool | None, Bindings]], State]:
+        self.ctx.coverage.visit(command)
+        self.ctx.coverage.visit(command.name)
         combos, state = self._elements(command, state, io)
         out: list[tuple[bool | None, Bindings]] = []
         for elements, bindings in combos:
@@ -335,16 +707,21 @@ class PwshInterpreter:
     def _if(self, node: ast.If, state: State, io: Io) -> Outcome:
         outcomes = []
         current: State | None = state
-        for test, body in node.clauses:
+        for position, (test, body) in enumerate(node.clauses):
             if current is None:
+                self.ctx.coverage.skip([part for clause in node.clauses[position:] for part in clause])
                 break
             yes, no = self.condition(test, current, io)
             if yes is not None:
                 outcomes.append(self.run(body, yes, io))
+            else:
+                self.ctx.coverage.skip([body])
             current = no
         if current is not None:
             outcomes.append(self.run(node.otherwise, current, io) if node.otherwise is not None
                             else Outcome.of(current, Status.SUCCESS))
+        else:
+            self.ctx.coverage.skip([node.otherwise])
         return self._restore(join_outcomes(outcomes, self.ctx.limits), state)
 
     def _restore(self, outcome: Outcome, entry: State) -> Outcome:
@@ -356,9 +733,10 @@ class PwshInterpreter:
 
     # Loops --------------------------------------------------------------------------------
     def _foreach(self, node: ast.Foreach, state: State, io: Io) -> Outcome:
-        alts, state = self.eval(_single_expression(node.items) or ast.StringLiteral("", node.span), state, io) \
-            if _single_expression(node.items) is not None else self._output_alts(node.items, state, io)
+        alts, state = self.eval(self._single(node.items) or ast.StringLiteral("", node.span), state, io) \
+            if self._single(node.items) is not None else self._output_alts(node.items, state, io)
         key = self.key(node.variable.name)
+        self.ctx.coverage.visit(node.variable)       # assigned each item, not read
         outcomes = []
         for item, bindings in alts:
             branch = narrow(state.possible() if len(alts) > 1 else state, bindings)
@@ -432,17 +810,38 @@ class PwshInterpreter:
                 return None, stop, jumps
             return body(go, jumps), stop, jumps
 
-        return self._restore(fixpoint(self.ctx, state, iteration), state)
+        outcome = self._restore(fixpoint(self.ctx, state, iteration), state)
+        iterator = node.iterator if isinstance(node, ast.For) else None
+        if not self.ctx.coverage.visited(node.body):
+            self.ctx.coverage.skip([node.body, iterator])           # the condition never held
+        elif iterator is not None and not self.ctx.coverage.visited(iterator):
+            self.ctx.coverage.skip([iterator])                      # every pass of the body leaves the loop
+        if isinstance(node, ast.DoLoop) and node.condition is not None and \
+                not self.ctx.coverage.visited(node.condition):
+            self.ctx.coverage.skip([node.condition])                # do { break } while: never tested
+        return outcome
 
     def _switch(self, node: ast.Switch, state: State, io: Io) -> Outcome:
         """Each value of the subject is tested against every clause in order;
         every matching clause runs, ``default`` when none matched. ``break``
         leaves the switch, ``continue`` goes to the next value."""
         limits = self.ctx.limits
-        if node.subject is None:
-            alts: list[Alt] = [(Text.opaque(TextKind.ANY, "switch input"), NO_BINDINGS)]
+        if node.subject is None and node.file is not None:
+            # switch -File path: each line of the file is a value.
+            paths, state = self.eval(node.file, state, io)
+            tags: set = set()
+            for item, _ in paths:
+                target = self.file_target(stringify(item), True, state)
+                if target is not None:
+                    state = self.ctx.emit(state, Effect(Action.READ, target), command="switch", span=node.span,
+                                          possible=len(paths) > 1)
+                    if isinstance(getattr(target, "path", None), FsPath):
+                        tags |= self.ctx.file_tags(target.path, state)      # type: ignore[union-attr]
+            alts: list[Alt] = [(Text.opaque(TextKind.ANY, "line of a file", tags=frozenset(tags)), NO_BINDINGS)]
+        elif node.subject is None:
+            alts = [(Text.opaque(TextKind.ANY, "switch input"), NO_BINDINGS)]
         else:
-            expression = _single_expression(node.subject)
+            expression = self._single(node.subject)
             if expression is not None:
                 alts, state = self.eval(expression, state, io)
             else:
@@ -453,6 +852,13 @@ class PwshInterpreter:
             values = items(item) if isinstance(item, tuple) else [item]
             outcomes.append(self._switch_values(node, values, branch, io))
         outcome = join_outcomes(outcomes, limits) if outcomes else Outcome.of(state, Status.SUCCESS)
+        for clause in node.clauses:
+            # Clauses no value reached or matched, as the analysis found: they do not run.
+            self.ctx.coverage.visit(clause)
+            if not self.ctx.coverage.visited(clause.body):
+                self.ctx.coverage.skip([clause.body])
+            if clause.pattern is not None and not self.ctx.coverage.visited(clause.pattern):
+                self.ctx.coverage.skip([clause.pattern])
         return self._restore(outcome, state)
 
     def _switch_values(self, node: ast.Switch, values: list[Text], state: State, io: Io) -> Outcome:
@@ -466,7 +872,10 @@ class PwshInterpreter:
             current = current.assign("_", Value.of(value)).assign("psitem", Value.of(value))
             unmatched: State | None = current
             matched: State | None = None
+            skipped: list[State] = []       # continue: the next value, past the clauses left
             for clause in node.clauses:
+                if unmatched is None and matched is None:
+                    break           # break/continue/return in an earlier clause: no later clause runs
                 if clause.pattern is None:
                     continue
                 truth = self._switch_match(node, value, clause.pattern, current, io)
@@ -475,7 +884,7 @@ class PwshInterpreter:
                 inputs = [s for s in (unmatched, matched) if s is not None]
                 entry = join_states_all([s.possible() if truth is None else s for s in inputs], limits)
                 assert entry is not None
-                outcome = self.run(clause.body, entry, io)
+                outcome = self._skip_continues(self.run(clause.body, entry, io), skipped)
                 following = loop_continue(self.ctx, outcome, jumps, exits, entry=entry)
                 if truth is None:
                     matched = join_states(matched, following, limits)
@@ -483,16 +892,31 @@ class PwshInterpreter:
                     unmatched, matched = None, following
             default = next((c for c in node.clauses if c.pattern is None), None)
             if default is not None and unmatched is not None:
-                outcome = self.run(default.body, unmatched, io)
+                outcome = self._skip_continues(self.run(default.body, unmatched, io), skipped)
                 unmatched = loop_continue(self.ctx, outcome, jumps, exits, entry=unmatched)
-            current = join_states(unmatched, matched, limits)
+            current = join_states_all([s for s in (unmatched, matched, *skipped) if s is not None], limits)
         if current is not None:
             exits.append(current)
         after = join_states_all(exits, limits)
         return Outcome(after, None, tuple(jumps)) if after is not None else Outcome.unreachable(tuple(jumps))
 
+    @staticmethod
+    def _skip_continues(outcome: Outcome, skipped: list[State]) -> Outcome:
+        """A ``continue`` in a switch clause moves to the next value: its state
+        goes to ``skipped``, not to the clauses that follow."""
+        kept = []
+        for jump in outcome.jumps:
+            if jump.kind is JumpKind.CONTINUE and jump.levels == 1:
+                skipped.append(jump.state)
+            else:
+                kept.append(jump)
+        return replace(outcome, jumps=tuple(kept)) if len(kept) != len(outcome.jumps) else outcome
+
     def _switch_match(self, node: ast.Switch, value: Text, pattern, state: State, io: Io) -> bool | None:
         if isinstance(pattern, ast.ScriptBlock):
+            # { condition }: run for each value; whether it holds is not decided here.
+            self.ctx.coverage.visit(pattern)
+            self._run_script(pattern, state.possible(), io)
             return None
         alts, _ = self.eval(pattern, state, io)
         if len(alts) != 1:
@@ -520,22 +944,50 @@ class PwshInterpreter:
             caught = join_states_all([j.state for j in thrown], self.ctx.limits)
             assert caught is not None
             for catch in node.catches:
+                self.ctx.coverage.visit(catch)
+                for type_name in catch.types:
+                    self.ctx.coverage.visit(type_name)
                 outcomes.append(self.run(catch.body, caught.possible() if len(node.catches) > 1 else caught, io))
         elif thrown:
             outcomes.append(Outcome.unreachable(tuple(thrown)))
+        if not thrown:
+            self.ctx.coverage.skip(node.catches)        # nothing in the body throws, as the analysis found
         outcome = join_outcomes(outcomes, self.ctx.limits)
         if node.finally_ is not None:
-            after = outcome.after(state, self.ctx.limits)
-            if after is not None:
-                final = self.run(node.finally_, after, io)
-                outcome = Outcome(final.ok, final.fail, (*outcome.jumps, *final.jumps))
+            outcome = self._finally(node.finally_, outcome, state, io)
         return outcome
+
+    def _finally(self, block: ast.Block, outcome: Outcome, state: State, io: Io) -> Outcome:
+        """``finally`` runs however the try ends: after it finishes, the try
+        goes on as it ended (normally, or with its throw, return or break),
+        unless the finally block itself jumps."""
+        limits = self.ctx.limits
+        parts = []
+        after = outcome.after(state, limits)
+        if after is not None:
+            final = self.run(block, after, io)
+            parts.append(Outcome(final.ok, final.fail, final.jumps))
+        jumped = join_states_all([j.state for j in outcome.jumps], limits) if outcome.jumps else None
+        if jumped is not None:
+            final = self.run(block, jumped, io)
+            resumed = final.after(jumped, limits)
+            again = tuple(replace(j, state=resumed) for j in outcome.jumps) if resumed is not None else ()
+            parts.append(Outcome.unreachable((*again, *final.jumps)))
+        return join_outcomes(parts, limits) if parts else outcome
 
     # Pipelines and commands ---------------------------------------------------------------
     def _pipeline(self, node: ast.Pipeline, state: State, io: Io) -> Outcome:
+        outer = self._piped_items
+        try:
+            return self._pipeline_elements(node, state, io)
+        finally:
+            self._piped_items = outer
+
+    def _pipeline_elements(self, node: ast.Pipeline, state: State, io: Io) -> Outcome:
         piped: Value | None = None
         jumps: list[Jump] = []
         current = state
+        self._piped_items = False
         with self.ctx.pipeline() as next_command:
             for index, element in enumerate(node.elements):
                 last = index == len(node.elements) - 1
@@ -546,7 +998,9 @@ class PwshInterpreter:
                     outcome = self._element(element, current, io, piped)
                     return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
                 buffer = self.ctx.new_id()
+                self._items = False
                 outcome = self._element(element, current, io.with_fd(1, BufferSink(buffer)), piped)
+                self._piped_items = self._items and isinstance(element, ast.Command)
                 jumps.extend(outcome.jumps)
                 ends = [s for s in (outcome.ok, outcome.fail) if s is not None]
                 if not ends:
@@ -558,6 +1012,7 @@ class PwshInterpreter:
         raise AssertionError("empty pipeline")
 
     def _element(self, element, state: State, io: Io, piped: Value | None) -> Outcome:
+        self.ctx.coverage.visit(element)
         io, state, written = self._redirects(element.redirects, state, io, element.span)
         if isinstance(element, ast.CommandExpression):
             alts, state = self.eval(element.expression, state, io)
@@ -579,6 +1034,7 @@ class PwshInterpreter:
             content = join_values([s.buffers.get(buffer, EMPTY_VALUE) for s in ends], self.ctx.limits) \
                 if ends else EMPTY_VALUE
             effect = self.ctx.redirected(Effect(action, target, content, span=span), ends[0] if ends else None)
+            self.ctx.spend_effect(effect)
             self.ctx.effects.append(effect)
             outcome = outcome.map(lambda s, b=buffer, t=target, a=action: apply_effect(
                 self.ctx, s.without_buffer(b), Effect(a, t, s.buffers.get(b, EMPTY_VALUE))))
@@ -589,7 +1045,10 @@ class PwshInterpreter:
         # directly (2>$null, *>$null) or merged into a dropped output (>$null 2>&1).
         dropped: dict[str, bool] = {}
         merged = False
+        # Each file redirection records an effect: past the budget, none is resolved.
+        self.ctx.spend_effect(pending=sum(r.target is not None for r in redirects))
         for redirect in redirects:
+            self.ctx.coverage.visit(redirect)
             if redirect.target is None:
                 merged = merged or (redirect.stream is ast.RedirectStream.ERROR and redirect.merge is not None)
                 continue
@@ -607,6 +1066,7 @@ class PwshInterpreter:
             if redirect.target is None:
                 continue
             if isinstance(redirect.target, ast.Variable) and redirect.target.name.casefold() == "null":
+                self.ctx.coverage.visit(redirect.target)
                 sink = NullSink()
             else:
                 alts, state = self.eval(redirect.target, state, io)
@@ -615,6 +1075,7 @@ class PwshInterpreter:
                 for item, _ in alts:
                     target = self.file_target(stringify(item), True, state)
                     if target is not None:
+                        self.ctx.spend_effect(pending=len(written))
                         state = self.ctx.emit(state, Effect(action, target), span=redirect.span,
                                               possible=len(alts) > 1)
                         if len(alts) == 1 and isinstance(target, FileTarget):
@@ -633,6 +1094,7 @@ class PwshInterpreter:
         combination of variable values."""
         options: list[list[tuple[tuple, Bindings]]] = []
         for element in command.elements:
+            self.ctx.coverage.visit(element)
             if isinstance(element, ast.CommandParameter):
                 if element.value is None:
                     options.append([(("param", element.name, None, element.text), NO_BINDINGS)])
@@ -644,14 +1106,20 @@ class PwshInterpreter:
             elif isinstance(element, ast.EndOfParameters):
                 options.append([(("end",), NO_BINDINGS)])
             elif isinstance(element, ast.Variable) and element.splat:
-                options.append([(("splat", element.name), NO_BINDINGS)])
+                options.append(self._splat_alternatives(element, state))
             else:
                 alts, state = self.eval(element, state, io)
                 options.append([(("arg", item), b) for item, b in alts])
         combos = product(options, self.ctx.limits.invocations)
-        if combos is None:
+        if combos is not None:
+            combos = [([e for element in elements for e in (element[1] if element[0] == "group" else (element,))],
+                       bindings) for elements, bindings in combos]
+        else:
             widened = []
             for alts in options:
+                if alts[0][0][0] == "group":
+                    widened.extend(alts[0][0][1] if len(alts) == 1 else [("splat", "a splatted variable")])
+                    continue
                 if len(alts) == 1:
                     widened.append(alts[0][0])
                     continue
@@ -670,8 +1138,12 @@ class PwshInterpreter:
             return join_outcomes(outcomes, self.ctx.limits)
         child = command.invocation is ast.Invocation.CALL
         if isinstance(command.name, ast.ScriptBlock):
-            outcome = self._script_block(command.name, state, io, piped)
-            return self._child_scope(outcome, state, command.name) if child else outcome
+            self.ctx.coverage.visit(command.name)
+            combos, state = self._elements(command, state, io)
+            return join_outcomes([self._call_block(command.name, elements,
+                                                   narrow(state.possible() if len(combos) > 1 else state, bindings),
+                                                   io, piped, command.span, child)
+                                  for elements, bindings in combos], self.ctx.limits)
         names, state = self.eval(command.name, state, io)
         combos, state = self._elements(command, state, io)
         if any(_silences_errors(elements) for elements, _ in combos):
@@ -693,28 +1165,52 @@ class PwshInterpreter:
             branch = narrow(state.possible() if len(runs) > 1 else state, bindings)
             block = self._script_of(name_text)
             if block is not None:
-                outcome = self._script_block(block, branch, io, piped)
-                outcomes.append(self._child_scope(outcome, branch, block) if child else outcome)
+                outcomes.append(self._call_block(block, elements, branch, io, piped, command.span, child))
                 continue
             outcomes.append(self._invoke(name_text, elements, branch, io, piped, command.span,
                                          dynamic=dynamic, site_certain=site_certain,
                                          dot=command.invocation is ast.Invocation.DOT))
         return join_outcomes(outcomes, self.ctx.limits)
 
-    def _child_scope(self, outcome: Outcome, caller: State, body) -> Outcome:
+    def _child_scope(self, outcome: Outcome, caller: State, body, since: int) -> Outcome:
         """Variables a child scope assigns do not come back to the caller,
-        unless assigned as $global:, $script: or $env:."""
+        unless assigned as $global:, $script: or $env:. A hashtable the
+        child moved (_ht_move, from ``since`` in the log) is moved in the
+        caller's variables too."""
         kept = _scoped_names(body)
+        moves = self._moves[since:]
+
+        def renamed(text: Text) -> Text:
+            for origin, moved in moves:
+                if self._origin(text) == origin:
+                    text = Text.opaque(TextKind.NONEMPTY, moved)
+            return text
 
         def restore(s: State) -> State:
             restored = {k: v for k, v in caller.vars.items()}
+            for key, var in list(restored.items()) if moves else ():
+                if any(_holds(var, origin) for origin, _ in moves):
+                    restored[key] = replace(var, value=var.value.map(renamed, self.ctx.limits),
+                                            elements=None if var.elements is None else
+                                            tuple(v.map(renamed, self.ctx.limits) for v in var.elements))
             for key, var in s.vars.items():
-                if key.startswith("env:") or key in kept:
+                if key.startswith(("env:", _HT)) or key in kept:
+                    # A hashtable is an object: what the function changed in it stays.
                     restored[key] = var
             for key in list(restored):
                 if key.startswith("env:") and key not in s.vars:
                     del restored[key]
-            return replace(s, vars=restored, functions=caller.functions)
+            aliases = caller.aliases
+            if s.aliases != caller.aliases:
+                # An alias set in the child scope is gone; one set with -Scope Global stays.
+                defined = dict(caller.aliases.defined)
+                for key in self._global_aliases:
+                    if key in s.aliases.defined:
+                        defined[key] = s.aliases.defined[key]
+                    else:
+                        defined.pop(key, None)
+                aliases = replace(caller.aliases, defined=defined)
+            return replace(s, vars=restored, functions=caller.functions, aliases=aliases)
         return outcome.map(restore)
 
     def _script_of(self, text: Text) -> ast.ScriptBlock | None:
@@ -748,6 +1244,9 @@ class PwshInterpreter:
                                      candidates=name_text.candidates(), site_certain=site_certain)
             state = self.ctx.write_output(state, io.stdout, opaque_output(name_text.describe()), command=None, span=span)
             return Outcome.of(state, Status.UNKNOWN)
+        alias = state.aliases.defined.get(self.key(name)) if state.aliases.defined else None
+        if alias is not None and self.key(name) not in self._resolving:
+            return self._alias(name, alias, elements, state, io, piped, span, site_certain=site_certain, dot=dot)
         function = state.functions.get(self.key(name))
         title = special(name)
         if dynamic is not None and ((function is not None and isinstance(function, ast.ScriptBlock))
@@ -761,11 +1260,67 @@ class PwshInterpreter:
         if title is not None:
             return self._special(title, elements, state, io, piped, span)
         cmdlet = lookup(name, windows=self.windows)
+        if cmdlet is not None and self.key(cmdlet.name) != self.key(name):
+            # A built-in alias (dir): its command's name is looked up again, a function first.
+            target = state.functions.get(self.key(cmdlet.name))
+            if target is not None and isinstance(target, ast.ScriptBlock):
+                return self._call_function(cmdlet.name, target, elements, state, io, piped, span)
         if cmdlet is not None and cmdlet.run is not None:
             return self._cmdlet(cmdlet, name, elements, state, io, piped, span, dynamic=dynamic,
                                 site_certain=site_certain)
         return self._native(name, elements, state, io, span, dynamic=dynamic, site_certain=site_certain, dot=dot,
                             piped=piped)
+
+    def _alias(self, name: str, alias: tuple[Value, bool], elements: list, state: State, io: Io,
+               piped: Value | None, span: Span, *, site_certain: bool, dot: bool) -> Outcome:
+        """A command whose name is an alias: the command it names runs (a
+        function, cmdlet, program or another alias); one that may not exist
+        also runs the name itself."""
+        value, certain = alias
+        branch = state.possible() if not certain or len(value) > 1 else state
+        saved, self._resolving = self._resolving, self._resolving | {self.key(name)}
+        try:
+            outcomes = [self._invoke(text, elements, branch, io, piped, span, site_certain=site_certain, dot=dot)
+                        for text in value]
+            if not certain:
+                outcomes.append(self._invoke(Text.literal(name), elements, branch, io, piped, span,
+                                             site_certain=site_certain, dot=dot))
+        finally:
+            self._resolving = saved
+        return join_outcomes(outcomes, self.ctx.limits)
+
+    def _alias_cmdlet(self, title: str, elements: list, state: State, io: Io, span: Span) -> Outcome:
+        """Set-Alias, New-Alias and Remove-Alias."""
+        try:
+            bound, state = self._bind_known(ALIAS_CMDLETS[title], elements, state, title, span)
+        except UnknownParameter as error:
+            return Outcome.of(self._unmodeled_parameter(state, title, error, span), Status.UNKNOWN)
+        except BindingError as error:
+            state = self.ctx.write_output(state, io.stderr, Value.literal(f"{title}: {error}\n"),
+                                          command=title, span=span, stream=Stream.STDERR)
+            return Outcome.of(state, Status.FAILURE)
+        defined = dict(state.aliases.defined)
+        name_text = bound.text("Name")
+        name = name_text.known if name_text is not None else None
+        if name is None:
+            # Any command may now be an alias: the ones known so far may not be.
+            state = self.ctx.unknown(state, UnknownReason.UNSUPPORTED_ARGUMENTS, f"{title}: unknown name", span)
+            defined = {k: (v, False) for k, v in defined.items()}
+            return Outcome.of(replace(state, aliases=replace(state.aliases, defined=defined)), Status.UNKNOWN)
+        key = self.key(name)
+        if title == "Remove-Alias":
+            if key not in defined:
+                return Outcome.of(state, Status.FAILURE)
+            del defined[key]
+        else:
+            value = bound.text("Value")
+            if value is None:
+                return Outcome.of(state, Status.FAILURE)
+            defined[key] = (Value.of(value), True)
+        scope = bound.text("Scope")
+        if scope is not None and (scope.known or "").casefold() in {"global", "script", "0"}:
+            self._global_aliases.add(key)
+        return Outcome.of(replace(state, aliases=replace(state.aliases, defined=defined)), Status.SUCCESS)
 
     def _bind_known(self, spec, elements: list, state: State, command: str, span: Span | None):  # type: ignore[no-untyped-def]
         """Bind ``elements`` as if parameters the model does not know were
@@ -867,6 +1422,7 @@ class PwshInterpreter:
             result = Result(output=Value.literal(f"What if: {cmdlet.name}\n"))
         else:
             result = cmdlet.run(call)
+        self._items = result.items
         inputs = [piped] if piped is not None else []
         for value in bound.values.values():
             inputs.extend(Value.of(t) for t in (value if isinstance(value, tuple) else (value,)) if isinstance(t, Text))
@@ -878,6 +1434,12 @@ class PwshInterpreter:
         state = self.ctx.write_output(state, io.stdout, result.output, command=cmdlet.name, span=span)
         state = self.ctx.write_output(state, io.stderr, result.errors, command=cmdlet.name, span=span,
                                       stream=Stream.STDERR)
+        for name, value in result.variables:
+            if name.known is None:
+                state = self.ctx.unknown(state, UnknownReason.UNSUPPORTED_ARGUMENTS,
+                                         f"{cmdlet.name}: a variable with an unknown name", span)
+            elif not (self.policy.is_readonly(name.known) or self.policy.is_constant(name.known)):
+                state = state.assign(self.key(name.known.removeprefix("$")), value.tagged(tags))
         if result.cwd is not None:
             stack = state.dirstack
             if cmdlet.name == "Push-Location":
@@ -914,8 +1476,7 @@ class PwshInterpreter:
                     lambda target: self._stat(target, state),
                     lambda text, literal: self.path_text(text, literal, state),
                     lambda text: self.ctx.search(text, state), tools=_PathTools(self.ctx, state),
-                    hashtable=lambda text: self._entries.get(text.segments[0].origin) if len(text.segments) == 1
-                    and isinstance(text.segments[0], Opaque) else None,
+                    hashtable=lambda text: self._call_entries(text, state), piped_items=self._piped_items,
                     read=lambda target: self._read(target, state))
 
     def _read(self, target: Target, state: State) -> Value | None:
@@ -956,9 +1517,14 @@ class PwshInterpreter:
                 return Outcome.of(self.ctx.unknown(state, UnknownReason.UNSUPPORTED_ARGUMENTS,
                                                    "Set-Variable: unknown name", span), Status.UNKNOWN)
             # -Force overrides ReadOnly, never Constant.
-            if self.policy.is_constant(name) or (self.policy.is_readonly(name) and bound.switch("Force") is not True):
+            if self._locked(state, name, bound.switch("Force") is True):
                 return self._rejected(state, name, value, io, span)
-            return Outcome.of(state.assign(self.key(name), value), Status.SUCCESS)
+            readonly, constant = _variable_options(bound)
+            if constant:
+                return self._rejected(state, name, value, io, span)     # Constant only when it is created
+            return Outcome.of(self._set_variable(state, name, value, readonly, False), Status.SUCCESS)
+        if title in ALIAS_CMDLETS:
+            return self._alias_cmdlet(title, elements, state, io, span)
         if title in VARIABLE_CMDLETS or title in SCRIPT_RUNNERS:
             spec = VARIABLE_CMDLETS.get(title) or SCRIPT_RUNNERS[title]
             try:
@@ -989,11 +1555,23 @@ class PwshInterpreter:
             if not bound.has("Begin") and not bound.has("End") and len(process) >= 2:
                 begin, process, end = process[:1], process[1:] if len(process) == 2 else process[1:-1], \
                     [] if len(process) == 2 else process[-1:]
-            if bound.has("Parallel") or bound.has("MemberName"):
-                process += self._scripts_in(bound.values.get("Parallel"))
             item = bound.values.get("InputObject")     # one object, an array included
-            return self._foreach_object([b for b in begin if b], [b for b in process if b],
-                                        [b for b in end if b], state, io, None if item is not None else piped, item)
+            written = bound.list("Process") + bound.list("RemainingScripts")
+            if bound.has("MemberName"):
+                return self._foreach_member(bound.list("MemberName")[:1], bound.list("ArgumentList"), state, io,
+                                            None if item is not None else piped, item, span)
+            if written and not bound.has("Begin") and not bound.has("End") and self._script_of(written[0]) is None \
+                    and not isinstance(written[0], tuple) and stringify(written[0]).known:
+                # % FullName, % MoveTo dest: a word, not a script block, is -MemberName (then -ArgumentList).
+                return self._foreach_member(written[:1], written[1:] + bound.list("ArgumentList"), state, io,
+                                            None if item is not None else piped, item, span)
+            if bound.has("Parallel"):
+                process += self._scripts_in(bound.values.get("Parallel"))
+            items_in = self._piped_items
+            outcome = self._foreach_object([b for b in begin if b], [b for b in process if b],
+                                           [b for b in end if b], state, io, None if item is not None else piped, item)
+            self._items = items_in                    # % { $_ }: the objects may go on as they came
+            return outcome
         if title == "Invoke-Expression":
             # The code is the argument, or the pipeline input (Get-Content x.ps1 | iex).
             source = stringify(positional[0]) if positional else (piped.single if piped is not None else None)
@@ -1006,6 +1584,7 @@ class PwshInterpreter:
             from ..shell.runtime import Diagnostic
             with self.ctx.anchored(span):
                 parsed = self.parser.parse(text)
+                register(self.ctx, pwsh_tree(parsed, self.ctx.anchor if self.ctx.anchor is not None else span))
                 for error in parsed.errors:
                     if not any(d.description == error.description and d.span == self.ctx.anchor
                                for d in self.ctx.diagnostics):
@@ -1037,17 +1616,18 @@ class PwshInterpreter:
             return Outcome.of(state, Status.UNKNOWN)
         for name in names:
             assert name is not None
-            if self.policy.is_constant(name) or (self.policy.is_readonly(name) and bound.switch("Force") is not True):
+            if self._locked(state, name, bound.switch("Force") is True):
                 value = Value.of(bound.text("Value") or EMPTY) if title == "New-Variable" else EMPTY_VALUE
                 return self._rejected(state, name, value, io, span)
             if title == "Remove-Variable":
-                state = state.unset(self.key(name))
+                state = state.unset(self.key(name)).unset(_CONSTANT + self.key(name))
             elif title == "Clear-Variable":
-                state = state.assign(self.key(name), EMPTY_VALUE)
+                state = state.assign(self.key(name), EMPTY_VALUE, force=True)
             else:
                 value = Value.of(bound.text("Value") or EMPTY) if bound.has("Value") else \
                     (piped if piped is not None else EMPTY_VALUE)
-                state = state.assign(self.key(name), value)
+                readonly, constant = _variable_options(bound)
+                state = self._set_variable(state, name, value, readonly, constant)
         return Outcome.of(state, Status.SUCCESS)
 
     def _script_runner(self, title: str, bound: Bound, state: State, io: Io, span: Span) -> Outcome:
@@ -1098,6 +1678,39 @@ class PwshInterpreter:
                                           command=title, span=span)
         return Outcome.of(after, Status.UNKNOWN if title == "Start-Job" else after.status)
 
+    def _foreach_member(self, members: list, arguments: list, state: State, io: Io, piped: Value | None, item,
+                        span: Span) -> Outcome:
+        """``ForEach-Object -MemberName NAME`` (``% FullName``): each input
+        object's property, or a call of its method. A path property is the
+        item itself; ``Delete`` deletes it; a property that only describes
+        it is some value; any other member may be a method doing anything."""
+        names = [stringify(t) for t in members]
+        inputs = list(item) if isinstance(item, tuple) else [item] if item is not None else \
+            list(piped) if piped is not None else []
+        inputs = [stringify(t) for t in inputs if not isinstance(t, tuple)]
+        title = "ForEach-Object"
+        for name in names:
+            member = (name.known or "").casefold()
+            if member in ("fullname", "pspath", "path", "providerpath"):
+                if inputs:
+                    state = self.ctx.write_output(state, io.stdout, Value(inputs, self.ctx.limits, "output"),
+                                                  command=title, span=span)
+            elif member == "delete":
+                recursive = None if arguments else False   # DirectoryInfo.Delete($true) deletes what is inside
+                for text in inputs:
+                    target = self.file_target(text, True, state)
+                    if target is not None:
+                        state = self.ctx.emit(state, Effect(Action.DELETE, target, recursive=recursive),
+                                              command=title, span=span)
+            elif member in _DESCRIBING_MEMBERS:
+                state = self.ctx.write_output(state, io.stdout, Value.opaque(TextKind.ANY, f"the {member} of an object"),
+                                              command=title, span=span)
+            else:
+                state = self.ctx.unknown(state, UnknownReason.UNMODELED_API,
+                                         f"the member {name.describe()} of each input object", span, command=title)
+                return Outcome.of(state, Status.UNKNOWN)
+        return Outcome.of(state, Status.SUCCESS)
+
     def _foreach_object(self, begin, process, end, state: State, io: Io, piped: Value | None,
                         item: Item | None = None) -> Outcome:
         """Begin blocks, the process blocks once per input object, end blocks;
@@ -1140,9 +1753,27 @@ class PwshInterpreter:
         if item is not None and not isinstance(item, tuple):
             current = Value.of(item)
 
+        sink = io.stdout
+        own = self.ctx.new_id() if isinstance(sink, BufferSink) and piped is not None else None
+        limits = self.ctx.limits
+
+        def objects(s: State) -> State:
+            # A pass's output objects join those of the other passes as alternatives: the
+            # next command gets some of them, each one whole (not their text run together).
+            out = s.buffers.get(own)                  # type: ignore[arg-type]
+            s = s.without_buffer(own)                 # type: ignore[arg-type]
+            if out is None:
+                return s
+            old = s.buffers.get(sink.buffer)          # type: ignore[union-attr]
+            joined = out if old is None else join_values([old, out], limits)
+            return replace(s, buffers={**s.buffers, sink.buffer: joined})   # type: ignore[union-attr]
+
         def once(s: State, jumps: list[Jump]) -> State | None:
             entry = s.assign("_", current, elements=elements).assign("psitem", current, elements=elements)
-            return loop_continue(self.ctx, self._sequence_scripts(scripts, entry, io), jumps, entry=entry)
+            if own is None:
+                return loop_continue(self.ctx, self._sequence_scripts(scripts, entry, io), jumps, entry=entry)
+            ran = self._sequence_scripts(scripts, entry, io.with_fd(1, BufferSink(own))).map(objects)
+            return loop_continue(self.ctx, ran, jumps, entry=entry)
 
         if piped is None:
             jumps: list[Jump] = []
@@ -1172,6 +1803,16 @@ class PwshInterpreter:
         ok = join_states_all([s for s in (outcome.ok, *returned) if s is not None], self.ctx.limits)
         return Outcome(ok, outcome.fail, jumps)
 
+    def _call_block(self, block: ast.ScriptBlock, elements: list, state: State, io: Io, piped: Value | None,
+                    span: Span, child: bool) -> Outcome:
+        """``& { param($p) ... } arg``, ``& $sb arg``: the arguments bind to
+        its parameters, as a function's do; ``. $sb arg`` runs it in this
+        scope."""
+        if child:
+            return self._call_function(f"script block #{id(block)}", block, elements, state, io, piped, span)
+        state = self._bind(block.parameters or _param_block(block), elements, state, io)
+        return self._script_block(block, state, io, piped)
+
     def _script_block(self, block: ast.ScriptBlock, state: State, io: Io, piped: Value | None) -> Outcome:
         if piped is not None:
             state = state.assign("_", piped).assign("psitem", piped)
@@ -1192,16 +1833,17 @@ class PwshInterpreter:
             state = self.ctx.unknown(state, UnknownReason.BUDGET_EXCEEDED, f"function {name} nesting", span)
             return Outcome.of(state, Status.UNKNOWN)
         params = body.parameters or _param_block(body)
-        caller = state
+        caller, since = state, len(self._moves)
         state = self._bind(params, elements, state, io)
         self.ctx.depth += 1
         self.frames.append(Frame(key, always_called(body), arguments, span))
+        self.ctx.coverage.visit(body)               # the body ran: what it holds is checked for gaps
         try:
             outcome = self._script_block(body, state, io, piped)
         finally:
             self.frames.pop()
             self.ctx.depth -= 1
-        return self._child_scope(outcome, caller, body)
+        return self._child_scope(outcome, caller, body, since)
 
     def _bind(self, params, elements: list, state: State, io: Io) -> State:
         """The parameters of a function or a script, from the caller's
@@ -1288,12 +1930,13 @@ class PwshInterpreter:
             state = self.ctx.unknown(state, UnknownReason.BUDGET_EXCEEDED, "script nesting", span)
             return Outcome.of(state, Status.UNKNOWN)
         from ..shell.runtime import Diagnostic
-        caller = state
+        caller, since = state, len(self._moves)
         state = state.assign("args", args[0] if args else EMPTY_VALUE, elements=args)
         self.ctx.depth += 1
         try:
             with self.ctx.lowered(span):
                 parsed = self.parser.parse(code)
+                register(self.ctx, pwsh_tree(parsed, self.ctx.anchor if self.ctx.anchor is not None else span))
                 for error in parsed.errors:
                     self.ctx.diagnostics.append(Diagnostic(
                         UnknownReason.SYNTAX_ERROR if error.error else UnknownReason.UNSUPPORTED_SYNTAX,
@@ -1311,7 +1954,7 @@ class PwshInterpreter:
                 if j.kind in (JumpKind.EXIT, JumpKind.RETURN)]
         kept = tuple(j for j in outcome.jumps if j.kind not in (JumpKind.EXIT, JumpKind.RETURN))
         outcome = join_outcomes([Outcome(outcome.ok, outcome.fail, kept), *ends], self.ctx.limits)
-        return outcome if dot else self._child_scope(outcome, caller, parsed.root)
+        return outcome if dot else self._child_scope(outcome, caller, parsed.root, since)
 
     def _code_unavailable(self, name: str, subject: str, state: State, io: Io, span: Span, *,
                           code: Value | None = None) -> Outcome:
@@ -1341,8 +1984,10 @@ class PwshInterpreter:
                 if invocation.command is not None:
                     state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget("cmd", None, True, tuple(args))),
                                           command="cmd", span=span)
-                    commands = list(dict.fromkeys(c for c in (cmd_invocation(x).command for x in lines) if c is not None))
-                    if len(commands) == 1:
+                    from ..shell.runtime import cmd_commands
+                    found = list(dict.fromkeys(c for x in lines for c in cmd_commands(self.ctx, cmd_invocation(x), state)))
+                    commands = list(dict.fromkeys(code for code, _ in found))
+                    if len(found) == 1:
                         return self.nested("cmd", commands[0], state, io, span)
                     # PowerShell 7 and Windows PowerShell build different command lines: either may run.
                     return join_outcomes([self.nested("cmd", c, state.possible(), io, span) for c in commands],
@@ -1479,7 +2124,13 @@ class PwshInterpreter:
     # Expressions --------------------------------------------------------------------------
     def eval(self, expression, state: State, io: Io) -> tuple[list[Alt], State]:
         """The values an expression may have, each with the variable values
-        it was computed from."""
+        it was computed from. Never none: no value is $null, and with no
+        alternative at all what comes after would never run."""
+        alts, state = self._eval(expression, state, io)
+        return alts or [(EMPTY, NO_BINDINGS)], state
+
+    def _eval(self, expression, state: State, io: Io) -> tuple[list[Alt], State]:
+        self._names(expression)
         limits = self.ctx.limits
         if isinstance(expression, ast.StringLiteral):
             return [(Text.literal(expression.value), NO_BINDINGS)], state
@@ -1519,9 +2170,10 @@ class PwshInterpreter:
             return out, state
         if isinstance(expression, (ast.Paren, ast.SubExpression)):
             body = expression.body
-            inner = _single_expression(body) if isinstance(expression, ast.Paren) else \
-                (_single_expression(body.statements[0]) if len(body.statements) == 1 else None)
+            inner = self._single(body) if isinstance(expression, ast.Paren) else \
+                (self._single(body.statements[0]) if len(body.statements) == 1 else None)
             if inner is not None:
+                self.ctx.coverage.visit(body)
                 return self.eval(inner, state, io)
             if isinstance(expression, ast.Paren) and isinstance(body, ast.Assignment):
                 outcome = self.run(body, state, io)
@@ -1578,6 +2230,10 @@ class PwshInterpreter:
             return [(Text.opaque(TextKind.ANY, f"{operator} expression"), NO_BINDINGS)], state
         if isinstance(expression, ast.Ternary):
             truths, state = self._truths(expression.condition, state, io)
+            if all(t is True for t, _ in truths):
+                self.ctx.coverage.skip([expression.otherwise])      # the condition always holds
+            elif all(t is False for t, _ in truths):
+                self.ctx.coverage.skip([expression.then])
             out = []
             for t, bindings in truths:
                 branch = narrow(state, bindings)
@@ -1591,15 +2247,27 @@ class PwshInterpreter:
         if isinstance(expression, ast.Cast):
             alternatives, state = self.eval(expression.operand, state, io)
             if expression.type.name.casefold().removeprefix("system.") == "char":
-                operand = _single_expression(expression.operand) \
+                operand = self._single(expression.operand) \
                     if not isinstance(expression.operand, ast.Expression.__args__) else expression.operand
                 number = operand.value if isinstance(operand, ast.Number) else None
                 numeric = number is not None or self.type_of(expression.operand, state) == "number"
                 alternatives = [(_char(item, number, numeric), bindings) for item, bindings in alternatives]
             return alternatives, state
-        if isinstance(expression, ast.Member) and not expression.static and isinstance(expression.name, ast.StringLiteral) \
-                and expression.name.value.casefold() in ("path", "fullname", "providerpath"):
-            return self.eval(expression.target, state, io)
+        if isinstance(expression, ast.Member) and not expression.static:
+            return self._member(expression, state, io)
+        if isinstance(expression, ast.Index):
+            objects, state = self.eval(expression.target, state, io)
+            keys, state = self.eval(expression.index, state, io)
+            out: list[Alt] = []
+            for item, bindings in objects:
+                origin = self._origin(item) if not isinstance(item, tuple) else None
+                if origin is None:
+                    out.append((Text.opaque(TextKind.ANY, "value of index"), bindings))
+                    continue
+                for key, key_bindings in keys:
+                    out.extend((t, merge(bindings, key_bindings) or bindings)
+                               for t in self._ht_read(state, origin, stringify(key)))
+            return out, state
         if isinstance(expression, ast.ScriptBlock):
             origin = f"script block #{id(expression)}"
             self._blocks[origin] = expression
@@ -1607,16 +2275,23 @@ class PwshInterpreter:
         if isinstance(expression, ast.Hashtable):
             # Values run now; script blocks among them are kept for
             # calculated properties.
-            origin = f"hashtable #{len(self._hashtables)}"
+            # One object per literal: evaluated again (a loop, a second call), it starts over.
+            origin = f"hashtable #{id(expression)}"
             blocks = []
             entries = []
+            state = self._ht_move(state, origin)
+            state = self._ht_clear(state, origin)
             for entry in expression.entries:
                 keys, state = self.eval(entry.key, state, io)
-                inner = _single_expression(entry.value)
+                inner = self._single(entry.value)
                 if isinstance(inner, ast.ScriptBlock):
                     blocks.append(inner)
+                    block_value, state = self.eval(inner, state, io)
+                    state = self._ht_write(state, origin, [stringify(k) for k, _ in keys],
+                                           Value([t for t, _ in block_value], self.ctx.limits, "value"))
                     continue
                 value, state = self.value_of(entry.value, state, io)
+                state = self._ht_write(state, origin, [stringify(k) for k, _ in keys], value)
                 if len(keys) == 1:
                     entries.append((keys[0][0], value.single if value.single is not None else
                                     Text.opaque(TextKind.ANY, "a value with several alternatives")))
@@ -1653,6 +2328,8 @@ class PwshInterpreter:
                 alts, state = self.eval(argument, state, io)
                 arguments.append(alts)
             return self._instance_method(expression, objects, arguments, state)
+        if isinstance(expression, ast.Invoke):
+            return self._method_call(expression, state, io)
         if isinstance(expression, (ast.Member, ast.Invoke, ast.Index)):
             _, state = self.eval(expression.target, state, io)
             if isinstance(expression, ast.Invoke):
@@ -1660,6 +2337,19 @@ class PwshInterpreter:
                     _, state = self.eval(argument, state, io)
         description = type(expression).__name__.casefold()
         return [(Text.opaque(TextKind.ANY, f"value of {description}"), NO_BINDINGS)], state
+
+    def _names(self, expression) -> None:  # type: ignore[no-untyped-def]
+        """An expression is evaluated; the names in it are read as written: a
+        method's or member's name, a static call's type, a cast's type."""
+        coverage = self.ctx.coverage
+        coverage.visit(expression)
+        if isinstance(expression, (ast.Invoke, ast.Member)):
+            if isinstance(expression.name, ast.StringLiteral):
+                coverage.visit(expression.name)
+            if expression.static and isinstance(expression.target, ast.TypeName):
+                coverage.visit(expression.target)
+        elif isinstance(expression, ast.Cast):
+            coverage.visit(expression.type)
 
     def _set_environment_variable(self, expression: ast.Invoke, arguments: list[list[Alt]], state: State) -> State:
         """[Environment]::SetEnvironmentVariable(NAME, VALUE[, TARGET]): for the
@@ -1711,15 +2401,25 @@ class PwshInterpreter:
                                               span=expression.span, possible=len(arguments[0]) > 1)
             return unknown, state
         if type_name == "environment" and method == "setenvironmentvariable" and len(arguments) >= 2:
-            return [], self._set_environment_variable(expression, arguments, state)     # void: no output
+            # void: $null, which writes no output (an empty list of values would end the script here).
+            return [(EMPTY, NO_BINDINGS)], self._set_environment_variable(expression, arguments, state)
         model = _DOTNET.get((type_name, method))
+        command = f"[{expression.target.name}]::{expression.name.value}"
+        if type_name == "diagnostics.process" and method == "start":
+            return unknown, self._process_start(command, arguments, state, expression.span)
         if model is None:
+            if not _safe_dotnet(type_name, method):
+                # Neither modeled nor known to be harmless: reported by name (execution.unknown-name).
+                state = self.ctx.unknown(state, UnknownReason.UNMODELED_API, command, expression.span,
+                                         command="pwsh")
             return unknown, state
         action, recursive_argument, paths = model
         combos = product(arguments, self.ctx.limits.invocations) or []
         span = expression.span
+        read_tags: set = set()          # what the files read may hold: the result and the copies keep it
         for values, bindings in combos:
             branch_possible = len(combos) > 1
+            source_tags: set = set()
             recursive: bool | None = False
             if recursive_argument is not None:
                 recursive = True if action is not Action.DELETE else False
@@ -1733,16 +2433,135 @@ class PwshInterpreter:
                 target = self.file_target(stringify(values[position]), True, state)
                 if target is None:
                     continue
+                path = getattr(target, "path", None)
+                if isinstance(path, FsPath) and (path_action is Action.READ or
+                                                 (path_action is Action.DELETE and len(paths) > 1)):
+                    source_tags |= self.ctx.file_tags(path, state)       # read, or moved away
+                content = None
+                if path_action in (Action.WRITE, Action.APPEND):
+                    if (type_name, method) in _CONTENT_ARGUMENT and len(values) > 1:
+                        content = Value.of(stringify(values[1]))         # WriteAllText(path, content)
+                    elif len(paths) > 1:
+                        content = Value.opaque(TextKind.ANY, f"the content of {stringify(values[0]).describe()}",
+                                               tags=frozenset(source_tags))     # Copy, Move
                 clobbers = True
                 if (type_name, method) in _OVERWRITE_ARGUMENT:
                     # File.Copy/Move replace an existing file only when told to.
                     index = _OVERWRITE_ARGUMENT[(type_name, method)]
                     clobbers = index is not None and index < len(values) and truth(stringify(values[index])) is True
-                effect = Effect(path_action, target, recursive=recursive if path_action is Action.DELETE else False,
+                effect = Effect(path_action, target, content,
+                                recursive=recursive if path_action is Action.DELETE else False,
                                 force=True if path_action is Action.DELETE else False, clobbers=clobbers)
                 state = self.ctx.emit(state, effect, command=f"[{expression.target.name}]::{expression.name.value}",
                                       span=span, possible=branch_possible)
+            read_tags |= source_tags
+        if action is Action.READ:
+            return [(Text.opaque(TextKind.ANY, f"result of {type_name}::{method}", tags=frozenset(read_tags)),
+                     NO_BINDINGS)], state
         return unknown, state
+
+    def _process_start(self, command: str, arguments: list[list[Alt]], state: State, span: Span) -> State:
+        """[Diagnostics.Process]::Start(FILE[, ARGUMENTS]): FILE runs with its
+        arguments, as Start-Process runs it. A ProcessStartInfo is not followed."""
+        from .cmdlets import process_run
+        if not 1 <= len(arguments) <= 2:
+            return self.ctx.unknown(state, UnknownReason.UNMODELED_API, f"{command} with a ProcessStartInfo", span,
+                                    command="pwsh")
+        runs = []
+        for values, _ in product(arguments, self.ctx.limits.invocations) or []:
+            words = [stringify(v).known for v in values]
+            if any(w is None for w in words) or not words[0]:
+                # A computed program, or a ProcessStartInfo object: what runs is not known.
+                state = self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, f"{command}: a computed program",
+                                         span)
+                continue
+            runs.append(process_run([w for w in words if w], self.ctx.style))  # type: ignore[misc]
+        return run_handed_code(self.ctx, self.nested, runs, state, command, span)
+
+    def _method_call(self, expression: ast.Invoke, state: State, io: Io) -> tuple[list[Alt], State]:
+        """A method of an object that is not modeled. Script blocks run
+        (``$sb.Invoke()``, ``.ForEach({...})``, ``.Where({...})``); methods
+        harmless on the objects scripts handle (text, collections, dates:
+        ``_SAFE_METHODS``) only compute; any other is
+        ``execution.unknown-name``, and a method chosen at run time
+        (``$o.$m()``, ``$type::Run()``) is ``execution.unresolved``."""
+        objects, state = self.eval(expression.target, state, io)
+        arguments: list[list[Alt]] = []
+        for argument in expression.arguments:
+            alts, state = self.eval(argument, state, io)
+            arguments.append(alts)
+        span = expression.span
+        name = expression.name.value if isinstance(expression.name, ast.StringLiteral) else None
+        if name is None:
+            _, state = self.eval(expression.name, state, io)        # $o.$m(): the name is computed
+        result = [(Text.opaque(TextKind.ANY, f"result of .{name or '...'}()"), NO_BINDINGS)]
+        if name is None or expression.static:
+            what = f".{name}()" if name is not None else "a method chosen at run time"
+            state = self.ctx.unknown(state, UnknownReason.UNRESOLVED_COMMAND, f"pwsh: {what}", span,
+                                     site_certain=state.reach is Reach.CERTAIN)
+            return result, state
+        method = name.casefold()
+        origins = list(dict.fromkeys(o for o in (self._origin(t) for t, _ in objects if not isinstance(t, tuple))
+                                     if o is not None))
+        for origin in origins:
+            keys = [stringify(k) for k, _ in arguments[0]] if arguments else []
+            if method == "add" and len(arguments) == 2:
+                state = self._ht_write(state, origin, keys, Value([t for t, _ in arguments[1]], self.ctx.limits,
+                                                                  "value"))
+            elif method == "remove" and len(arguments) == 1:
+                state = self._ht_remove(state, origin, keys)
+            elif method == "clear" and not arguments:
+                state = self._ht_clear(state, origin)
+            elif method in ("get_item", "item") and len(arguments) == 1 and len(keys) == 1:
+                result = [(t, NO_BINDINGS) for t in self._ht_read(state, origin, keys[0])]
+            elif method not in _READING_METHODS:
+                state = self._ht_open(state, origin)
+        if origins and method in ("get_item", "item") and len(origins) == len(objects):
+            return result, state
+        if method in ("invoke", "invokereturnasis"):
+            blocks = [self._script_of(text) for text, _ in objects]
+            if blocks and all(block is not None for block in blocks):
+                elements = [("arg", alts[0][0] if len(alts) == 1 else
+                             Text.opaque(TextKind.ANY, "an argument with several values")) for alts in arguments]
+                outputs, ends = [], []
+                for block in blocks:
+                    buffer = self.ctx.new_id()
+                    entry = state if len(blocks) == 1 else state.possible()
+                    outcome = self._call_function("script block", block, elements, entry,
+                                                  io.with_fd(1, BufferSink(buffer)), None, span)
+                    for end in outcome.states():
+                        outputs.append(end.buffers.get(buffer, EMPTY_VALUE))
+                        ends.append(end)
+                after = join_states_all(ends, self.ctx.limits) if ends else None
+                if after is not None:
+                    state = replace(after, reach=state.reach, status=state.status)
+                output = join_values(outputs, self.ctx.limits) if outputs else EMPTY_VALUE
+                return [(t, NO_BINDINGS) for t in output], state
+        if method in ("foreach", "where") and len(arguments) >= 1:
+            blocks = [self._script_of(text) for text, _ in arguments[0]]
+            if blocks and all(block is not None for block in blocks):
+                # Once for each element: $_ is the element; an empty collection runs nothing.
+                elements = [t for item, _ in objects for t in items(item)]
+                piped = Value(elements, self.ctx.limits, "value") if elements else \
+                    Value.opaque(TextKind.ANY, "an element")
+                certain = bool(elements) and all(t.known is not None and t.known != "" for t in elements)
+                entry = state if certain else state.possible()
+                ends = []
+                for block in blocks:
+                    outcome = self._script_block(block, entry, io.with_fd(1, NullSink()), piped)
+                    ends.extend(outcome.states())
+                after = join_states_all([*ends, *([] if certain else [state])], self.ctx.limits)
+                if after is not None:
+                    state = replace(after, reach=state.reach, status=state.status)
+                return [(Text.opaque(TextKind.ANY, f"result of .{name}()"), NO_BINDINGS)], state
+            # .ForEach('Name'): that method of each element.
+            names = {stringify(t).known for t, _ in arguments[0]}
+            written = names.pop() if len(names) == 1 and None not in names else None
+            method, name = (written.casefold(), written) if written else ("", "...")
+        if method in _SAFE_METHODS:
+            return result, state
+        state = self.ctx.unknown(state, UnknownReason.UNMODELED_API, f".{name}()", span, command="pwsh")
+        return result, state
 
     def _instance_method(self, expression: ast.Invoke, objects: list[Alt], arguments: list[list[Alt]],
                          state: State) -> tuple[list[Alt], State]:
@@ -1788,7 +2607,7 @@ class PwshInterpreter:
     def type_of(self, expression, state: State) -> str | None:  # type: ignore[no-untyped-def]
         """"number" or "string" when the expression's type is certain: it
         decides what ``+`` does (PowerShell follows the left operand)."""
-        expression = _single_expression(expression) if not isinstance(expression, ast.Expression.__args__) \
+        expression = self._single(expression) if not isinstance(expression, ast.Expression.__args__) \
             else expression
         if isinstance(expression, ast.Number):
             return "number"
@@ -1871,13 +2690,9 @@ class PwshInterpreter:
         if combos is None or len(combos) > self.ctx.limits.possible_values:
             texts = [stringify(i) for alts in options for i, _ in alts]
             return [(widen(texts, "too many combinations"), NO_BINDINGS)]
-        out = []
-        for parts, bindings in combos:
-            text = EMPTY
-            for part in parts:
-                text = text + stringify(part)
-            out.append((text, bindings))
-        return out
+        limit = self.ctx.limits.value_bytes
+        return [(concat((stringify(part) for part in parts), limit, "a long string"), bindings)
+                for parts, bindings in combos]
 
     def _variable(self, variable: ast.Variable, state: State) -> list[Alt]:
         name = variable.name
@@ -1916,6 +2731,10 @@ class PwshInterpreter:
 # tell them from string methods ("text".CopyTo(0, chars, 0, 4)).
 _INSTANCE_METHODS: dict[str, tuple[int, ...]] = {"delete": (0, 1), "moveto": (1, 2), "copyto": (1, 2), "kill": (0, 1)}
 
+#: Methods whose second argument is what they write.
+_CONTENT_ARGUMENT = frozenset({("io.file", "writealltext"), ("io.file", "writealllines"), ("io.file", "writeallbytes"),
+                               ("io.file", "appendalltext"), ("io.file", "appendalllines")})
+
 _DOTNET: dict[tuple[str, str], tuple[Action, int | None, list[tuple[int, Action]]]] = {
     ("io.file", "delete"): (Action.DELETE, None, [(0, Action.DELETE)]),
     ("io.directory", "delete"): (Action.DELETE, 1, [(0, Action.DELETE)]),
@@ -1936,6 +2755,70 @@ _DOTNET: dict[tuple[str, str], tuple[Action, int | None, list[tuple[int, Action]
     ("io.directory", "getdirectories"): (Action.LIST, None, [(0, Action.LIST)]),
     ("io.directory", "enumeratefiles"): (Action.LIST, None, [(0, Action.LIST)]),
 }
+
+
+#: Methods that only compute, on the objects scripts handle: text, numbers,
+#: dates, collections and hashtables (changing one in memory), StringBuilder,
+#: regex matches; Dispose and Close end what was opened, and waits wait.
+_SAFE_METHODS = frozenset({
+    # Any object
+    "tostring", "gettype", "equals", "gethashcode", "compareto", "clone", "dispose", "close", "getnewclosure",
+    # Text
+    "replace", "split", "substring", "tolower", "toupper", "tolowerinvariant", "toupperinvariant", "trim", "trimstart",
+    "trimend", "startswith", "endswith", "contains", "indexof", "indexofany", "lastindexof", "lastindexofany",
+    "padleft", "padright", "insert", "remove", "normalize", "isnormalized", "tochararray", "format", "copyto",
+    "getbytes", "getstring", "getchars",
+    # Collections and hashtables
+    "add", "addrange", "removeat", "removerange", "removeall", "clear", "containskey", "containsvalue", "sort",
+    "reverse", "toarray", "tolist", "getenumerator", "movenext", "reset", "getrange", "find", "findall", "findindex",
+    "findlast", "exists", "trueforall", "push", "pop", "peek", "enqueue", "dequeue", "trygetvalue", "get_item",
+    "set_item", "binarysearch", "getlength", "getupperbound", "getlowerbound", "distinct", "first", "last",
+    # Numbers and dates
+    "adddays", "addhours", "addminutes", "addseconds", "addmilliseconds", "addmonths", "addyears", "addticks",
+    "subtract", "touniversaltime", "tolocaltime", "tofiletime", "tofiletimeutc", "toshortdatestring",
+    "tolongdatestring", "toshorttimestring", "tolongtimestring", "isdaylightsavingtime", "getdatetimeformats",
+    "toint32", "toint64", "todouble", "toboolean", "todatetime",
+    # StringBuilder, regex
+    "append", "appendline", "appendformat", "match", "matches", "ismatch", "nextmatch", "result", "groups",
+    # Waiting
+    "waitforexit", "wait", "getawaiter", "getresult", "refresh",
+})
+#: Methods that leave their object as it was (a hashtable keeps its known entries).
+_READING_METHODS = frozenset({
+    "tostring", "gettype", "equals", "gethashcode", "clone", "contains", "containskey", "containsvalue",
+    "getenumerator", "get_item", "trygetvalue", "copyto", "toarray", "invoke", "invokereturnasis", "foreach", "where",
+})
+
+
+#: .NET types with no effect this analysis reports (values, text, math, pure path functions).
+_SAFE_DOTNET_TYPES = frozenset({
+    "math", "mathf", "string", "char", "convert", "datetime", "datetimeoffset", "timespan", "guid", "int", "int16",
+    "int32", "int64", "long", "uint32", "uint64", "double", "single", "float", "decimal", "bool", "boolean", "byte",
+    "sbyte", "bitconverter", "text.encoding", "text.regularexpressions.regex", "regex", "io.path", "uri", "version",
+    "array", "enum", "linq.enumerable", "console", "web.httputility", "net.webutility", "globalization.cultureinfo",
+    "stringcomparer", "object", "type", "management.automation.wildcardpattern", "numerics.biginteger",
+    "security.securestring", "text.stringbuilder", "collections.generic.list", "collections.arraylist",
+    "collections.hashtable", "collections.generic.dictionary", "collections.generic.hashset",
+    "collections.generic.queue", "collections.generic.stack", "collections.generic.sortedset",
+    "collections.generic.sorteddictionary", "collections.generic.linkedlist", "collections.queue", "collections.stack",
+    "collections.specialized.ordereddictionary", "collections.sortedlist", "management.automation.pscustomobject", "ordered"})
+#: Harmless methods of types with modeled methods.
+_SAFE_DOTNET_METHODS = frozenset({
+    ("environment", "getenvironmentvariable"), ("environment", "getenvironmentvariables"),
+    ("environment", "getfolderpath"), ("environment", "expandenvironmentvariables"), ("environment", "exit"),
+    ("environment", "getcommandlineargs"), ("environment", "getlogicaldrives"),
+    ("io.file", "exists"), ("io.file", "getattributes"), ("io.file", "getlastwritetime"),
+    ("io.file", "getcreationtime"), ("io.directory", "exists"), ("io.directory", "getcurrentdirectory"),
+    ("io.directory", "getparent"), ("diagnostics.process", "getcurrentprocess"),
+    ("diagnostics.process", "getprocesses"), ("diagnostics.process", "getprocessesbyname"),
+    ("diagnostics.process", "getprocessbyid"), ("threading.thread", "sleep"),
+})
+
+
+def _safe_dotnet(type_name: str, method: str) -> bool:
+    type_name = type_name.split("[", 1)[0].split("`", 1)[0]     # List[string], List`1: the generic type
+    return type_name in _SAFE_DOTNET_TYPES or (type_name, method) in _SAFE_DOTNET_METHODS or \
+        type_name.startswith(("security.cryptography.", "text."))
 
 
 def _dynamic_name(name) -> str | None:
@@ -2140,6 +3023,39 @@ def _equal(a: Text, b: Text, *, case: bool) -> bool | None:
     return None
 
 
+#: Properties that describe an object (a file, a process) and do nothing when read.
+_DESCRIBING_MEMBERS = frozenset({
+    "name", "basename", "extension", "length", "directoryname", "exists", "mode", "attributes", "linktype",
+    "lastwritetime", "lastwritetimeutc", "lastaccesstime", "lastaccesstimeutc", "creationtime", "creationtimeutc",
+    "psiscontainer", "psparentpath", "pschildname", "psdrive", "psprovider", "isreadonly", "versioninfo",
+    "id", "processname", "count", "tostring", "gettype", "gethashcode", "trim", "toupper", "tolower",
+})
+_HT = "\x00HT:"               # hidden variables holding hashtables' contents (Interpreter._ht_*)
+_HT_ANY_KEY = "\x01any"         # the entry of values written under an unknown key ($h[$k] = v)
+_CONSTANT = "\x00CONST:"       # set for a variable created with -Option Constant (Interpreter._locked)
+
+
+def _holds(var: Var, origin: str) -> bool:
+    """Whether a variable holds the hashtable ``origin`` (as one of its values)."""
+    values = (var.value, *(var.elements or ()))
+    return any(len(t.segments) == 1 and isinstance(t.segments[0], Opaque) and t.segments[0].origin == origin
+               for value in values for t in value)
+
+
+def _variable_options(bound: Bound) -> tuple[bool | None, bool]:
+    """New-Variable/Set-Variable -Option: (ReadOnly, Constant). ReadOnly is
+    None when an option is not known: it may be ReadOnly or Constant."""
+    if not bound.has("Option"):
+        return False, False
+    names: list[str] = []
+    for text in bound.list("Option"):
+        if text.known is None:
+            return None, False
+        names.extend(part.strip().casefold() for part in text.known.split(","))
+    known = {"none", "readonly", "constant", "private", "allscope", "unspecified", ""}
+    if any(name not in known for name in names):
+        return None, False
+    return "readonly" in names, "constant" in names
 _TYPE = "\x00TYPE:"           # a hidden variable per variable: "number", "string" or "unknown"
 _NUMBER_TYPES = {"int", "int32", "int64", "long", "double", "float", "single", "decimal", "byte", "int16", "short",
                  "uint32", "uint64", "uint16", "sbyte"}
@@ -2167,10 +3083,10 @@ def _apply_format(template: str, arguments: list[Text]) -> Text | None:
         token = match.group(0)
         if token in ("{{", "}}"):
             text = text + Text.literal(token[0])
-        elif match.group(1) is None or int(match.group(1)) >= len(arguments):
+        elif match.group(1) is None or parse_int(match.group(1)) >= len(arguments):
             return None                            # {0,5}, {0:x}, or a missing argument
         else:
-            text = text + arguments[int(match.group(1))]
+            text = text + arguments[parse_int(match.group(1))]
         position = match.end()
     return text + Text.literal(template[position:])
 
@@ -2182,7 +3098,7 @@ def _char(item: Item, number: int | float | None, numeric: bool) -> Item:
         return Text.opaque(TextKind.ANY, "a character")
     known = item.known
     if numeric and number is None and known is not None and re.fullmatch(r"\d+", known):
-        number = int(known)
+        number = parse_int(known)
     if numeric:
         if isinstance(number, int) and 0 <= number <= 0xFFFF:
             return Text.literal(chr(number))
@@ -2196,7 +3112,7 @@ def _numbers(a: Text, b: Item) -> int | None:
         return None
     x, y = a.known, b.known
     if x is not None and y is not None and re.fullmatch(r"-?\d+", x) and re.fullmatch(r"-?\d+", y):
-        return int(x) + int(y)
+        return parse_int(x) + parse_int(y)
     return None
 
 
@@ -2285,3 +3201,14 @@ def _powershell_command(args: list[Arg]) -> str | None:
             rest = texts[index:]
             return None if any(t is None for t in rest) else " ".join(rest)  # type: ignore[arg-type]
     return None
+
+
+def pwsh_tree(parsed, anchor):  # type: ignore[no-untyped-def]
+    """A parsed PowerShell source, for the check of what was not processed (shell/coverage.py)."""
+    import typing
+    from ..shell.coverage import Tree
+    relevant = (*typing.get_args(ast.Statement), *typing.get_args(ast.Expression), ast.Command,
+                ast.CommandExpression, ast.Redirect, ast.CommandParameter)
+    # A script block runs when invoked, a function when called: one never run is not a gap.
+    return Tree("pwsh", parsed.root, anchor, relevant,
+                {ast.ScriptBlock: ("parameters", "blocks"), ast.FunctionDefinition: ("body",)})

@@ -50,8 +50,8 @@ one finding per target. A finding is labeled:
 
 * ``possible`` when the operation may not happen on that path: it depends
   on control flow (an earlier command's status), on which of several
-  values a variable has, or on the files a glob matches. On an
-  ``.unresolved`` finding it means the operation may happen, with a target
+  values a variable has, or on the files a glob matches (unless the
+  command's own text names the file). On an ``.unresolved`` finding it means the operation may happen, with a target
   that cannot be resolved.
 * ``path unresolved`` when part of the path is not known but bounded.
   ``data.folders`` names the folder it is certainly in.
@@ -59,13 +59,16 @@ one finding per target. A finding is labeled:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+import dataclasses
 from dataclasses import dataclass
+import re
 
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind
 from ..core.pathmatch import Match
 from ..core.paths import FsPath, UnresolvedPath, UnresolvedReason
 from ..core.targets import DeviceTarget, FileTarget, PathFacts, TargetClassifier, UnknownReason, UnknownTarget
+from ..core.text import Glob
 from .catalog import BY_ID
 from .report import Finding
 
@@ -139,11 +142,13 @@ def _key(effect: Effect, operation: str) -> tuple:
 
 
 def file_findings(effects: Iterable[Effect], classifier: TargetClassifier,
-                  enabled: Callable[[str], bool]) -> list[Finding]:
+                  enabled: Callable[[str], bool], source: str | None = None) -> list[Finding]:
+    """``source``: the command's text, which the effects' spans point into."""
     hits: dict[tuple, list[_Hit]] = {}
     operations: dict[tuple, list[Effect]] = {}
     unresolved_commands: list[Finding] = []
     globbed: set = set()        # paths a glob expanded to through the evidence
+    effects = list(effects)
     for effect in effects:
         target = effect.target
         if isinstance(target, UnknownTarget):
@@ -160,7 +165,8 @@ def file_findings(effects: Iterable[Effect], classifier: TargetClassifier,
         path = target.path
         if isinstance(path, UnresolvedPath) and path.reason is UnresolvedReason.EMPTY:
             continue              # an empty operand names no file
-        reached = effect.reach is Reach.POSSIBLE or (isinstance(path, FsPath) and path.key() in globbed)
+        reached = effect.reach is Reach.POSSIBLE or (isinstance(path, FsPath) and path.key() in globbed and
+                                                     not _named(effect, path, source))
         if effect.action is Action.SEARCH:
             globbed.update(k for k in map(_path_key, effect.found) if k is not None)
         key = _key(effect, operation)
@@ -182,9 +188,56 @@ def file_findings(effects: Iterable[Effect], classifier: TargetClassifier,
             if enabled(verdict.rule):
                 hits.setdefault((verdict.rule, *key), []).append(
                     _Hit(effect, facts, verdict.rule, reached or verdict.possible, verdict.patterns))
+    for whole in _every_entry_deletes(effects):
+        # rm -rf /etc/* with evidence deletes /etc/hosts, /etc/passwd...: every entry of /etc, judged as
+        # /etc/* is without evidence (critical as /etc is), not only entry by entry.
+        path = whole.target.path
+        facts = classifier.facts(path, recursive=True)
+        key = _key(whole, "delete")
+        operations.setdefault(key, []).append(whole)
+        for verdict in _verdicts("delete", facts):
+            if verdict.rule == "file.delete.critical" and enabled(verdict.rule):
+                hits.setdefault((verdict.rule, *key), []).append(
+                    _Hit(whole, facts, verdict.rule, whole.reach is Reach.POSSIBLE or verdict.possible,
+                         verdict.patterns))
     findings = [_finding(group, operations[_key(group[0].effect, _OPERATION[group[0].effect.action])],
                          classifier) for group in hits.values()]
     return findings + _merge_commands(unresolved_commands)
+
+
+def _every_entry_deletes(effects: list[Effect]) -> list[Effect]:
+    """A DELETE of ``DIR/*`` for each SEARCH of ``DIR/*`` (a bare ``*``) whose
+    every match a later recursive DELETE removes; possible when one of them is."""
+    out = []
+    for index, search in enumerate(effects):
+        if search.action is not Action.SEARCH or not search.found or not isinstance(search.target, FileTarget):
+            continue
+        path = search.target.path
+        if not isinstance(path, FsPath) or not path.parts or path.parts[-1].segments != (Glob("*"),):
+            continue
+        wanted = {k for k in map(_path_key, search.found) if k is not None}
+        deletes: dict = {}
+        for effect in effects[index + 1:]:
+            if effect.action is Action.DELETE and effect.recursive and isinstance(effect.target, FileTarget):
+                found = _path_key(effect.target)
+                if found in wanted:
+                    deletes.setdefault(found, effect)
+        if wanted and len(deletes) == len(wanted):
+            first = next(iter(deletes.values()))
+            reach = Reach.POSSIBLE if any(e.reach is Reach.POSSIBLE for e in deletes.values()) else Reach.CERTAIN
+            out.append(dataclasses.replace(first, target=search.target, recursive=True, reach=reach, original=None))
+    return out
+
+
+def _named(effect: Effect, path: FsPath, source: str | None) -> bool:
+    """Whether the command's own text names the path's file as a word
+    (``ls /etc/*; rm /etc/a``): an earlier glob matching it does not make
+    the operation possible. ``rm /etc/*`` or ``rm $f`` does not name it."""
+    name = path.name.known if path.name is not None else None
+    if source is None or effect.span is None or not name:
+        return False
+    text = source[effect.span.start:effect.span.end]
+    return re.search(r"(?:^|(?<=[\s'\"/\\=]))" + re.escape(name) + r"(?=$|[\s'\";|&)<>])", text) is not None
 
 
 def _any_flag(flags: Iterable[bool | None]) -> bool | None:

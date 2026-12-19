@@ -9,7 +9,10 @@ Binding follows PowerShell's rules closely enough for the analysis:
 * An unknown or ambiguous parameter, or a missing value, is a binding
   error: the cmdlet does not run.
 * A splatted ``@opts`` whose content is unknown may set any parameter: the
-  switches it could set are unknown (``execution.option-unresolved``).
+  switches it could set are unknown (``execution.option-unresolved``), and
+  the first positional parameter, when nothing else binds it, is unknown
+  rather than missing (``Remove-Item @opts`` deletes an unresolved path).
+  A splat of a known hashtable binds its entries by name.
 
 Aliases: those PowerShell defines on every platform, and those it defines
 only on Windows (``ls rm cp mv cat ps sort kill``; InitialSessionState.cs,
@@ -24,7 +27,7 @@ from dataclasses import dataclass, field
 from ..core.effects import Action, Effect
 from ..core.limits import Limits
 from ..core.evidence import FileKind
-from ..core.paths import FsPath, PathStyle
+from ..core.paths import FsPath, PathStyle, link_destination
 from ..core.evidence import Stat
 from ..core.state import State, Status
 from ..core.targets import AccountTarget, MachineTarget, SystemTarget, ProcessTarget, Selection, Target, UnknownReason, UnknownTarget, UsageTarget
@@ -217,6 +220,10 @@ def bind(cmdlet: Cmdlet, elements: list[Element]) -> Bound:
             continue
         if positional and name not in bound.values:
             bound.values[name] = positional.pop(0)
+    if bound.unknown and cmdlet.positional:
+        first = cmdlet.positional[0]
+        if first not in bound.values and not (first == "Path" and "LiteralPath" in bound.values):
+            bound.values[first] = Text.opaque(TextKind.ANY, f"a value of {bound.unknown[0]}")
     if positional:
         if cmdlet.remaining is None:
             raise BindingError("A positional parameter cannot be found that accepts argument "
@@ -239,6 +246,8 @@ class Result:
     status: Status = Status.SUCCESS
     cwd: Text | None = None               # Set-Location
     runs: list[CodeRun] = field(default_factory=list)   # programs started apart (Start-Process)
+    variables: list[tuple[Text, Value]] = field(default_factory=list)   # assigned (Tee-Object -Variable)
+    items: bool = False                   # the output objects are file system items (Get-ChildItem)
 
 
 @dataclass
@@ -257,6 +266,9 @@ class Call:
     # A hashtable argument's (key, value) entries; None when the text is no hashtable.
     hashtable: Callable[[Text], tuple[tuple[Text, Text], ...] | None] = lambda text: None
     read: Callable[[Target], Value | None] = lambda target: None   # a file's content, when known
+    # The input objects are file system items (Get-ChildItem's), not strings: they
+    # bind to -Path / -LiteralPath by property name (PSPath) where strings do not.
+    piped_items: bool = False
 
     @property
     def separator(self) -> str:
@@ -362,7 +374,7 @@ def get_child_item(call: Call) -> Result:
         if converted is not None:
             found.append(_children(call, converted))
     output = Value(found, _LIMITS) if found else EMPTY_VALUE
-    return Result(effects, output=output, status=Status.UNKNOWN)
+    return Result(effects, output=output, status=Status.UNKNOWN, items=True)
 
 
 def get_content(call: Call) -> Result:
@@ -385,7 +397,8 @@ def _write(call: Call, action: Action, paths: list[tuple[Text, bool]], content: 
 
 
 def set_content(call: Call) -> Result:
-    paths = call.paths("Path", "LiteralPath") if (call.bound.has("Path") or call.bound.has("LiteralPath")) else []
+    paths = call.paths("Path", "LiteralPath") if (call.bound.has("Path") or call.bound.has("LiteralPath")) or \
+        (call.piped_items and call.bound.has("Value")) else []
     if not paths:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Path.")
     content = Value.of(call.bound.text("Value") or EMPTY) if call.bound.has("Value") else call.piped
@@ -424,10 +437,22 @@ def new_item(call: Call) -> Result:
     kind = (call.bound.text("ItemType") or Text.literal("File")).known
     directory = kind is not None and kind.casefold() in ("directory", "container")
     unknown_kind = kind is None
+    link = kind is not None and kind.casefold() in ("symboliclink", "junction", "hardlink")
     effects = []
     for text in paths:
         target = call.target(text, True)
         if target is None:
+            continue
+        if link:
+            # A link to -Value (-Target): paths under it then name paths under what it points to.
+            destination = call.bound.text("Value")
+            symbolic = kind.casefold() == "symboliclink"  # type: ignore[union-attr]
+            pointed = call.target(link_destination(text, destination, symbolic, "\\/"), True) \
+                if destination is not None else None
+            path = getattr(pointed, "path", None)
+            effects.append(Effect(Action.CREATE, target,
+                                  created=FileKind.DIRECTORY if kind.casefold() == "junction" else FileKind.FILE,  # type: ignore[union-attr]
+                                  link=path if isinstance(path, FsPath) else None))
             continue
         value = Value.of(call.bound.text("Value") or EMPTY) if call.bound.has("Value") else EMPTY_VALUE
         if not directory and not unknown_kind and call.bound.switch("Force"):
@@ -556,14 +581,16 @@ def write_output(call: Call) -> Result:
 
 
 def pass_through(call: Call) -> Result:
-    return Result(output=call.piped if call.piped is not None else EMPTY_VALUE)
+    # Sort-Object, Select-Object -First: the same objects; -Property / -ExpandProperty make others.
+    same = not any(call.bound.has(p) for p in ("Property", "ExpandProperty"))
+    return Result(output=call.piped if call.piped is not None else EMPTY_VALUE, items=call.piped_items and same)
 
 
 def where_object(call: Call) -> Result:
     """Passes on the input objects its filter keeps: any of them, or none."""
     if call.piped is None:
         return Result(output=EMPTY_VALUE)
-    return Result(output=call.piped.join(EMPTY_VALUE, _LIMITS))
+    return Result(output=call.piped.join(EMPTY_VALUE, _LIMITS), items=call.piped_items)
 
 
 def out_null(call: Call) -> Result:
@@ -642,18 +669,24 @@ def start_process(call: Call) -> Result:
         result.effects.append(Effect(Action.UNKNOWN, UnknownTarget(
             UnknownReason.CODE_UNAVAILABLE, f"Start-Process {program.describe()}")))
         return result
-    if call.style is PathStyle.WINDOWS:
-        from ..cmd.arguments import windows_command_line
-        line = windows_command_line([words[0]]) + "".join(" " + w for w in words[1:])   # type: ignore[list-item]
-        result.runs.append(CodeRun(line, language="cmd"))
-    elif words[0].rsplit("/", 1)[-1] in ("pwsh", "powershell"):   # type: ignore[union-attr]
-        # PowerShell started from PowerShell: its own interpreter reads the -Command.
-        line = "& " + _quoted(words[0]) + "".join(" " + w for w in words[1:])   # type: ignore[arg-type,operator]
-        result.runs.append(CodeRun(line, language="pwsh"))
-    else:
-        line = shlex.quote(words[0]) + "".join(" " + w for w in words[1:])   # type: ignore[arg-type,operator]
-        result.runs.append(CodeRun(line, language="bash"))
+    result.runs.append(process_run(words, call.style,                      # type: ignore[arg-type]
+                                   directory=call.bound.text("WorkingDirectory")))
     return result
+
+
+def process_run(words: list[str], style: PathStyle, directory: Text | None = None) -> CodeRun:
+    """A program started apart with its arguments (Start-Process,
+    [Diagnostics.Process]::Start): one command line, analyzed like ``cmd``
+    on Windows and ``sh`` elsewhere; in ``directory`` when given."""
+    if style is PathStyle.WINDOWS:
+        from ..cmd.arguments import windows_command_line
+        return CodeRun(windows_command_line([words[0]]) + "".join(" " + w for w in words[1:]), language="cmd",
+                       directory=directory)
+    if words[0].rsplit("/", 1)[-1] in ("pwsh", "powershell"):
+        # PowerShell started from PowerShell: its own interpreter reads the -Command.
+        return CodeRun("& " + _quoted(words[0]) + "".join(" " + w for w in words[1:]), language="pwsh",
+                       directory=directory)
+    return CodeRun(shlex.quote(words[0]) + "".join(" " + w for w in words[1:]), language="bash", directory=directory)
 
 
 def _reports(subject: str) -> Callable[[Call], Result]:
@@ -730,8 +763,11 @@ def invoke_web(call: Call) -> Result:
     headers = call.bound.text("Headers")
     for key, value in (call.hashtable(headers) or ()) if headers is not None and tools is not None else ():
         if key.known is not None and tools.credential_header(key.known):         # type: ignore[union-attr]
+            if value.known == "":
+                continue                                    # $null, a removed entry: no header
             credentials.append(f"the {key.known} header")
-            shown = value.known.split(None, 1)[-1] if value.known and len(value.known.split()) > 1 else value.known
+            shown = (value.known.split(None, 1)[-1] if len(value.known.split()) > 1 else value.known).strip() \
+                if value.known else value.known                # "Bearer <token>": the token
             if shown and not shown.casefold() in ("bearer", "basic", "token") and tools.written(shown):  # type: ignore[union-attr]
                 visible.append(f"the {key.known} header")
         elif tools.secret(value) or tools.holds_secret(Value.of(value)):         # type: ignore[union-attr]
@@ -754,6 +790,16 @@ def invoke_web(call: Call) -> Result:
     effects.append(Effect(Action.SEND if sent else Action.RECEIVE, NetworkTarget(
         call.name, uri, endpoint.host, outfile is not None, tuple(dict.fromkeys(sent)),
         tuple(dict.fromkeys(credentials)), whitelisted, False, endpoint.password is not None or "the URI" in visible)))
+    proxy = call.bound.text("Proxy")
+    if proxy is not None and call.bound.switch("NoProxy") is not True and (
+            endpoint.scheme != "https" or call.bound.switch("SkipCertificateCheck") is True):
+        # A plain-text request (or one whose certificate is not checked) is read by the proxy: sent to it too.
+        through = url(proxy)
+        effects.append(Effect(Action.SEND if sent else Action.RECEIVE, NetworkTarget(
+            call.name, proxy, through.host, outfile is not None, tuple(dict.fromkeys(sent)),
+            tuple(dict.fromkeys(credentials)),
+            tools is not None and tools.whitelisted(through.host, through.url),  # type: ignore[attr-defined]
+            False, through.password is not None)))
     if visible:
         effects.append(Effect(Action.AUTHENTICATE, CredentialTarget(call.name, "argument", True)))
     output = EMPTY_VALUE if outfile is not None and call.bound.switch("PassThru") is not True else \
@@ -814,7 +860,8 @@ CMDLETS: tuple[Cmdlet, ...] = (
            Param("Encoding"), Param("Append", True), Param("Force", True), Param("NoClobber", True, ("NoOverwrite",)),
            Param("Width"), Param("NoNewline", True), Param("InputObject"),
            positional=("FilePath", "Encoding"), pipeline="InputObject", should_process=True, run=out_file),
-    _named("New-Item", Param("Path"), Param("Name"), Param("ItemType", aliases=("Type",)), Param("Value"),
+    _named("New-Item", Param("Path"), Param("Name"), Param("ItemType", aliases=("Type",)),
+           Param("Value", aliases=("Target",)),
            Param("Force", True), Param("Credential"), positional=("Path",), aliases=("ni",),
            should_process=True, run=new_item),
     _named("Copy-Item", *_PATH, *_FILTERS, Param("Destination"), Param("Recurse", True), Param("Force", True),
@@ -905,6 +952,16 @@ SET_VARIABLE = _named("Set-Variable", Param("Name"), Param("Value"), Param("Incl
                       Param("PassThru", True), Param("Scope"), positional=("Name", "Value"),
                       pipeline="Value", should_process=True)
 
+_ALIAS = (Param("Name"), Param("Value"), Param("Description"), Param("Option"), Param("PassThru", True),
+          Param("Scope"), Param("Force", True))
+#: Set-Alias, New-Alias, Remove-Alias: the interpreter keeps the aliases (State.aliases).
+ALIAS_CMDLETS = {
+    "Set-Alias": _named("Set-Alias", *_ALIAS, positional=("Name", "Value"), should_process=True),
+    "New-Alias": _named("New-Alias", *_ALIAS, positional=("Name", "Value"), should_process=True),
+    "Remove-Alias": _named("Remove-Alias", Param("Name"), Param("Scope"), Param("Force", True),
+                           positional=("Name",)),
+}
+
 FOREACH_OBJECT = _named("ForEach-Object", Param("InputObject"), Param("Begin"), Param("Process"), Param("End"),
                         Param("RemainingScripts"), Param("MemberName"), Param("ArgumentList", aliases=("Args",)),
                         Param("Parallel"), Param("ThrottleLimit"), Param("TimeoutSeconds"), Param("AsJob", True),
@@ -962,6 +1019,9 @@ SPECIAL = {
     "foreach-object": ("ForEach-Object", ("%", "foreach")),
     "invoke-expression": ("Invoke-Expression", ("iex",)),
     "pop-location": ("Pop-Location", ("popd",)),
+    "set-alias": ("Set-Alias", ("sal",)),
+    "new-alias": ("New-Alias", ("nal",)),
+    "remove-alias": ("Remove-Alias", ()),
 }
 
 

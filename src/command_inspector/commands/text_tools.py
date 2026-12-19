@@ -6,6 +6,7 @@ import posixpath
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..core.numbers import parse_int
 from ..core.state import Status
 from ..core.text import EMPTY, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
@@ -22,8 +23,8 @@ def _ranges(spec: str) -> list[tuple[int, int | None]] | None:
     for piece in spec.split(","):
         start, dash, end = piece.partition("-")
         try:
-            low = int(start) if start else 1
-            high = (int(end) if end else None) if dash else low
+            low = parse_int(start) if start else 1
+            high = (parse_int(end) if end else None) if dash else low
         except ValueError:
             return None
         if low < 1:

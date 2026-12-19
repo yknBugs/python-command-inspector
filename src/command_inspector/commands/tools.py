@@ -14,12 +14,15 @@ import ntpath
 import posixpath
 import re
 
+from ..core.numbers import parse_int
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind, Stat
 from ..core.network import Endpoint
+from ..core.paths import FsPath, link_destination
 from ..core.state import Status
 from ..core.targets import CredentialTarget, SystemTarget, UnknownReason, UnknownTarget
 from ..core.text import Arg, Text, TextKind
+from ..core.network import split_once
 from ..core.values import EMPTY_VALUE, Value
 from .base import CodeRun, CommandResult, Invocation, argv_run, broken, information, unmodeled_options
 from .cat import read_target
@@ -39,7 +42,7 @@ def _unknown(call: Invocation, what: str, *, possible: bool = False) -> Effect:
 def _kind(call: Invocation, text: Text) -> FileKind | None:
     target = call.paths.target(text)
     path = getattr(target, "path", None)
-    info = call.fs.stat(path) if path is not None and not isinstance(path, str) else None
+    info = call.fs.stat(path) if isinstance(path, FsPath) else None
     return info.kind if isinstance(info, Stat) else None
 
 
@@ -79,7 +82,8 @@ def _destinations(call: Invocation, operands: list[Arg], directory: Arg | None, 
 
 class Ln:
     """``ln [-s] TARGET LINK``: creates a link; ``-f`` replaces what is at
-    LINK."""
+    LINK. Paths under the link then name paths under TARGET (a symbolic
+    link's relative TARGET is relative to the link's folder)."""
     names = frozenset({"ln"})
 
     def run(self, call: Invocation) -> CommandResult:
@@ -95,10 +99,16 @@ class Ln:
         if pairs is None:
             pairs = [(parsed.operands[0], _base(parsed.operands[0].text))]
         force = bool(parsed.has("-f", "--force"))
+        symbolic = bool(parsed.has("-s", "--symbolic"))
         result = CommandResult(status=Status.UNKNOWN)
-        for _, link in pairs:
-            result.effects.append(Effect(Action.CREATE, call.paths.target(link), created=FileKind.FILE,
-                                         force=force, clobbers=force))
+        for source, link in pairs:
+            pointed = call.paths.resolve(link_destination(link, source.text, symbolic, "/"))
+            info = call.fs.stat(pointed) if isinstance(pointed, FsPath) else None
+            kind = info.kind if isinstance(info, Stat) else None
+            result.effects.append(Effect(Action.CREATE, call.paths.target(link),
+                                         created=FileKind.DIRECTORY if kind is FileKind.DIRECTORY else FileKind.FILE,
+                                         force=force, clobbers=force,
+                                         link=pointed if isinstance(pointed, FsPath) else None))
         return result
 
 
@@ -343,7 +353,7 @@ class Patch:
         if parsed.has("--dry-run"):
             return result
         level = parsed.value("-p", "--strip")
-        count = int(level.known) if level is not None and level.known is not None and level.known.isdigit() else None
+        count = parse_int(level.known) if level is not None and level.known is not None and level.known.isdigit() else None
         folder = parsed.value("-d", "--directory")
         output = parsed.value("-o", "--output")
 
@@ -533,6 +543,20 @@ class Parallel:
         if not command:
             result.effects.append(_unknown(call, "commands read from its input"))
             return result
+        if all(a.known is not None and not a.spread for a in command):
+            # parallel joins the command's words with spaces and runs the line in a shell
+            # (parallel 'rm -rf {}' and parallel rm -rf are the same): {} and its forms become the
+            # argument, which is appended when no word names it.
+            line = " ".join(a.known or "" for a in command)
+            placeholder = re.compile(r"\{(\.|/|//|/\.|#|%)?\}")
+            code = placeholder.sub(lambda m: f'"${{{_PARALLEL_FORMS.index(m.group(1) or "")+1}}}"', line)
+            if code == line:
+                code += ' "$1"'
+            items = list(listed) if listed is not None and not files and len(listed) <= 16 and \
+                all(a.known is not None and not a.spread for a in listed) else [None]
+            for value in items:
+                result.runs.append(CodeRun(code, language="bash", positional=_parallel_forms(value)))
+            return result
         item = Arg(Text.opaque(TextKind.ANY, "an argument parallel substitutes"))
         replaced = any("{" in (a.known or "") for a in command)
         words = [item if replaced and a.known is not None and re.fullmatch(r"\{[^}]*\}", a.known) else a
@@ -549,6 +573,23 @@ class Parallel:
             run = [value if w is item else w for w in words]
             result.runs.append(argv_run(tuple(run if replaced else run + [value])))
         return result
+
+
+_PARALLEL_FORMS = ("", ".", "/", "//", "/.", "#", "%")
+
+
+def _parallel_forms(arg: Arg | None) -> tuple[Value, ...]:
+    """$1... for parallel's {} {.} {/} {//} {/.} {#} {%} of one argument."""
+    known = arg.known if arg is not None else None
+    if known is None:
+        whole = Value.opaque(TextKind.ANY, "an argument parallel substitutes") if arg is None else Value.of(arg.text)
+        part = Value.opaque(TextKind.ANY, "part of an argument parallel substitutes")
+        return (whole, part, part, part, part, Value.opaque(TextKind.SAFE, "a job number"),
+                Value.opaque(TextKind.SAFE, "a job slot"))
+    base = posixpath.basename(known)
+    return (Value.literal(known), Value.literal(posixpath.splitext(known)[0]), Value.literal(base),
+            Value.literal(posixpath.dirname(known) or "."), Value.literal(posixpath.splitext(base)[0]),
+            Value.opaque(TextKind.SAFE, "a job number"), Value.opaque(TextKind.SAFE, "a job slot"))
 
 
 _FD_FLAGS = "HIusiFgaLlp01qh"
@@ -1078,6 +1119,14 @@ class Rustc:
         codegen = [v.known for v in parsed.options.get("-C", []) + parsed.options.get("--codegen", []) if v is not None]
         if any(c is None or c.startswith(("linker", "link-arg", "link-args", "llvm-args")) for c in codegen):
             result.effects.append(_unknown(call, "a linker or code generator option"))
+        for crate in parsed.options.get("--extern", []):
+            # NAME=PATH: a procedural macro (a dynamic library) runs while compiling; an .rlib does not.
+            path = split_once(crate.text, "=") if crate is not None else None
+            known = path[1].known if path is not None else None
+            if path is not None and (known is None or not known.endswith(".rlib")):
+                library = known is not None and known.endswith((".so", ".dylib", ".dll"))
+                result.effects.append(_unknown(call, f"the crate {path[1].describe()} given with --extern",
+                                               possible=not library))
         output = parsed.value("-o")
         if output is not None:
             destination = output.text
@@ -1143,9 +1192,10 @@ class Javac:
             return broken(call, "no source files")
         processors = any(n in options for n in ("-processor", "-processorpath", "--processor-path",
                                                  "--processor-module-path"))
-        if processors or ("-proc" not in options and any(n in options for n in ("-cp", "-classpath", "--class-path"))):
-            if not (options.get("-proc") and options["-proc"].known == "-proc:none"):  # type: ignore[union-attr]
-                result.effects.append(_unknown(call, "annotation processors", possible=not processors))
+        off = options.get("-proc") is not None and options["-proc"].known == "-proc:none"  # type: ignore[union-attr]
+        if not off and (processors or any(n in options for n in ("-cp", "-classpath", "--class-path"))):
+            # -proc:only and -proc:full run them as without the option.
+            result.effects.append(_unknown(call, "annotation processors", possible=not processors))
         folder = options.get("-d")
         for source in sources:
             read_target(call, source.text, result)

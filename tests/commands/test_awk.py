@@ -168,3 +168,11 @@ def test_text_the_lexer_rejects(source):
 def test_comments_and_strings_hide_constructs():
     found = scan(tokenize('# system("rm -rf /")\nBEGIN { print "system(\\"x\\")" }'))
     assert found.runs == [] and found.files == []
+
+
+@pytest.mark.parametrize("program", ["BEGIN{ if (\u00e9) print }", "BEGIN{ print 1\u00b2 }", "BEGIN{ x\u0663 = 1 }"])
+def test_a_character_awk_does_not_know_is_not_understood(program):
+    # Names and numbers are ASCII; gawk rejects the rest.
+    with pytest.raises(NotUnderstood):
+        tokenize(program)
+    assert rules(f"awk '{program}'") == ["execution.unknown-option"]

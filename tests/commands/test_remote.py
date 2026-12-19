@@ -239,3 +239,13 @@ def test_from_windows(shell):
     assert ("file.delete.critical", "ssh", "prod") in remote('ssh prod "rm -rf /etc"', shell)
     assert remote("adb shell pm uninstall com.example.app", shell) == [("android.app-uninstall", "android", None)]
     assert ("file.delete.critical", "container", "web") in remote("docker exec web rm -rf /etc", shell)
+
+
+@pytest.mark.parametrize("line", ["ssh -N host < a.txt", "ssh -n host < a.txt", "ssh -N -L 8080:x:80 host < a.txt"],
+                         ids=["no-command", "null-input", "forward"])
+def test_ssh_that_does_not_read_its_input_sends_nothing(line):
+    assert "network.upload" not in {f.rule for f in findings(line)}
+
+
+def test_ssh_running_a_shell_sends_its_input():
+    assert "network.upload" in {f.rule for f in findings("ssh host < a.txt")}

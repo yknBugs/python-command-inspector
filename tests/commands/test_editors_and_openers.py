@@ -40,3 +40,7 @@ def test_editors(line, shell, expected):
 ])
 def test_openers(line, shell, expected):
     assert rules(line, shell) == expected
+
+
+def test_an_editor_on_an_unresolved_path():
+    assert rules("vim $FILE") == ["file.read.unresolved", "file.write.unresolved"]

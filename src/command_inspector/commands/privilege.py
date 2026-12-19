@@ -137,6 +137,9 @@ class Sudo:
                                              Value.opaque(TextKind.ANY, f"text edited in {word.describe()}")))
             return result
         if parsed.has("-v", "--validate") and not words:
+            # Only refreshes the cached credentials: nothing runs with more rights (a later sudo
+            # command is judged itself). A password given on stdin is still exposed.
+            result.effects = [e for e in result.effects if e.action is not Action.ELEVATE]
             return result
         login = parsed.has("-i", "--login")
         directory = parsed.value("-D", "--chdir")

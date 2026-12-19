@@ -17,11 +17,13 @@ analyzed (``\\i``, ``source``, ``.read``, ``:r``), output files are written
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
-from ..core.effects import Action, Effect
+from ..core.effects import Action, Effect, Reach
+from ..core.network import marked, url
 from ..core.state import Status
-from ..core.targets import CredentialTarget, SqlTarget
+from ..core.targets import CredentialTarget, SqlTarget, UnknownReason, UnknownTarget
 from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
 from .base import CodeRun, CommandResult, Invocation, information, unmodeled_options
@@ -88,6 +90,11 @@ class _Run:
         self.depth = 0
 
     def change(self, operation: str, objects=(), kind="statement", flags=frozenset(), reason=None) -> None:
+        if operation == "sql-unprocessed":
+            # A nested statement the SQL layer does not process (languages/sql.py).
+            self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(
+                UnknownReason.UNRESOLVED_SYNTAX, f"SQL {reason} statement inside another"), reach=Reach.POSSIBLE))
+            return
         self.effects.append(Effect(Action.DATABASE, SqlTarget(self.call.name, operation, tuple(objects), kind,
                                                               frozenset(flags), reason, self.database)))
 
@@ -141,7 +148,8 @@ class _Run:
         kept = []
         for line in text.split("\n"):
             stripped = line.strip()
-            word, _, rest = stripped.partition(" ")
+            # The command word ends at any blank (.shell<TAB>rm ...).
+            word, rest = (stripped.split(None, 1) + [""])[:2] if stripped else ("", "")
             rest = rest.strip()
             argument = Text.literal(rest.strip("'\""))
             if name == "psql" and stripped.startswith("\\"):
@@ -183,6 +191,7 @@ class _Run:
         return "\n".join(kept)
 
     def sqlite_dot(self, word: str, rest: str) -> None:
+        word = _sqlite_command(word)
         argument = Text.literal(rest.strip("'\""))
         if word in (".shell", ".system") and rest:
             self.runs.append(CodeRun(rest))
@@ -212,11 +221,14 @@ class _Run:
                                                                      f"sqlite3: the extension {rest}")))
 
     def copy(self, rest: str) -> None:
+        # \copy (SELECT ... FROM t) TO 'f': the query's own FROM is not the direction.
+        head = _query_length(rest)
         lowered = rest.lower()
         for direction in (" from ", " to "):
-            if direction in lowered:
-                table = rest[:lowered.index(direction)].strip().split("(")[0].strip()
-                where = rest[lowered.index(direction) + len(direction):].strip().split()[0].strip("'\"")
+            at = lowered.find(direction, head)
+            if at >= 0:
+                table = rest[:at].strip().split("(")[0].strip() or "(query)"
+                where = rest[at + len(direction):].strip().split()[0].strip("'\"")
                 if where.lower() in ("stdin", "stdout", "pstdin", "pstdout"):
                     return
                 if where.lower() == "program":
@@ -230,6 +242,28 @@ class _Run:
                                                Value.opaque(TextKind.ANY, "table rows")))
                 return
         self.unresolved("unsupported_statement")
+
+
+def _query_length(text: str) -> int:
+    """The length of a leading parenthesized query (``(SELECT ...)``), quotes
+    and nested parentheses included; 0 without one."""
+    stripped = text.lstrip()
+    if not stripped.startswith("("):
+        return 0
+    depth, quote = 0, None
+    for index, char in enumerate(stripped):
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return len(text) - len(stripped) + index + 1
+    return len(text)
 
 
 def _parse(call: Invocation, spec: _Spec):
@@ -292,10 +326,33 @@ def sql_code(call: Invocation, source: str, dialect: str | None = None) -> Comma
     """What the SQL ``source`` changes, statement by statement, in ``dialect``
     (sqlglot's name: postgres, mysql, sqlite, tsql...; None: generic). No
     client runs it, so no client command (``\\!``, ``.shell``) is read."""
+    if len(source.encode("utf-8", "surrogatepass")) > call.limits.source_bytes:
+        return CommandResult(effects=[Effect(Action.UNKNOWN, UnknownTarget(
+            UnknownReason.BUDGET_EXCEEDED, f"SQL: source exceeds {call.limits.source_bytes} bytes"))],
+            status=Status.UNKNOWN, stdout=Value.opaque(TextKind.ANY, "query results"))
     run = _Run(call, _Spec(set(), set(), set(), set(), set(), dialect=dialect))      # type: ignore[arg-type]
     run.sql(Text.literal(source))
     return CommandResult(effects=run.effects, runs=run.runs, status=Status.UNKNOWN,
                          stdout=Value.opaque(TextKind.ANY, "query results"))
+
+
+_CONNINFO_PASSWORD = re.compile(r"(?:^|\s)password\s*=\s*(?:'(?:[^'\\]|\\.)+'|[^\s']+)", re.IGNORECASE)
+
+
+def _connection_password(text: Text) -> bool:
+    """A PostgreSQL connection string written with a password: a URI's
+    ``user:PASSWORD@`` or its ``?password=``, or ``password=`` in key=value
+    form. A password from a variable is not written in the command."""
+    value = marked(text)
+    if re.match(r"(?i)postgres(?:ql)?://", value):
+        endpoint = url(text)
+        if endpoint.password == "visible":
+            return True
+        query = value.partition("?")[2]
+        return any(p.casefold().startswith("password=") and len(p) > 9 and "\x00" not in p[9:]
+                   for p in query.split("&"))
+    match = _CONNINFO_PASSWORD.search(value)
+    return match is not None and "\x00" not in match.group(0)
 
 
 class SqlClient:
@@ -321,8 +378,15 @@ class SqlClient:
             run.database = operands[0].text
         elif call.name in ("psql", "mysql", "mariadb") and operands and run.database is None:
             run.database = operands[0].text
+        if call.name == "psql":
+            # A connection string holds a password: postgres://user:PASSWORD@host/db, "password=PASSWORD".
+            connections = [*operands, *(v for n, v in options if n in spec.database and v is not None)]
+            if any(_connection_password(c.text) for c in connections):
+                run.effects.append(Effect(Action.AUTHENTICATE, CredentialTarget(call.name, "argument", True)))
         for name, value in options:
-            if name in spec.passwords | {"-p", "--password"} and value is not None and value.known != "":
+            # -p is the password only for mysql (psql's port; sqlcmd's statistics flag).
+            if (name in spec.passwords or name == "-p" and call.name in ("mysql", "mariadb")) and \
+                    value is not None and value.known != "":
                 run.effects.append(Effect(Action.AUTHENTICATE, CredentialTarget(call.name, "argument", True)))
             if name in spec.outputs | spec.appends and value is not None:
                 if call.name == "psql" and name in ("-L", "--log-file") and \
@@ -365,3 +429,20 @@ class SqlClient:
 
 class WindowsSqlClient(SqlClient):
     platform = "windows"
+
+
+# sqlite3 takes a dot-command by a prefix of its name (.sh is .shell): each
+# command the model handles, with the shortest prefix taken as it (counting
+# the dot; shorter ones name a command checked before it, .s is .schema). The
+# lengths err short: a prefix read as one of these is analyzed, not missed.
+_SQLITE_ABBREVIATIONS = ((".shell", 3), (".system", 3), (".output", 2), (".once", 3), (".log", 4), (".load", 3),
+                         (".read", 4), (".import", 3), (".backup", 4), (".save", 3), (".restore", 4))
+
+
+def _sqlite_command(word: str) -> str:
+    """The dot-command a word names: itself, or the command it abbreviates."""
+    lowered = word.lower()
+    for name, shortest in _SQLITE_ABBREVIATIONS:
+        if lowered == name or (len(lowered) >= shortest and name.startswith(lowered)):
+            return name
+    return word

@@ -92,8 +92,21 @@ def test_a_pipeline_still_needs_a_separator():
 
 def test_a_colon_value_follows_the_parameter_text():
     [command] = parse("git clone --filter=blob:none -x:$v").root.statements[0].elements
-    assert [(e.text, e.value is not None) for e in command.elements[1:] if hasattr(e, "text")][-2:] == [
-        ("--filter=blob:", True), ("-x:", True)]
+    assert [(e.text, e.value is not None) for e in command.elements[1:] if hasattr(e, "text")] == [("-x:", True)]
+
+
+@pytest.mark.parametrize("source, expected", [
+    # Two dashes never start a parameter: the word is an argument, and a comma continues it as an array.
+    ("git clone --filter=blob:none", "(cmd git clone --filter=blob:none)"),
+    ("nvidia-smi --format=csv,noheader", "(cmd nvidia-smi (, --format=csv noheader))"),
+])
+def test_a_double_dash_word_is_an_argument(source, expected):
+    check(source, expected)
+
+
+def test_a_comma_after_a_parameter_is_a_syntax_error():
+    # -x=a is the parameter "x=a"; PowerShell reports a missing argument at the comma.
+    assert parse("tool -x=a,b").errors
 
 
 def test_unicode_quotes_are_quotes():
@@ -236,3 +249,19 @@ def test_nesting_budget():
 def test_byte_budget():
     with pytest.raises(SourceTooLarge):
         parse("x" * 100, Limits(source_bytes=10))
+
+
+def test_a_surrogate_escape_is_the_replacement_character():
+    from command_inspector import Analyzer, MemoryEvidence
+    from command_inspector.core.paths import PathStyle
+    analyzer = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    line = '"`u{D800}" | Out-File C:\\Windows\\x.txt'
+    analyzer.analyze_json(line, "C:\\w", shell="pwsh").encode("utf-8")      # no lone surrogate in the report
+    [write] = [e for e in analyzer.trace(line, "C:\\w", shell="pwsh").effects if e.action.value == "write"]
+    assert "\ufffd" in write.content.describe()
+
+
+@pytest.mark.parametrize("source", ["<# unclosed", "echo a <# x", "if (1) { <# x", "$(<# x"],
+                         ids=["start", "after", "block", "subexpression"])
+def test_an_unclosed_block_comment_is_a_syntax_error(source):
+    assert "missing end of block comment" in [e.description for e in parse(source).errors]

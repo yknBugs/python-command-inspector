@@ -11,6 +11,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..core.numbers import parse_int, parse_wrapped
+
 _TOKEN = re.compile(r"\s*(?:(0[xX][0-9a-fA-F]+|[0-9]+#[0-9a-zA-Z@_]+|[0-9]+)|([A-Za-z_][A-Za-z0-9_]*)|"
                     r"(\*\*=?|<<=|>>=|\+\+|--|&&|\|\||<=|>=|==|!=|<<|>>|[-+*/%&^|]=|[-+*/%<>&^|!~?:=(),]))")
 _MASK = (1 << 64) - 1
@@ -66,15 +68,23 @@ def _tokenize(expression: str) -> list[str]:
     return tokens
 
 
+def _quotient(left: int, right: int) -> int:
+    """Integer division rounding toward zero, as C (and bash) divides: exact
+    for 64-bit values, which a float quotient is not."""
+    quotient = abs(left) // abs(right)
+    return quotient if (left < 0) == (right < 0) else -quotient
+
+
 def _number(token: str) -> int:
+    """A constant's value, wrapped to 64 bits as bash reads it (any length)."""
     if token.lower().startswith("0x"):
-        return int(token, 16)
+        return _wrap(parse_wrapped(token[2:], 16))
     if "#" in token:
         base, digits = token.split("#", 1)
-        return int(digits, int(base))
+        return _wrap(parse_wrapped(digits, parse_int(base)))
     if len(token) > 1 and token.startswith("0"):
-        return int(token, 8)
-    return int(token)
+        return _wrap(parse_wrapped(token, 8))
+    return _wrap(parse_wrapped(token))
 
 
 class _Parser:
@@ -83,6 +93,10 @@ class _Parser:
         self.position = 0
         self.assignments: list[tuple[str, int | None]] = []
         self.local: dict[str, int | None] = {}
+        # Inside the side of && || ?: that is not taken nothing is assigned (and no error is raised);
+        # inside one that may be taken, what is assigned is unknown.
+        self.skipping = 0
+        self.uncertain = 0
 
     def peek(self) -> str | None:
         return self.tokens[self.position] if self.position < len(self.tokens) else None
@@ -100,6 +114,10 @@ class _Parser:
         return self.lookup(name)
 
     def assign(self, name: str, value: int | None) -> int | None:
+        if self.skipping:
+            return value
+        if self.uncertain:
+            value = None
         self.local[name] = value
         self.assignments.append((name, value))
         return value
@@ -123,14 +141,28 @@ class _Parser:
             return self.assign(token, self.apply(following[:-1], current, right))
         return self.ternary()
 
+    def branch(self, parse, taken: bool | None):  # type: ignore[no-untyped-def]
+        """Parse one side of && || ?:, run only when ``taken`` (None: maybe)."""
+        if taken is False:
+            self.skipping += 1
+        elif taken is None:
+            self.uncertain += 1
+        try:
+            return parse()
+        finally:
+            if taken is False:
+                self.skipping -= 1
+            elif taken is None:
+                self.uncertain -= 1
+
     def ternary(self) -> int | None:
         condition = self.binary(1)
         if self.peek() != "?":
             return condition
         self.take("?")
-        when_true = self.assignment()
+        when_true = self.branch(self.assignment, None if condition is None else bool(condition))
         self.take(":")
-        when_false = self.assignment()
+        when_false = self.branch(self.assignment, None if condition is None else not condition)
         if condition is None:
             return when_true if when_true == when_false else None
         return when_true if condition else when_false
@@ -143,10 +175,18 @@ class _Parser:
                 return left
             self.take()
             # ** is right associative; everything else is left associative.
-            right = self.binary(_BINARY[operator] + (0 if operator == "**" else 1))
+            level = _BINARY[operator] + (0 if operator == "**" else 1)
+            if operator in ("&&", "||"):
+                # The right side runs only when the left does not decide: 0 && ..., 1 || ...
+                taken = None if left is None else (left != 0) == (operator == "&&")
+                right = self.branch(lambda level=level: self.binary(level), taken)
+            else:
+                right = self.binary(level)
             left = self.apply(operator, left, right)
 
     def apply(self, operator: str, left: int | None, right: int | None) -> int | None:
+        if self.skipping:
+            return None                     # not evaluated: no division by zero either
         if operator == "&&" and left == 0 or operator == "||" and left not in (0, None):
             return 0 if operator == "&&" else 1
         if left is None or right is None:
@@ -160,8 +200,8 @@ class _Parser:
             "<=": lambda: int(left <= right), ">": lambda: int(left > right), ">=": lambda: int(left >= right),
             "<<": lambda: left << (right & 63), ">>": lambda: left >> (right & 63), "+": lambda: left + right,
             "-": lambda: left - right, "*": lambda: left * right,
-            "/": lambda: int(left / right), "%": lambda: left - right * int(left / right),
-            "**": lambda: left ** right if right >= 0 else _raise("negative exponent"),
+            "/": lambda: _quotient(left, right), "%": lambda: left - right * _quotient(left, right),
+            "**": lambda: pow(left, right, 1 << 64) if right >= 0 else _raise("negative exponent"),  # 64 bits, as bash
         }[operator]()
         return _wrap(result)
 

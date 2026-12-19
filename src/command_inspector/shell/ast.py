@@ -55,6 +55,7 @@ class Param:
     replacement: Word | None = None
     subscript: Word | None = None    # ${name[index]}
     elements: str | None = None      # ${name[@]} or ${name[*]}: "@" or "*"
+    bare: bool = False               # $name, without braces: brace expansion may lengthen the name
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +132,7 @@ class Redirect:
     target: Word | None         # file, descriptor number or "-"; None for heredocs
     body: Word | None           # heredoc body or herestring word
     span: Span
+    fd_var: str | None = None   # {name}>file: bash opens a new descriptor and puts its number in $name
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,10 +188,13 @@ class AndOr:
 
 @dataclass(frozen=True, slots=True)
 class Sequence:
-    """Commands run one after another. ``background`` items run asynchronously."""
+    """Commands run one after another. ``background`` items run asynchronously.
+    ``lines``: which items start a new line (Bash reads, and expands the
+    aliases of, a line at a time); empty when not known."""
     items: tuple[Node, ...]
     background: tuple[bool, ...]
     span: Span
+    lines: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +230,7 @@ class ForIn:
     items: tuple[Word, ...] | None   # None: ``for x; do`` iterates "$@"
     body: Node
     span: Span
+    select: bool = False             # ``select x in ...``: a menu; each line read picks an item
 
 
 @dataclass(frozen=True, slots=True)

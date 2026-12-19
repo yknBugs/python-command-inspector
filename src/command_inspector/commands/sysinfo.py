@@ -17,6 +17,7 @@ from ..core.targets import SystemTarget
 from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
 from .base import CommandResult, Invocation, broken, information, unmodeled_options
+from .cat import listed_names
 from .options import OptionSpec, parse
 
 
@@ -163,13 +164,16 @@ class Du:
             return unmodeled_options(call, parsed.unknown)
         if parsed.has("--help", "--version"):
             return information(call)
-        effects = [Effect(Action.READ, call.paths.target(v.text)) for name in ("-X", "--exclude-from", "--files0-from")
+        effects = [Effect(Action.READ, call.paths.target(v.text)) for name in ("-X", "--exclude-from")
                    for v in parsed.options.get(name, []) if v is not None and v.known != "-"]
+        result = CommandResult(effects=effects, stdout=Value.opaque(TextKind.ANY, "disk usage"), status=Status.UNKNOWN)
         operands = [a.text for a in parsed.operands] or [Text.literal(".")]
         if parsed.has("--files0-from"):
-            operands = []          # the names come from the file
-        effects += [Effect(Action.LIST, call.paths.target(text)) for text in operands]
-        return CommandResult(effects=effects, stdout=Value.opaque(TextKind.ANY, "disk usage"), status=Status.UNKNOWN)
+            # The names come from the file (or standard input).
+            operands = [name for v in parsed.options.get("--files0-from", []) if v is not None
+                        for name in listed_names(call, v, result, call.limits.arguments)]
+        result.effects += [Effect(Action.LIST, call.paths.target(text)) for text in operands]
+        return result
 
 
 _HOSTNAME = OptionSpec.of("aAbdfiIsyVh", "F", long_flags=(

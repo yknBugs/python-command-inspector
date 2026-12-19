@@ -58,6 +58,25 @@ def test_case_fallthrough(run):
     assert lines(result, "delete") == ["delete /work/a.txt", "delete /work/b.txt"]
 
 
+def test_case_continue_matching_tests_the_next_patterns(run):
+    result = run("case a in a) rm a.txt;;& b) rm b.txt;;& *) rm dir;; esac", FILES)
+    assert lines(result, "delete") == ["delete /work/a.txt", "delete /work/dir"]
+
+
+def test_case_continue_matching_reaches_a_catch_all_surely(run):
+    # Whether a) ran or not, *) is tested next and matches.
+    assert lines(run("case $X in a) rm a.txt;;& *) rm b.txt;; esac", FILES), "delete") == [
+        "delete /work/a.txt [possible]", "delete /work/b.txt"]
+    # Unless a) may leave first.
+    assert lines(run("case $X in a) exit;;& *) rm b.txt;; esac", FILES), "delete") == [
+        "delete /work/b.txt [possible]"]
+
+
+def test_a_last_case_item_may_end_with_fallthrough(run):
+    assert lines(run("case a in a) rm a.txt;& esac; rm b.txt", FILES), "delete") == [
+        "delete /work/a.txt", "delete /work/b.txt"]
+
+
 def test_for_over_known_words_unrolls(run):
     result = run("for f in a.txt b.txt; do rm $f; done", FILES)
     assert lines(result, "delete") == ["delete /work/a.txt", "delete /work/b.txt"]
@@ -126,3 +145,79 @@ def test_continue_in_a_c_style_for_still_runs_the_update(run):
 def test_a_c_style_for_header_part_may_hold_several_expressions(run):
     result = run('j=/etc; for ((i=0,j=1;i<1;i++,j++)); do rm -rf "/work/x$j"; done', FILES)
     assert lines(result, "delete") == ["delete /work/x1 (recursive)"]
+
+
+@pytest.mark.parametrize("line", [
+    "select x in a; do rm -rf /etc; done",
+    "select f in /etc /usr; do rm -rf $f; break; done",
+    "f(){ select x; do rm -rf /etc; done; }; f a",
+])
+def test_a_select_body_may_run_with_any_item(run, line):
+    assert "delete /etc (recursive) [possible]" in lines(run(line, FILES), "delete")
+
+
+def test_select_sets_the_item_or_nothing_and_reply(run):
+    outputs = lines(run("select x in a b; do echo $x $REPLY; break; done"), "output")
+    assert outputs[0] == "output stderr <- '<any menu of select x>'"
+    assert "output stdout <- 'a <nonempty line read by select>\\n' [possible]" in outputs
+    assert "output stdout <- '<nonempty line read by select>\\n' [possible]" in outputs   # a number not in the menu
+
+
+def test_select_with_no_items_does_nothing(run):
+    assert lines(run("select x; do rm -rf /etc; done")) == []
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('x=1; ((0 && (x=0))); [ "$x" = 1 ] && rm -f a.txt', ["delete /work/a.txt"]),   # 0 && ...: not evaluated
+    ('x=1; ((1 || (x=0))); [ "$x" = 1 ] && rm -f a.txt', ["delete /work/a.txt"]),
+    ('x=1; ((1 ? 0 : (x=0))); [ "$x" = 1 ] && rm -f a.txt', ["delete /work/a.txt"]),
+    ('x=1; ((1 && (x=0))); [ "$x" = 1 ] && rm -f a.txt', []),
+    ("((0 && 1/0)) || rm -f a.txt", ["delete /work/a.txt"]),                        # no division error
+], ids=["and", "or", "ternary", "taken", "no-error"])
+def test_arithmetic_short_circuits(run, line, expected):
+    assert lines(run(line, FILES), "delete") == expected
+
+
+def test_arithmetic_on_an_unknown_condition_may_assign(run):
+    result = run('x=1; u=$RANDOM; ((u && (x=0))); [ "$x" = 1 ] && rm -f a.txt', FILES)
+    assert [e.reach.value for e in result.effects if e.action.value == "delete"] == ["possible"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('! x=/work/a.txt; rm -f "$x"', ["delete /work/a.txt"]),          # one command: runs in this shell
+    ("! if true; then rm -f a.txt; fi", ["delete /work/a.txt"]),
+    ("! { rm -f a.txt; }", ["delete /work/a.txt"]),
+    ("! { true; } && rm -f a.txt", []),
+    ("! { false; } && rm -f a.txt", ["delete /work/a.txt"]),
+    ("! while false; do :; done || rm -f a.txt", ["delete /work/a.txt"]),      # status 0, negated
+], ids=["assignment", "if", "group", "negated-true", "negated-false", "while"])
+def test_negation(run, line, expected):
+    assert lines(run(line, FILES), "delete") == expected
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("[ a b c ] || rm -f a.txt", ["delete /work/a.txt"]),       # bash: too many arguments, status 2
+    ("[ a b c ] && rm -f a.txt", []),
+    ("if [ a b c ]; then :; else rm -f a.txt; fi", ["delete /work/a.txt"]),
+], ids=["or", "and", "if"])
+def test_a_test_bash_rejects_fails_and_the_line_goes_on(run, line, expected):
+    assert lines(run(line, FILES), "delete") == expected
+
+
+@pytest.mark.parametrize("command", [
+    "time exec > s.sh\necho 'rm -rf /etc'\nbash s.sh",
+    "time -p exec > s.sh; echo 'rm -rf /etc'; bash s.sh",
+    "time { exec > s.sh; }\necho 'rm -rf /etc'\nbash s.sh",
+    "! exec > s.sh\necho 'rm -rf /etc'\nbash s.sh",
+], ids=["time", "time-p", "time-group", "negated"])
+def test_exec_redirections_stay_after_time_and_negation(run, command):
+    assert "delete /etc (recursive)" in lines(run(command, FILES))
+
+
+@pytest.mark.parametrize("command", [
+    "time ( rm -rf /etc )", "time ! rm -rf /etc", "time -p if true; then rm -rf /etc; fi",
+    "time for i in 1; do rm -rf /etc; done", "f() { time ( rm -rf /etc ); }; f",
+], ids=["subshell", "negated", "if", "for", "in-function"])
+def test_time_runs_a_compound_command(run, command):
+    result = run(command, FILES)
+    assert "delete /etc (recursive)" in lines(result) and not result.diagnostics

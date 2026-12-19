@@ -81,3 +81,17 @@ def test_a_possibly_readonly_variable_may_keep_its_old_value(run, command):
 
 def test_an_arithmetic_write_to_an_exported_variable_changes_the_environment(run):
     assert lines(run("for ((PATH=0;0;)); do :; done", FILES), "set") == ["set PATH <- '0'"]
+
+
+
+@pytest.mark.parametrize("change", ["read X <<< /work/safe", "printf -v X /work/safe", "for X in /work/safe; do :; done",
+                                    "mapfile -t X <<< /work/safe"], ids=["read", "printf", "for", "mapfile"])
+def test_builtins_cannot_change_a_variable_made_readonly(change, run):
+    # Each fails with "X: readonly variable"; X keeps "/".
+    result = run(f'X=/; readonly X; {change}; rm -rf "$X"')
+    assert lines(result, "delete") == ["delete / (recursive)"]
+
+
+def test_a_variable_that_may_be_readonly_keeps_both_values(run):
+    result = run('X=/; [ -n "$A" ] && readonly X; read X <<< /work/safe; rm -rf "$X"')
+    assert "delete / (recursive)" in [line.replace(" [possible]", "") for line in lines(result, "delete")]

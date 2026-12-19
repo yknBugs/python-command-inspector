@@ -317,6 +317,9 @@ def _append(base: FsPath, rest: Text, style: PathStyle) -> ResolvedPath:
     if components is None:
         return UnresolvedPath(style, _joined(base, rest, style), UnresolvedReason.UNKNOWN_SEPARATOR)
     parts = list(base.parts)
+    # Above an unknown home folder (~/..) is a folder of any depth (/usr,
+    # /home/u, /data/data/com.termux/files/usr): the path is unresolved.
+    escaped = False
     for component in components:
         if style is PathStyle.WINDOWS:
             component = _windows_component(component)
@@ -326,11 +329,18 @@ def _append(base: FsPath, rest: Text, style: PathStyle) -> ResolvedPath:
         if known == "..":
             if parts:
                 parts.pop()
+            elif base.root == HOME_ROOTS[style]:
+                escaped = True
             continue
         if _may_name_a_dot_entry(component):
             # ".*" can match ".." in some shells, which would leave the directory.
             return UnresolvedPath(style, _joined(base, rest, style), UnresolvedReason.DOT_PATTERN)
         parts.append(component)
+    if escaped:
+        text = Text.opaque(TextKind.ANY, "possible path")
+        for part in parts:
+            text = text + Text.literal(style.separator) + part
+        return UnresolvedPath(style, text, UnresolvedReason.UNKNOWN_START)
     return FsPath(style, base.root, tuple(parts))
 
 
@@ -345,3 +355,17 @@ def _may_name_a_dot_entry(component: Text) -> bool:
     pattern = "".join(s.pattern if isinstance(s, Glob) else "".join(f"[{c}]" for c in s) if isinstance(s, str)
                       else "*" for s in component.segments)
     return fnmatch.fnmatchcase(".", pattern) or fnmatch.fnmatchcase("..", pattern)
+
+
+def link_destination(link: Text, destination: Text, relative_to_link: bool, separators: str) -> Text:
+    """The path a link points to, as the working folder sees it: a relative
+    symbolic link's target is relative to the link's own folder."""
+    known, link_known = destination.known, link.known
+    if not relative_to_link or known is None or link_known is None:
+        return destination
+    if known[:1] in ("/", "\\") or (len(known) >= 2 and known[1] == ":"):
+        return destination                       # absolute: /etc, \\server\share, C:\Windows (or C:x)
+    cut = max(link_known.rfind(c) for c in separators)
+    if cut < 0:
+        return destination
+    return Text.literal(link_known[:cut + 1]) + destination

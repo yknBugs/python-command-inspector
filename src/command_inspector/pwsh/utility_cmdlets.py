@@ -98,7 +98,10 @@ def tee_object(call: Call) -> Result:
     file (or saved in a variable) and passed on."""
     effects = _write_to(call, ("FilePath", "LiteralPath"), "the pipeline input",
                         append=call.bound.switch("Append") is True)
-    return Result(effects, output=call.piped if call.piped is not None else _opaque(call), status=Status.UNKNOWN)
+    output = call.piped if call.piped is not None else _opaque(call)
+    name = call.bound.text("Variable")
+    return Result(effects, output=output, status=Status.UNKNOWN,
+                  variables=[(name, output)] if name is not None else [])
 
 
 def split_path(call: Call) -> Result:

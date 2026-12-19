@@ -7,6 +7,7 @@ line); otherwise it is unresolved. Only the files named are read.
 """
 from __future__ import annotations
 
+from ..core.numbers import parse_int
 from ..core.state import Status
 from ..core.text import Arg, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
@@ -48,7 +49,7 @@ def _select(text: Text, name: str, count: str, by_bytes: bool) -> Text | None:
     digits = count.lstrip("+-")
     if not digits.isdigit():
         return None
-    n = int(digits)
+    n = parse_int(digits)
     if by_bytes:
         data = known.encode()
         if name == "head":

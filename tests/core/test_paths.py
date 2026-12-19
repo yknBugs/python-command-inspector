@@ -111,3 +111,26 @@ def test_windows_raw_disks(text):
 @pytest.mark.parametrize("text", ["COM1", r"out\lpt2.txt", "PRN", "AUX", "CONIN$"])
 def test_windows_reserved_names_are_devices(text):
     assert isinstance(_classify(text, WINDOWS, "C:\\work"), DeviceTarget)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("rm -rf ~/../../etc", "delete <any possible path>/etc (recursive)"),
+    ("rm -rf $HOME/../etc", "delete <any possible path>/etc (recursive)"),
+    ("rm -rf ~/a/../../x/../etc", "delete <any possible path>/etc (recursive)"),
+    ("rm -rf ~/..", "delete <any possible path> (recursive)"),
+    ("rm -rf ~/a/../.ssh", "delete ~/.ssh (recursive)"),
+], ids=["above", "home-variable", "above-then-down", "parent", "inside"])
+def test_above_an_unknown_home_is_any_path(line, expected):
+    # A home folder may be at any depth (/usr, /home/u, /data/data/com.termux/files/usr).
+    from command_inspector import Analyzer, MemoryEvidence
+    effects = Analyzer(evidence=MemoryEvidence({})).trace(line, "/w", env={}).effects
+    assert [e.describe() for e in effects if e.action.value == "delete"] == [expected]
+
+
+def test_above_an_unknown_windows_home_is_any_path():
+    from command_inspector import Analyzer, MemoryEvidence
+    evidence = MemoryEvidence({}, style=WINDOWS)
+    effects = Analyzer(evidence=evidence).trace(r"Remove-Item -Recurse ~\..\..\Windows", "C:\\w", shell="pwsh",
+                                                env={}).effects
+    assert [e.describe() for e in effects if e.action.value == "delete"] == [
+        "delete <any possible path>\\Windows (recursive)"]

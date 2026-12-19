@@ -116,6 +116,16 @@ def parse(args: tuple[Arg, ...], spec: OptionSpec) -> Parsed:
             else:
                 parsed.unknown.append(name)
             continue
+        if len(text) > 2 and (text in spec.flags or text in spec.valued):
+            # A long name written with one dash, as declared (xclip's -selection, -out).
+            if text in spec.flags:
+                parsed.options.setdefault(text, []).append(None)
+            elif index < len(words):
+                parsed.options.setdefault(text, []).append(words[index])
+                index += 1
+            else:
+                parsed.unknown.append(text)
+            continue
         # Clustered short options: -rf, -d' ', -n5
         position = 1
         while position < len(text):

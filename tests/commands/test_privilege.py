@@ -29,7 +29,7 @@ def deletes(line, shell="bash"):
 
 @pytest.mark.parametrize("line, shell, program, user", [
     ("sudo ls", "bash", "sudo", "root"), ("sudo -u bob ls", "bash", "sudo", "bob"),
-    ("sudo --user=bob ls", "bash", "sudo", "bob"), ("sudo -s", "bash", "sudo", "root"), ("sudo -v", "bash", "sudo", "root"),
+    ("sudo --user=bob ls", "bash", "sudo", "bob"), ("sudo -s", "bash", "sudo", "root"),
     ("su", "bash", "su", "root"), ("su - bob", "bash", "su", "bob"), ("su -l bob -c ls", "bash", "su", "bob"),
     ("runuser -u bob -- ls", "bash", "runuser", "bob"), ("doas ls", "bash", "doas", "root"),
     ("doas -u bob ls", "bash", "doas", "bob"), ("pkexec", "bash", "pkexec", "root"), ("run0 ls", "bash", "run0", "root"),
@@ -51,7 +51,7 @@ def test_windows_pwsh_runs_windows_programs():
 
 
 @pytest.mark.parametrize("line, shell", [
-    ("sudo -l", "bash"), ("sudo -k", "bash"), ("sudo -K", "bash"), ("sudo -V", "bash"), ("sudo -h", "bash"),
+    ("sudo -l", "bash"), ("sudo -v", "bash"), ("sudo --validate", "bash"), ("sudo -k", "bash"), ("sudo -K", "bash"), ("sudo -V", "bash"), ("sudo -h", "bash"),
     ("sudo --help", "bash"), ("su --help", "bash"), ("doas -L", "bash"), ("pkexec --version", "bash"),
     ("runas /?", "cmd"), ("runas /trustlevel:0x20000 notepad", "cmd"),      # fewer rights, not more
     ("gsudo -i Medium dir", "cmd"), ("gsudo status", "cmd"), ("gsudo config CacheMode Auto", "cmd"),

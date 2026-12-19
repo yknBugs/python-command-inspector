@@ -227,7 +227,7 @@ A clean analysis still returns a complete report, with `num_findings` 0 and an e
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.6.1', 'rule_catalog_version': '2.33.0',
+{'schema_version': '2.0', 'analyzer_version': '2.6.37', 'rule_catalog_version': '2.34.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -304,8 +304,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.6.1",
-  "rule_catalog_version": "2.33.0",
+  "analyzer_version": "2.6.37",
+  "rule_catalog_version": "2.34.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [

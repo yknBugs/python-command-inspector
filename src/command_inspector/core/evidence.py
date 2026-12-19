@@ -178,15 +178,23 @@ class MemoryEvidence:
                  executables: frozenset[str] = frozenset()):
         self.style = style
         self.entries: dict[str, bytes | None] = {}
+        self.children: dict[str, dict[str, str]] = {}   # a folder's key: its names, by their folded form
         for raw, content in files.items():
             path = parse_absolute(raw, style)
             if path is None or path.key() is None:
                 raise ValueError(f"MemoryEvidence paths must be absolute: {raw!r}")
             self.entries[path.key()] = content.encode() if isinstance(content, str) else content  # type: ignore[index]
-            parent = path
-            while not parent.is_root:
-                parent = parent.parent
-                self.entries.setdefault(parent.key(), None)  # type: ignore[arg-type]
+            # Each ancestor's key (as FsPath.key() gives it), built from its parent's.
+            keys, known = [style.fold(path.root)], path.root
+            for index, part in enumerate(path.parts):
+                known += (style.separator if index else "") + (part.known or "")
+                keys.append(style.fold(known))
+            for index, part in enumerate(path.parts):
+                name = part.known or ""
+                self.children.setdefault(keys[index], {}).setdefault(style.fold(name), name)
+                if index + 1 < len(path.parts):
+                    self.entries.setdefault(keys[index + 1], None)
+            self.entries.setdefault(keys[0], None)
         self.executables = {self._key(p) for p in executables}
 
     def _key(self, path: str) -> str | None:
@@ -224,11 +232,7 @@ class MemoryEvidence:
         directory = parse_absolute(path, self.style)
         if directory is None:
             return Unavailable.ERROR
-        names = []
-        for key in self.entries:
-            entry = parse_absolute(key, self.style)
-            if entry is not None and not entry.is_root and entry.parent.key() == directory.key():
-                names.append(entry.parts[-1].known or "")
+        names = sorted(self.children.get(directory.key() or "", {}).values())
         if len(names) > limit:
             return Unavailable.BUDGET
         return tuple(sorted(names))
@@ -287,6 +291,17 @@ class Evidence:
             yield
         finally:
             self._lowered -= 1
+
+    @contextmanager
+    def raised(self) -> Iterator[None]:
+        """Undo one ``lowered`` (when one is in effect): code a file starts
+        that the same reader reads at the same depth."""
+        step = 1 if self._lowered else 0
+        self._lowered -= step
+        try:
+            yield
+        finally:
+            self._lowered += step
 
     def _admit(self, known: str) -> bool:
         """Whether one more distinct path may be asked about."""
