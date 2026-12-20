@@ -585,6 +585,11 @@ class NvidiaSmi:
         return _result(call, *(effects or [_read("hardware")]))
 
 
+class WindowsNvidiaSmi(NvidiaSmi):
+    """``nvidia-smi.exe``: the same program on Windows."""
+    platform = "windows"
+
+
 class Javap:
     """``javap CLASS...``: prints class files; reads the ones named by path."""
     names = frozenset({"javap"})

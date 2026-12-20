@@ -11,6 +11,7 @@ from .catalog import Level, Rule, RULES, catalog
 from .processes import process_findings
 from .system import system_findings
 from .android import android_findings
+from .infrastructure import infrastructure_findings
 from .privilege import command_secret_findings, credential_write_findings, privilege_findings
 from .network import network_findings
 from .git import git_findings
@@ -79,8 +80,9 @@ def _by_remote(effects: Iterable[Effect]) -> list[tuple[Remote, tuple[Effect, ..
 
 def _remote_data(remote: Remote) -> dict:
     """Where it runs: ``remote_run`` true (``remote`` is taken: git's remote
-    name), ``remote_kind`` (ssh, container, android) and ``remote_target``
-    (the host, container or image, device; null for the default one)."""
+    name), ``remote_kind`` (ssh, container, android, wsl) and ``remote_target``
+    (the host, container or image, device, WSL distribution; null for the
+    default one)."""
     return {"remote_run": True, "remote_kind": remote.kind, "remote_target": remote.target}
 
 
@@ -127,4 +129,5 @@ def _findings(effects: tuple[Effect, ...], classifier: TargetClassifier, enabled
         + github_findings(effects, enabled) \
         + sql_findings(effects, enabled) \
         + content_findings(effects, classifier, enabled) \
-        + android_findings(effects, classifier, enabled)
+        + android_findings(effects, classifier, enabled) \
+        + infrastructure_findings(effects, classifier, enabled)

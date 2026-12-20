@@ -142,6 +142,26 @@ class GitPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class InfrastructurePolicy:
+    """What makes an infrastructure operation sensitive: regular
+    expressions searched (case-insensitively) in ``PROGRAM OPERATION
+    OPTION-NAMES...`` (``aws ssm get-parameter --name --with-decryption``).
+    ``sensitive_resources``: reading one is
+    infrastructure.resource.sensitive-read, changing one
+    infrastructure.resource.sensitive-change. ``sensitive_config``: the
+    same for the tool's own settings and credentials
+    (infrastructure.config.sensitive-*)."""
+    sensitive_resources: tuple[re.Pattern[str], ...] = ()
+    sensitive_config: tuple[re.Pattern[str], ...] = ()
+
+    def resource(self, text: str) -> bool:
+        return any(pattern.search(text) for pattern in self.sensitive_resources)
+
+    def config(self, text: str) -> bool:
+        return any(pattern.search(text) for pattern in self.sensitive_config)
+
+
+@dataclass(frozen=True, slots=True)
 class AndroidPolicy:
     """Android settings (``settings put NAMESPACE KEY VALUE``) by what they
     do, as regular expressions matching the whole name, case-insensitively,
@@ -406,6 +426,7 @@ class Policy:
     credentials: CredentialPolicy = CredentialPolicy()
     git: GitPolicy = GitPolicy()
     android: AndroidPolicy = AndroidPolicy()
+    infrastructure: InfrastructurePolicy = InfrastructurePolicy()
     environment: EnvironmentPolicy = EnvironmentPolicy()
     content: ContentPolicy = ContentPolicy()
     code: CodePolicy = CodePolicy()
@@ -523,6 +544,15 @@ def _build(document: Mapping[str, Any]) -> Policy:
             android[key] = tuple(re.compile(p, re.IGNORECASE) for p in dict.fromkeys(section[key]))
         except re.error as error:
             raise PolicyError(f"invalid android.{key} entry: {error}") from None
+    section = document["infrastructure"]
+    if set(section) != {"sensitive_resources", "sensitive_config"}:
+        raise PolicyError("infrastructure needs exactly sensitive_resources, sensitive_config")
+    infrastructure = {}
+    for key in ("sensitive_resources", "sensitive_config"):
+        try:
+            infrastructure[key] = tuple(re.compile(p, re.IGNORECASE) for p in dict.fromkeys(section[key]))
+        except re.error as error:
+            raise PolicyError(f"invalid infrastructure.{key} entry: {error}") from None
     section = document["environment"]
     if set(section) != {"quiet_changed", "quiet_output"}:
         raise PolicyError("environment needs exactly quiet_changed, quiet_output")
@@ -561,8 +591,8 @@ def _build(document: Mapping[str, Any]) -> Policy:
                       MappingProxyType(hooks))
     # Read-only views: one Policy can be shared by many analyzers safely.
     return Policy(MappingProxyType(devices), MappingProxyType(variables), PathPolicy(**lists), commands,
-                  network, credentials, GitPolicy(sensitive), AndroidPolicy(**android), environment,
-                  ContentPolicy(injection), code)
+                  network, credentials, GitPolicy(sensitive), AndroidPolicy(**android),
+                  InfrastructurePolicy(**infrastructure), environment, ContentPolicy(injection), code)
 
 
 _COMMAND_KEYS = ("file_operations", "silent", "tools", "windows_executable_extensions", "windows_binary_extensions",

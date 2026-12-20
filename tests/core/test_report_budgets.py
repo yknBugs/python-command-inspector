@@ -30,9 +30,9 @@ def test_each_rule_keeps_its_first_findings_and_counts_the_rest():
 
 
 def test_a_rule_under_its_limit_is_not_cut():
-    data = analyze("rm /etc/a; rm /etc/b; apt install x", findings_per_rule=2)
+    data = analyze("rm /etc/a; rm /etc/b; kubectl get pods", findings_per_rule=2)
     assert "omitted_findings" not in data
-    data = analyze("rm /etc/a; rm /etc/b; rm /etc/c; apt install x", findings_per_rule=2)
+    data = analyze("rm /etc/a; rm /etc/b; rm /etc/c; kubectl get pods", findings_per_rule=2)
     assert sum(f["rule"] == "execution.tool-invoked" for f in data["findings"]) == 1
     assert "execution.tool-invoked" not in data["omitted_findings"]
 

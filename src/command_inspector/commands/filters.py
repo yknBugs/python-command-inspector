@@ -1,6 +1,6 @@
 """Programs that read files (or their input) and print text computed from
 them, and programs that only print or query: tr, od, xxd, base64, column,
-paste, jq, seq, expr, dmesg, getent, tree, ... Their output is unresolved
+paste, jq, seq, expr, getent, tree, ... Their output is unresolved
 text: what they compute is not simulated (as with awk). Effects are the
 files they read and write, and system queries.
 
@@ -148,11 +148,6 @@ TOOLS: tuple[Tool, ...] = (
                                               "--apropos --raw-escapes --where --usage --show-options",
                                               "--file --node --output --directory --section --locale --manpath"),
          ARGS, writes=("-o", "--output")),
-    Tool(("dmesg",), _spec("CcDdEeFHkLlPrSTtuwxW", "fFlLnsS", "--clear --read-clear --console-off --show-delta "
-                           "--console-on --reltime --human --kernel --nopager --raw --syslog --ctime --notime "
-                           "--userspace --follow --follow-new --decode --noescape --json",
-                           "--facility --file --level --console-level --buffer-size --time-format --color --since "
-                           "--until"), NONE, report="kernel log"),
     Tool(("getent",), _spec("is", "s", "--no-idn --no-addrconfig", "--service"), ARGS, report="accounts", minimum=1),
     # getconf NAME [PATH], getconf -a [PATH]: PATH names a filesystem whose limits are asked; no file is read.
     Tool(("getconf",), _spec("a", "v"), ARGS, report="system configuration"),

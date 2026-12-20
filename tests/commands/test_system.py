@@ -5,6 +5,8 @@ import pytest
 
 from command_inspector import Analyzer, MemoryEvidence
 from command_inspector.core.effects import Action
+from command_inspector.core.paths import PathStyle
+from command_inspector.rules.catalog import Level
 
 POWER, UMOUNT, READ, WRITE = "system.power-change", "system.umount", "system.drive-read", "system.drive-write"
 FILES = MemoryEvidence({"/w": None, "/mnt": None, "/etc": None})       # the host is never asked
@@ -133,3 +135,50 @@ def test_dd_overwrites_a_file_unless_notrunc(line, expected):
 def test_dd_excl_never_replaces_a_file(line, expected):
     analyzer = Analyzer(evidence=MemoryEvidence({"/w": None, "/w/f": "x"}))
     assert sorted({f.rule for f in analyzer.analyze_report(line, "/w").findings}) == expected
+
+
+MOUNT = "system.mount"
+
+
+@pytest.mark.parametrize("line, target, source", [
+    ("mount /dev/sdb1 /mnt", "/mnt", "/dev/sdb1"), ("mount -t ext4 -o rw /dev/sdb1 /mnt/data", "/mnt/data", "/dev/sdb1"),
+    ("mount /mnt", "/mnt", None), ("mount --bind /w/a /srv/b", "/srv/b", "/w/a"),
+    ("mount -o remount,ro /", "/", None), ("mount --make-private /", "/", None),
+    ("mount -L DATA /mnt", "/mnt", "the filesystem labeled DATA"), ("mount -o loop disk.img /mnt", "/mnt", "disk.img"),
+    ("mount --source /dev/sdc1 --target /mnt", "/mnt", "/dev/sdc1"), ("cd /mnt; mount /dev/sdb1 usb", "/mnt/usb", "/dev/sdb1"),
+    ("mount -a", None, None),
+], ids=["dev", "type", "fstab", "bind", "remount", "propagation", "label", "loop", "named", "relative", "all"])
+def test_mount(line, target, source):
+    [finding] = [f for f in found(line) if f.rule == MOUNT]
+    assert (finding.data["target"], finding.data["source"], finding.data["all"]) == (target, source, target is None)
+    assert finding.level is Level.HIGH
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("mount", ["system.read"]), ("mount -l", ["system.read"]), ("mount -t nfs", ["system.read"]),
+    ("mount -f /dev/sdb1 /mnt", []), ("mount --help", []), ("mount -a", ["file.read.outside-workspace", MOUNT]),
+    ("mount --frob /mnt", ["execution.unknown-option", MOUNT]),
+], ids=["list", "list-l", "list-type", "fake", "help", "all", "unknown"])
+def test_mount_forms(line, expected):
+    assert rules(line) == expected
+
+
+@pytest.mark.parametrize("line, shell, target, source", [
+    ("mount \\\\srv\\share Z:", "cmd", "Z:\\", "\\\\srv\\share"),
+    ("mount -o anon \\\\srv\\share *", "cmd", None, "\\\\srv\\share"),             # the next free drive
+    ("New-PSDrive -Name Z -PSProvider FileSystem -Root \\\\srv\\share -Persist", "pwsh", "Z:\\", "\\\\srv\\share"),
+    ("mount Z FileSystem \\\\srv\\share -Persist", "pwsh", "Z:\\", "\\\\srv\\share"),   # mount: New-PSDrive
+], ids=["nfs", "nfs-free", "psdrive", "alias"])
+def test_windows_mount(line, shell, target, source):
+    analyzer = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    [finding] = [f for f in analyzer.analyze_report(line, "C:\\w", shell=shell).findings if f.rule == MOUNT]
+    assert (finding.data["target"], finding.data["source"], finding.data["all"]) == (target, source, False)
+
+
+@pytest.mark.parametrize("line, shell", [
+    ("mount", "cmd"), ("New-PSDrive -Name P -PSProvider FileSystem -Root C:\\proj", "pwsh"),
+    ("ndr Q FileSystem \\\\s\\x -Persist -WhatIf", "pwsh"),
+], ids=["list", "session-drive", "whatif"])
+def test_windows_mount_quiet(line, shell):
+    analyzer = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    assert MOUNT not in {f.rule for f in analyzer.analyze_report(line, "C:\\w", shell=shell).findings}

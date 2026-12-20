@@ -36,7 +36,7 @@ from ..core.numbers import parse_int
 from ..commands.base import CommandRegistry, Invocation as NativeCall, fewer, run_model, too_many_arguments
 from ..core.effects import Action, Effect, Reach, Span
 from ..core.paths import FsPath, PathStyle, ResolvedPath
-from ..core.evidence import Stat
+from ..core.evidence import FileKind, Stat
 from ..core.state import State, Status, Var, join_states, unknown_var
 from ..core.targets import DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProcessTarget, ProgramTarget, Selection, Stream, SystemTarget, Target, UnknownReason, UnknownTarget, VariableTarget
 from ..core.text import EMPTY, Arg, Glob, Opaque, Text, TextKind
@@ -44,7 +44,7 @@ from ..core.values import EMPTY_VALUE, Value, concat, join_values, widen
 from ..policy import VariablePolicy
 from ..shell.combos import Bindings, NO_BINDINGS, merge, narrow, product, variable_alternatives
 from ..bash.interpreter import _PathTools
-from ..shell.scripts import posix_language, windows_language
+from ..shell.scripts import posix_language, windows_language, wrapper_name
 from ..shell.loops import fixpoint, join_states_all, loop_continue
 from ..shell.coverage import register
 from ..shell.runtime import (run_handed_code, run_in_place, literal_file_name, BufferSink, Context, Io, Jump, JumpKind, NullSink, Outcome, join_outcomes,
@@ -1964,6 +1964,22 @@ class PwshInterpreter:
         return Outcome.of(state, Status.UNKNOWN)
 
     # Native programs ----------------------------------------------------------------------
+    def _with_extension(self, name: str, path: ResolvedPath, state: State) -> tuple[str, ResolvedPath]:
+        """``.\\y`` with no such file is looked up with .ps1 and the extensions
+        of PATHEXT, in order: ``y.bat`` runs. Unless the evidence tells about
+        each one tried, the path stays as written."""
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        if self.ctx.observe(state, ProgramTarget(base, path)) is not FileKind.MISSING:
+            return name, path
+        for extension in (".ps1", ".com", ".exe", ".bat", ".cmd"):
+            candidate = self.ctx.resolve(Text.literal(name + extension), state)
+            kind = self.ctx.observe(state, ProgramTarget(base + extension, candidate))
+            if kind is FileKind.FILE:
+                return name + extension, candidate
+            if kind is None:
+                break
+        return name, path
+
     def _native(self, name: str, elements: list, state: State, io: Io, span: Span, *,
                 path: ResolvedPath | None = None, written: str | None = None, dynamic: str | None = None,
                 site_certain: bool = False, dot: bool = False, piped: Value | None = None) -> Outcome:
@@ -1973,9 +1989,13 @@ class PwshInterpreter:
         base = name.replace("\\", "/").rsplit("/", 1)[-1]
         if path is None and any(c in name for c in self.ctx.style.separators):
             path = self.ctx.resolve(Text.literal(name), state)
+            written = written or name
+            if self.windows and "." not in base:
+                name, path = self._with_extension(name, path, state)
+                base = name.replace("\\", "/").rsplit("/", 1)[-1]
         written = written or name
         lowered = base.casefold().removesuffix(".exe")
-        if lowered == "cmd" and self.nested is not None:
+        if lowered == "cmd" and self.nested is not None and self.ctx.style is PathStyle.WINDOWS:
             lines = _cmd_command_lines(args)
             line = lines[0] if lines else None
             if line is not None:
@@ -2035,6 +2055,8 @@ class PwshInterpreter:
                 state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(lowered, None, True, tuple(args))),
                                       command=lowered, span=span)
                 return self.nested("pwsh", source, state, io, span)
+        if self.windows and wrapper_name(base):
+            lowered = wrapper_name(base)                # gradlew.bat: the gradlew model, not its batch code
         model = self.registry.get(lowered, "windows") if self.windows else self.registry.get(base)
         shell = lowered in ("cmd", "powershell", "pwsh") and self.nested is not None
         state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(base, path, model is not None or shell,

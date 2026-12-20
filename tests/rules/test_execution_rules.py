@@ -7,9 +7,9 @@ from command_inspector.core.paths import PathStyle
 from command_inspector.policy import PolicyError, load_policy
 
 POSIX = {"/w/run.sh": "#!/bin/sh\necho hi\n", "/w/plain": "echo hi\n", "/w/app": b"\x7fELF\x02\x01\x00",
-         "/w/notes.txt": "hello", "/w/bin/rm": b"\x7fELF", "/w/d/x": "x", "/usr/bin/apt": b"\x7fELF",
+         "/w/notes.txt": "hello", "/w/bin/rm": b"\x7fELF", "/w/d/x": "x", "/usr/bin/kubectl": b"\x7fELF",
          "/bin/echo": b"\x7fELF"}
-EXECUTABLE = frozenset({"/w/run.sh", "/w/plain", "/w/app", "/w/bin/rm", "/usr/bin/apt", "/bin/echo"})
+EXECUTABLE = frozenset({"/w/run.sh", "/w/plain", "/w/app", "/w/bin/rm", "/usr/bin/kubectl", "/bin/echo"})
 WINDOWS = {r"C:\w\tool.exe": b"MZ", r"C:\w\run.bat": "@echo off", r"C:\w\notes.txt": "x", r"C:\w\d\x": "x",
            r"C:\w\s.ps1": "Write-Output 1"}
 
@@ -34,10 +34,10 @@ def rules(command, shell="bash", effort=Effort.FULL, policy=None):
     # By name.
     ("fossil status", [("unknown-name", "M", False)]),
     ("cat notes.txt; rm -f x; echo hi", []),                       # modeled
-    ("apt install x", [("tool-invoked", "M", False)]),             # listed: not also unknown-name
+    ("kubectl get pods", [("tool-invoked", "M", False)]),         # listed: not also unknown-name
     ("X=fossil; $X log", [("unknown-name", "M", False)]),            # one known value: resolved
     # By path.
-    ("/usr/bin/apt update", [("tool-invoked", "M", False), ("path", "L", False)]),
+    ("/usr/bin/kubectl plan", [("tool-invoked", "M", False), ("path", "L", False)]),
     ("./bin/rm -rf d", [("path", "L", False)]),
     ("/bin/echo hi", [("path", "L", False)]),                      # a builtin's program
     ("./app", [("unknown-binary", "M", False)]),               # ELF
@@ -83,8 +83,8 @@ def test_bash_evidence(command, effort, expected):
     (r".\s.ps1", []),
     (r".\notes.txt", [("not-executable", "L", False)]),
     (r".\nope.exe", [("missing", "L", False)]),
-    ("winget install x", [("tool-invoked", "M", False)]),
-    ("APT.exe install x", [("tool-invoked", "M", False)]),        # case and extension do not matter
+    ("kubectl plan", [("tool-invoked", "M", False)]),
+    ("KUBECTL.exe get pods", [("tool-invoked", "M", False)]),     # case and extension do not matter
     ("Remove-Item x -Frob", [("unknown-option", "M", False)]),
     ("& 'Write-Output \"a'", [("suspicious", "H", False), ("unknown-name", "M", False)]),
     # A known shell; its code is unknown (possible: an empty $cmd runs nothing).
@@ -109,7 +109,7 @@ def test_windows_extensions_need_no_evidence():
     (r".\tool.exe", [("unknown-binary", "M", False)]),
     (r".\run.bat", []),
     (r".\notes.txt", [("not-executable", "L", False)]),
-    ("WINGET.EXE install x", [("tool-invoked", "M", False)]),
+    ("KUBECTL.EXE plan", [("tool-invoked", "M", False)]),
     ("del /z x", [("unknown-option", "M", False)]),
     ("dir /o:n /-c /a:h & rd /s /q d & copy /-y d\\x y", []),
     ("dir /o:n /-c /a:h\nrd /s /q d\ncopy /-y d\\x y", []),       # a newline separates commands too
@@ -127,8 +127,8 @@ def test_finding_data():
     assert path.data["program"] == "rm" and path.data["command"] == "./bin/rm"
     [missing] = findings("/w/nope")
     assert missing.data["path_type"] == "absolute"
-    [tool] = findings("apt update")
-    assert tool.data["description"] == "package manager" and tool.title == "Runs apt: package manager"
+    [tool] = findings("kubectl get pods")
+    assert tool.data["description"] == "orchestration" and tool.title == "Runs kubectl: orchestration"
     [suspicious, _] = findings('"a b; c"')
     assert suspicious.data["reason"] == "whitespace_in_command_name"
 
@@ -162,7 +162,7 @@ BRANCH = 'if [ -n "$X" ]; then a=fossil; else a=ufw; fi; '
     ("pwsh", "if ($x) { $a = 'fossil' } else { $a = 'ufw' }; & $a status", [("unresolved", "M", False)]),
     ("pwsh", "$c = 'fossil'; & $c status", [("unknown-name", "M", False)]),
     ("pwsh", "$c = 'Get-ChildItem'; & $c", []),
-    ("pwsh", '& "$dir\\winget.exe" install x', [("tool-invoked", "M", True), ("path", "L", True)]),
+    ("pwsh", '& "$dir\\kubectl.exe" plan', [("tool-invoked", "M", True), ("path", "L", True)]),
     ("cmd", 'if "%X%"=="1" (set T=fossil) else (set T=ufw)\n%T% x', [("unresolved", "M", False)]),
     ("cmd", "set /p T=\n%T% x", [("unresolved", "M", False)]),
     ("cmd", "set T=fossil\n%T% status", [("unknown-name", "M", False)]),
@@ -445,3 +445,17 @@ def test_code_that_cannot_be_read_is_medium_whether_certain_or_possible(command,
 def test_a_stray_fi_is_a_syntax_error_not_a_command():
     found = {rule for rule, _, _ in rules("echo a; fi")}
     assert "syntax-error" in found and "unknown-name" not in found
+
+
+@pytest.mark.parametrize("command", ["ssh host ls", "mamba install x", "ip addr", "ifconfig"],
+                         ids=["ssh", "mamba", "ip", "ifconfig"])
+def test_a_modeled_command_is_judged_by_its_model_not_the_tool_list(command):
+    assert all(f.rule != "execution.tool-invoked" for f in findings(command))
+
+
+def test_no_listed_tool_has_a_model():
+    from command_inspector.commands import default_registry
+    from command_inspector.policy import DEFAULT_POLICY
+    registry = default_registry()
+    listed = [tool.name for tool in DEFAULT_POLICY.commands.tools]
+    assert [n for n in listed if any(registry.get(n.lower(), p) for p in ("posix", "windows"))] == []

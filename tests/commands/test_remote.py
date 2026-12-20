@@ -249,3 +249,83 @@ def test_ssh_that_does_not_read_its_input_sends_nothing(line):
 
 def test_ssh_running_a_shell_sends_its_input():
     assert "network.upload" in {f.rule for f in findings("ssh host < a.txt")}
+
+
+# wsl: a WSL distribution is another machine; how it mounts the Windows drives is not known.
+
+def wsl(line, shell="cmd"):
+    return remote(line, shell)
+
+
+@pytest.mark.parametrize("shell", ["cmd", "pwsh"])
+@pytest.mark.parametrize("line, expected", [
+    # /tmp/* is whitelisted on any machine, not /tmp itself (as for ssh): working in it reads it.
+    ('wsl bash -c "cd /tmp && ls -la"', [("file.list.outside-workspace", "wsl", None),
+                                         ("file.read.outside-workspace", "wsl", None)]),
+    ("wsl -- ls -la", [("file.list.unresolved", "wsl", None)]),     # its working directory is not known
+    ("wsl rm -rf /etc", [("file.delete.critical", "wsl", None), ("file.delete.outside-workspace", "wsl", None),
+                         ("file.delete.sensitive", "wsl", None)]),
+    ('wsl sh -c "rm -rf /home"', [("file.delete.critical", "wsl", None),
+                                  ("file.delete.outside-workspace", "wsl", None),
+                                  ("file.delete.sensitive", "wsl", None)]),
+    ("wsl -d Ubuntu rm -rf ~/x", [("file.delete.outside-workspace", "wsl", "Ubuntu")]),
+    ("wsl -e rm -rf /etc", [("file.delete.critical", "wsl", None), ("file.delete.outside-workspace", "wsl", None),
+                            ("file.delete.sensitive", "wsl", None)]),
+    ("wsl --shell-type none ls /home", [("file.list.outside-workspace", "wsl", None)]),
+    ("wsl --cd /etc rm -rf x", [("file.delete.outside-workspace", "wsl", None),
+                                ("file.delete.sensitive", "wsl", None)]),
+    ("wsl -u root id", [("system.privilege-escalation", "wsl", None), ("system.read", "wsl", None)]),
+    ("wsl rm -rf /tmp/x", []),                                       # whitelisted
+    ('wsl echo "rm -rf /etc"', []),                                  # echo prints the words: nothing runs
+], ids=["bash-c", "dashdash", "rm", "sh-c", "distro", "exec", "shell-none", "cd", "user", "tmp", "echo"])
+def test_wsl_runs_its_command_line_in_a_distribution(line, expected, shell):
+    assert wsl(line, shell) == expected
+
+
+def test_wsl_findings_say_remote():
+    found = findings("wsl rm -rf /etc", "pwsh")
+    assert found and all(f.data["remote_run"] and "remote" in f.data["labels"] for f in found)
+    assert local("wsl rm -rf /etc", "pwsh") == []
+
+
+def test_wsl_keeps_the_quotes_of_the_windows_command_line():
+    # The words are handed to the Linux shell as one line: "a b" stays one word there.
+    assert wsl('wsl rm -rf "/srv/my app"') == [("file.delete.outside-workspace", "wsl", None)]
+    assert wsl('wsl bash -c "rm -rf /srv/app; ls /home"') == [("file.delete.outside-workspace", "wsl", None),
+                                                              ("file.list.outside-workspace", "wsl", None)]
+
+
+def test_wsl_without_a_command_line_is_a_session():
+    # A shell there, reading what is typed: not known (as an ssh session).
+    assert wsl("wsl") == [("execution.code-unavailable", "wsl", None)]
+    assert wsl("echo 'rm -rf /etc' | wsl", "pwsh") == [("file.delete.critical", "wsl", None),
+                                                     ("file.delete.outside-workspace", "wsl", None),
+                                                     ("file.delete.sensitive", "wsl", None)]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("wsl -l -v", ["system.read"]), ("wsl --status", ["system.read"]), ("wsl --version", []),
+    ("wsl --shutdown", ["system.power-change"]), ("wsl -t Ubuntu", ["system.power-change"]),
+    ("wsl --unregister Ubuntu", ["system.package-uninstall"]), ("wsl --install -d Ubuntu", ["system.package-install"]),
+    ("wsl --update", ["system.package-change"]), ("wsl --set-default Ubuntu", ["system.settings-change"]),
+    ("wsl --set-version Ubuntu 2", ["system.settings-change"]),
+    ("wsl --export Ubuntu D:\\u.tar", ["file.write.outside-workspace", "system.read"]),
+    ("wsl --import Deb D:\\deb D:\\deb.tar", ["file.read.outside-workspace", "file.write.outside-workspace",
+                                             "system.package-install"]),
+    ("wsl --mount \\\\.\\PHYSICALDRIVE1", ["execution.unknown-option"]),
+    ("wsl --unregister", ["execution.broken"]),
+], ids=["list", "status", "version", "shutdown", "terminate", "unregister", "install", "update", "set-default",
+        "set-version", "export", "import", "mount", "incomplete"])
+def test_wsl_management(line, expected):
+    assert local(line, "cmd") == expected
+
+
+def test_wsl_is_a_windows_program_and_wsl_exe_is_reached_from_inside_wsl():
+    assert local("wsl rm -rf /etc") == ["execution.unknown-name"]            # bash on Linux: no wsl
+    assert wsl("wsl.exe rm -rf /etc", "bash") == [("file.delete.critical", "wsl", None),
+                                                  ("file.delete.outside-workspace", "wsl", None),
+                                                  ("file.delete.sensitive", "wsl", None)]
+
+
+def test_wsl_code_that_is_not_known_is_judged_here():
+    assert local('wsl $env:CMD', "pwsh") == ["execution.code-unavailable"]

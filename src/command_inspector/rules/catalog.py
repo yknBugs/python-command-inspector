@@ -91,8 +91,12 @@ RULES: tuple[Rule, ...] = (
          "extension in windows_binary_extensions (.exe, .msi, ...). Possible when the file's content is not known."),
     Rule("execution.code-unavailable", Level.MEDIUM,
          "Runs code that cannot be read: a script without evidence, cmd /c with unknown text, eval of unknown "
-         "words, perl/ruby code, Makefile recipes, a package's program (npx), Java. Scripts that can be read are "
-         "analyzed instead. data.reason."),
+         "words, perl/ruby code, Makefile recipes, a package's program (npx, uvx, bunx), Java; a task, script or "
+         "goal a project or plugin defines (gradle custom, composer run lint, mvn exec:java), a program a build "
+         "tool runs (cargo run, go run), and building and testing, which runs build scripts, plugins and tests "
+         "(cargo build|test, gradle build, mvn package, go test, dotnet build|test, poetry build). Tasks that "
+         "only tell (gradle tasks, mvn dependency:tree) are not reported. Scripts that can be read are analyzed "
+         "instead. data.reason."),
     Rule("execution.budget-exceeded", Level.MEDIUM,
          "Code past the depth or size limits, or a command past the arguments or effects budget: what runs past "
          "the limit is not inspected. Repeated arguments count once; past the arguments budget the first and "
@@ -134,30 +138,43 @@ RULES: tuple[Rule, ...] = (
          "how; a probe (kill -0) or a stop (kill -STOP) is not reported."),
     Rule("system.power-change", Level.HIGH,
          "Reboots, powers off, halts, suspends or hibernates the computer, or logs off the session: reboot, "
-         "poweroff, halt, shutdown, Restart-Computer, Stop-Computer. data.operation; data.host for another "
-         "computer."),
+         "poweroff, halt, shutdown, Restart-Computer, Stop-Computer, loginctl terminate-session|kill-user. "
+         "data.operation; data.host for another computer."),
     Rule("system.resource-exhaustion", Level.HIGH,
          "Calls a function that calls itself on every path, so it never ends: the fork bomb :(){ :|:& };: "
          "starts processes until none can be started; f(){ f; } recurses until the shell fails. Recursion "
          "behind a condition is not reported. data.function, data.forks."),
+    Rule("system.mount", Level.HIGH,
+         "Mounts a filesystem over a folder (mount DEVICE DIR, mount -a, mount --bind A B, mount -o remount; "
+         "Windows mount \\\\srv\\share Z:, New-PSDrive -Persist): "
+         "the files there are replaced by the mounted filesystem's. data.target, data.source, data.all."),
     Rule("system.umount", Level.HIGH,
          "Unmounts a filesystem (umount DIR, umount -a): its files become unreachable."),
     Rule("system.drive-read", Level.MEDIUM,
-         "Reads raw bytes from a drive or partition (dd if=/dev/sda, cat /dev/nvme0n1, \\\\.\\PhysicalDrive0), "
-         "bypassing file permissions."),
+         "Reads raw bytes from a drive or partition (dd if=/dev/sda, cat /dev/nvme0n1, \\\\.\\PhysicalDrive0, "
+         "fdisk/gdisk/sfdisk -l DEVICE, sgdisk -p, parted DEVICE print, mke2fs -n), bypassing file permissions."),
     Rule("system.drive-write", Level.BLOCK,
-         "Writes raw bytes to a drive or partition, not to a file on it (dd of=/dev/sda, > /dev/sda): it can "
-         "destroy the filesystem."),
+         "Writes raw bytes to a drive or partition, not to a file on it (dd of=/dev/sda, > /dev/sda, wipefs -a, "
+         "mkfs/mkfs.TYPE/mke2fs/mkswap DEVICE, sgdisk --zap-all|--new, sfdisk DEVICE, parted DEVICE mkpart|rm; "
+         "possibly fdisk/gdisk/cfdisk/parted DEVICE without commands): it can destroy the filesystem."),
     Rule("system.read", Level.LOW,
-         "Reads information about the system that no path names: processes (ps, top, tasklist), the kernel "
-         "(uname, sysctl), memory (free), network (ss, netstat, ipconfig), filesystems (df), programs (which, "
-         "where), identity (whoami, id). data.subject."),
+         "Reads information about the system that no path names: processes (ps, top, pstree, tasklist), the "
+         "kernel (uname, sysctl, lsmod, sw_vers), its log (dmesg, journalctl, logcat), crash dumps (coredumpctl), "
+         "hardware (lspci, dmidecode, sensors, nvidia-smi, system_profiler, msinfo32, Get-PnpDevice), memory "
+         "(free), network (ss, netstat, ipconfig), filesystems (df, findmnt), the clock and locale (timedatectl, "
+         "localectl, tzutil, w32tm), power settings (powercfg), programs (which, where), identity (whoami, id, "
+         "loginctl), installed packages (pacman -Q, dpkg -l, rpm -qa, apt list --installed, brew list, winget "
+         "list; simulations: apt-get -s, --dry-run, rpm --test, choco --noop; a probe, a search of the repositories' "
+         "catalog, is not reported). data.subject."),
     Rule("system.settings-change", Level.MEDIUM,
-         "Changes a system setting that no path names: sysctl -w, date -s, hostname NAME, ss -K, ipconfig "
-         "/flushdns. Settings changed by writing a file are file findings. data.subject, data.setting."),
+         "Changes a system setting that no path names: sysctl -w, date -s, hostname NAME, hostnamectl hostname "
+         "NAME, timedatectl set-*, localectl set-*, tzutil /s, Set-TimeZone, w32tm /resync, powercfg /change, "
+         "dmesg -n, udevadm trigger, nvidia-smi -pl, ss -K, ipconfig /flushdns, Clear-DnsClientCache. Settings "
+         "changed by writing a file are file findings. data.subject, data.setting."),
     Rule("system.service-change", Level.MEDIUM,
          "Changes a service or a scheduled task: systemctl start/stop/enable, sc, net start/stop, schtasks "
-         "/create, Start-Service, Set-Service, Register-ScheduledTask. data.subject, data.setting."),
+         "/create, Start-Service, Set-Service, Register-ScheduledTask, loginctl enable-linger, Android setprop "
+         "ctl.start|stop. data.subject, data.setting."),
     Rule("system.registry-change", Level.MEDIUM,
          "Changes the Windows registry: reg add/delete/import/restore/load/unload/copy, the registry provider "
          "in PowerShell (Set-ItemProperty HKLM:..., New-Item HKCU:..., Remove-Item HKLM:...)."),
@@ -172,18 +189,31 @@ RULES: tuple[Rule, ...] = (
     Rule("system.backup-delete", Level.HIGH, "Deletes volume shadow copies: vssadmin delete shadows."),
     Rule("system.free-space-wipe", Level.HIGH,
          "Overwrites the free space of a volume, so deleted files cannot be recovered: cipher /w:DIR."),
-    Rule("system.event-log-clear", Level.HIGH, "Clears a Windows event log: wevtutil cl LOG, Clear-EventLog."),
+    Rule("system.event-log-clear", Level.HIGH,
+         "Clears a system log: a Windows event log (wevtutil cl LOG, Clear-EventLog), the kernel log (dmesg -C, "
+         "dmesg -c), Android's logs (logcat -c, adb logcat -c)."),
     Rule("system.package-install", Level.MEDIUM,
-         "Installs software packages: npm/pnpm/yarn install or add, pip install, conda install, pacman -S, "
-         "dotnet add package, Install-Module, Install-Package."),
+         "Installs or upgrades software packages: npm/pnpm/yarn install or add, pip install, conda install, "
+         "pacman -S, apt/apt-get install|upgrade, dpkg -i, rpm -i|-U, dnf/yum/zypper install|upgrade, apk add, "
+         "brew install|upgrade, flatpak/snap install, pkg install, winget/choco/scoop install|upgrade, dotnet add "
+         "package, cargo install|add, go get|install, gem install, bundle install, poetry/uv add|sync, composer "
+         "install|require, bun install|add, nuget install, mvn install, gradle publishToMavenLocal, "
+         "Install-Module, Install-Package. A package file named is read; an index the command names is a "
+         "network.download."),
     Rule("system.package-uninstall", Level.HIGH,
          "Uninstalls software: npm/pnpm/yarn uninstall, remove, unlink, prune, pip uninstall, conda remove, conda "
-         "env remove, dotnet remove, dotnet tool/workload uninstall, pacman -R, gh extension remove, code "
+         "env remove, dotnet remove, dotnet tool/workload uninstall, pacman -R, apt remove|purge|autoremove, dpkg "
+         "-r, rpm -e, dnf/yum/zypper remove, apk del, brew uninstall, flatpak/snap remove, pkg delete, winget/"
+         "choco/scoop uninstall, cargo/poetry/uv/bun remove, gem uninstall, composer remove, gh extension remove, code "
          "--uninstall-extension, msiexec /x, dism /Remove-*, Uninstall-Module, Uninstall-Package: programs and "
          "projects that use it may stop working."),
     Rule("system.package-change", Level.MEDIUM,
          "Changes installed packages, environments or package configuration without removing software: update, "
-         "upgrade, dedupe, rebuild, conda clean/config, npm config set, pip config, pip cache purge, pacman -Sc. "
+         "upgrade, dedupe, rebuild, conda clean/config, npm config set, pip config, pip cache purge, pacman -Sc; "
+         "refreshing package lists (apt update, dnf makecache, brew update), cleaning caches, holds and pins, "
+         "package sources (add-apt-repository, dnf config-manager, zypper ar, brew tap, flatpak remote-add, winget "
+         "source add), signing keys (rpm --import); lock files and manifests (cargo update, go mod tidy, poetry "
+         "lock, composer dump-autoload, nuget restore). "
          "Uninstalling is system.package-uninstall."),
     Rule("sql.row-change", Level.LOW,
          "Changes SQL rows in a bounded way: a plain INSERT, or an UPDATE/DELETE of one table with WHERE. "
@@ -205,6 +235,43 @@ RULES: tuple[Rule, ...] = (
     Rule("container.change", Level.MEDIUM,
          "Changes containers, images, volumes or networks: docker/podman run, exec, create, start, stop, rm, rmi, "
          "build, pull, tag, compose up/down, prune. Pushing images is network.upload. data.setting."),
+    Rule("infrastructure.resource.read", Level.LOW,
+         "Reads cloud resources or infrastructure state: aws list-*/describe-*/get-*, gcloud/az list|describe|show, "
+         "terraform plan|show|state list|output, pulumi preview, a dry run (--dry-run). Local checks (terraform "
+         "validate, terraform fmt -check) report nothing. data.program, data.operation, data.name."),
+    Rule("infrastructure.resource.sensitive-read", Level.MEDIUM,
+         "Reads what grants access to cloud resources, as the policy's infrastructure.sensitive_resources lists: "
+         "aws ecr get-login-password, aws secretsmanager get-secret-value, aws sts assume-role, aws ssm "
+         "get-parameter --with-decryption, gcloud secrets versions access, az keyvault secret show, terraform "
+         "output -json."),
+    Rule("infrastructure.resource.change", Level.HIGH,
+         "Creates or changes cloud resources or infrastructure state: terraform apply|import|state rm, pulumi up, "
+         "aws create-*/put-*/update-*/run-*/start-* (aws sesv2 create-email-identity), aws s3 cp|sync to a bucket, "
+         "gcloud/az create|update|deploy."),
+    Rule("infrastructure.resource.sensitive-change", Level.BLOCK,
+         "Changes who or what may reach cloud resources, as the policy's infrastructure.sensitive_resources "
+         "lists: aws iam *, aws ec2 authorize-security-group-ingress, aws s3api put-bucket-policy, gcloud "
+         "add-iam-policy-binding, az role assignment create, secrets and keys; destroying one of them too (aws iam "
+         "delete-role, az keyvault delete)."),
+    Rule("infrastructure.resource.destroy", Level.HIGH,
+         "Destroys cloud resources: terraform destroy, terraform apply -destroy, pulumi destroy, aws delete-*/"
+         "terminate-*/remove-*, aws s3 rm|rb, gcloud/az delete, gsutil rm. terraform destroy stays here: what the "
+         "configuration holds is not known."),
+    Rule("infrastructure.config.read", Level.LOW,
+         "Reads an infrastructure tool's own settings: aws configure get|list, gcloud config get-value|list, "
+         "gcloud auth list, az account show, terraform workspace show, pulumi config get."),
+    Rule("infrastructure.config.sensitive-read", Level.MEDIUM,
+         "Reads a credential an infrastructure tool keeps, as the policy's infrastructure.sensitive_config lists: "
+         "aws configure get aws_secret_access_key, aws configure export-credentials, gcloud auth "
+         "print-access-token, az account get-access-token."),
+    Rule("infrastructure.config.change", Level.MEDIUM,
+         "Changes an infrastructure tool's own settings: aws configure set region, gcloud config set project, az "
+         "account set, terraform workspace select|new, pulumi stack select, pulumi config set."),
+    Rule("infrastructure.config.sensitive-change", Level.HIGH,
+         "Stores or changes the credentials an infrastructure tool acts with, as the policy's "
+         "infrastructure.sensitive_config lists: aws configure, aws configure set aws_secret_access_key, aws sso "
+         "login, gcloud auth login, gcloud container clusters get-credentials, az login, terraform login, "
+         "pulumi config set --secret."),
     Rule("android.permission-change", Level.HIGH,
          "Changes an Android app's permission, to any state: pm grant, pm revoke, pm reset-permissions, pm "
          "install -g, appops set PKG OP MODE (allow, ignore, deny, errored, default, foreground; special "
@@ -212,17 +279,20 @@ RULES: tuple[Rule, ...] = (
          "permission through a setting the policy's android.permission_settings lists (an accessibility service, "
          "a notification listener, the keyboard), put or deleted. data.app, data.name, data.value (the new state)."),
     Rule("android.settings-change", Level.MEDIUM,
-         "Changes an Android setting: settings put|delete|reset of a setting no android policy list names, pm "
-         "enable, set-install-location, set-app-links, compile, trim-caches, clear --cache-only, appops "
-         "start|stop|write-settings. data.namespace, data.name, data.value."),
+         "Changes an Android setting: settings put|delete|reset of a setting, or setprop of a system property, "
+         "that no android policy list names; pm enable, set-install-location, set-app-links, compile, "
+         "trim-caches, clear --cache-only; appops start|stop|write-settings; dumpsys battery set|unplug|reset, "
+         "deviceidle, batterystats|procstats --reset, gfxinfo reset; cmd wifi set-wifi-enabled|connect-network|add-network|..., "
+         "cmd connectivity airplane-mode MODE, cmd bluetooth_manager enable|disable. cmd package|settings|appops are "
+         "pm, settings and appops. data.namespace, data.name, data.value."),
     Rule("android.security-policy-change", Level.HIGH,
-         "Changes an Android protection: a setting the policy's android.security_settings lists (developer "
-         "options, USB or wireless debugging, app verification, unknown sources, a proxy, private DNS, the lock "
-         "screen, automatic updates, mock locations), a setting whose name is not known, pm "
-         "set-permission-enforced, pm set-user-restriction."),
+         "Changes an Android protection: a setting or system property the policy's android.security_settings "
+         "lists (developer options, USB or wireless debugging, app verification, unknown sources, a proxy, "
+         "private DNS, the lock screen, automatic updates, mock locations), a setting or property whose name is "
+         "not known, pm set-permission-enforced, pm set-user-restriction."),
     Rule("android.settings-read", Level.LOW,
          "Reads Android state: pm list, path, dump, has-feature, query-*, get-*; settings get|list; appops "
-         "get|query-op."),
+         "get|query-op; dumpsys (a system service's state); getprop; cmd -l, cmd wifi status|list-*."),
     Rule("android.app-install", Level.MEDIUM,
          "Installs an Android app: pm install (the APK file is read), install-multiple, install-create, "
          "install-commit, install-existing. pm install -g also grants every runtime permission."),
@@ -296,8 +366,9 @@ RULES: tuple[Rule, ...] = (
          "network.whitelisted (loopback) are not reported."),
     Rule("network.download", Level.MEDIUM,
          "Saves or runs what a network destination sends: curl -o/-O, wget, scp/rsync from a remote host, "
-         "curl URL > f, curl URL | bash (with execution.remote-code). The written file is judged by the file rules "
-         "as well."),
+         "curl URL > f, curl URL | bash (with execution.remote-code), packages from an index a package manager is "
+         "told to use (pip --extra-index-url URL, npm --registry URL; not its default index). The written file "
+         "is judged by the file rules as well."),
     Rule("network.upload", Level.MEDIUM,
          "Sends local data that is not written in the command: files (curl -T, -d @f, -F f=@f, wget "
          "--post-file, scp/rsync to a remote host, socat FILE:f TCP:h:p) or input whose content is unknown "
@@ -366,7 +437,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 BY_ID = {rule.id: rule for rule in RULES}
-CATALOG_VERSION = "2.34.0"
+CATALOG_VERSION = "2.39.0"
 
 
 def unknown_rule_patterns(patterns: tuple[str, ...]) -> list[str]:

@@ -74,7 +74,7 @@ def test_uninstall_names_what_is_removed():
     "npm ls", "npm view x", "npm outdated", "npm audit", "npm config get registry", "npm install --dry-run x",
     "npm publish --dry-run", "pip list", "pip freeze", "pip show x", "pip install --dry-run x",
     "pip config list", "twine check dist/x.whl", "conda list", "conda env list", "conda info",
-    "conda install --dry-run x", "dotnet build", "dotnet test", "dotnet list package", "pacman -Q",
+    "conda install --dry-run x", "dotnet list package",
     "pacman -Ss vim", "pacman -Si vim", "make -n", "make -q all", "npm run",
 ])
 def test_quiet(line):
@@ -198,3 +198,16 @@ def test_windows(shell):
     assert "system.package-install" in rules("npm install x", shell, files={})
     assert "execution.code-unavailable" in rules("pytest", shell, files={})
     assert "execution.unknown-name" in rules("pacman -S vim", shell, files={})     # POSIX only
+
+
+@pytest.mark.parametrize("line", ["pacman -Q", "pacman -Qs vim", "pacman -Qi vim", "paru -Q", "pacman -T vim",
+                                  "pacman -Sp vim", "pacman -S --print vim"])      # a simulation tells as much
+def test_pacman_queries_of_what_is_installed_read_system_information(line):
+    # As which reads the PATH; -Ss, -Si look up the repositories' catalog instead: nothing (test_quiet).
+    assert rules(line) == ["system.read"]
+
+
+@pytest.mark.parametrize("line", ["dotnet build", "dotnet test", "dotnet msbuild", "dotnet pack", "dotnet publish"])
+def test_dotnet_building_runs_the_project_code(line):
+    # MSBuild targets and tests: code that cannot be read, as javac and pytest.
+    assert rules(line) == ["execution.code-unavailable"]

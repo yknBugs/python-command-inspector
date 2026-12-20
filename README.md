@@ -83,7 +83,8 @@ Three properties keep the report useful rather than noisy:
 | Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones, uploads |
 | Credentials | `--password`, `Authorization:` headers, URL userinfo, secret-shaped literals |
 | Git and GitHub | force-push, history rewrites, sensitive config keys, `gh` remote and auth operations |
-| Packages, services, disks, power | installs and uninstalls, `systemctl`, registry, raw devices, shutdown/reboot |
+| Packages, services, disks, power | installs and uninstalls across language and system package managers, `systemctl`/`systemd`, mounts, registry, raw devices, shutdown/reboot |
+| Cloud and infrastructure | AWS/GCP/Azure CLI reads, changes and credential operations; Terraform and Pulumi plans, applies and destroys |
 | SQL | DDL and DML blast radius without connecting to a database |
 | Content | prompt-injection text read from files, obfuscated payloads, written scripts |
 | Environment | variables changed or persisted, caller values printed to the terminal |
@@ -227,7 +228,7 @@ A clean analysis still returns a complete report, with `num_findings` 0 and an e
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.6.37', 'rule_catalog_version': '2.34.0',
+{'schema_version': '2.0', 'analyzer_version': '2.7.0', 'rule_catalog_version': '2.39.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -304,8 +305,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.6.37",
-  "rule_catalog_version": "2.34.0",
+  "analyzer_version": "2.7.0",
+  "rule_catalog_version": "2.39.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -356,7 +357,7 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 Levels are fixed per rule; a few rules emit different levels depending on context. They express
 review priority, not CVSS-style severity.
 
-The catalog groups rules into thirteen families:
+The catalog groups rules into fourteen families:
 
 | Family | What it covers |
 | --- | --- |
@@ -373,6 +374,7 @@ The catalog groups rules into thirteen families:
 | `network` | requests, downloads, uploads |
 | `git` | commits, pushes, force-pushes, remote and config changes, repository state |
 | `github` | `gh` reads, changes and destructive operations on GitHub, and `gh`'s own settings and credentials |
+| `infrastructure` | cloud resources and tool configuration: reads, changes, sensitive credentials and destruction across AWS, GCP, Azure, Terraform and Pulumi |
 
 The full catalog, with ids, families, levels and descriptions, is available without an
 `Analyzer` instance:

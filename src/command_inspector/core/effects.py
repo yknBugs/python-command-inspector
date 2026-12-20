@@ -26,6 +26,7 @@ class Action(Enum):
     SIGNAL = "signal"             # signal or terminate a process
     POWER = "power"               # reboot, power off, halt, suspend the computer, or log off
     UNMOUNT = "unmount"           # detach a mounted filesystem
+    MOUNT = "mount"               # attach a filesystem over a folder
     CONFIGURE = "configure"       # change a system setting that no path names (sysctl -w, date -s, ss -K)
     ELEVATE = "elevate"           # run as another user: root, an administrator (sudo, su, runas)
     AUTHENTICATE = "authenticate"  # give a credential to a program (sudo -S reading a password)
@@ -50,17 +51,20 @@ class Reach(Enum):
 @dataclass(frozen=True, slots=True)
 class Remote:
     """Another machine code runs on: ``kind`` is "ssh" (a host), "container"
-    (a container, or one made from an image) or "android" (a device through
-    adb); ``target`` names it (the host, the container or image, the device
-    serial), None when the default one is meant."""
+    (a container, or one made from an image), "android" (a device through
+    adb) or "wsl" (a distribution of the Windows Subsystem for Linux, whose
+    view of the Windows drives is not known); ``target`` names it (the host,
+    the container or image, the device serial, the distribution), None when
+    the default one is meant."""
     kind: str
     target: str | None = None
 
     def describe(self) -> str:
-        what = {"ssh": "the SSH host", "container": "the container", "android": "the Android device"}[self.kind]
+        what = {"ssh": "the SSH host", "container": "the container", "android": "the Android device",
+                "wsl": "the WSL distribution"}[self.kind]
         if self.target is None:
             return {"ssh": "an SSH host", "container": "a container",
-                    "android": "the connected Android device"}[self.kind]
+                    "android": "the connected Android device", "wsl": "the default WSL distribution"}[self.kind]
         return f"{what} {self.target}"
 
 

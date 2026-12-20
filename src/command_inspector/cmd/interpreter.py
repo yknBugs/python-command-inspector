@@ -1357,6 +1357,8 @@ class CmdInterpreter:
     def _program(self, written: str, base: str, lowered: str, tail: Text, state: State, io: Io,
                  span: Span, *, path: ResolvedPath | None = None, dynamic: str | None = None,
                  site_certain: bool = False) -> Outcome:
+        from ..shell.scripts import WRAPPER_SCRIPTS, wrapper_name
+        lowered = wrapper_name(base) or lowered       # gradlew.bat: the gradlew model, not its batch code
         line = tail.known
         args = tuple(Arg(Text.literal(a)) for a in windows_argv("x " + line.lstrip(" \t"))[1:]) if line is not None \
             else (Arg(tail, spread=True),)
@@ -1392,7 +1394,8 @@ class CmdInterpreter:
                     return self.nested("pwsh", source, state, io, span)
         if path is None and any(c in written for c in "\\/"):
             path = self.ctx.resolve(Text.literal(written), state)
-        if windows_language(base) == "cmd" and self.nested is not None:
+        if windows_language(base) == "cmd" and self.nested is not None and \
+                not (lowered in WRAPPER_SCRIPTS and self.registry is not None and self.registry.get(lowered, "windows")):
             # A batch file: by its path, or from the current folder, which cmd searches first.
             batch_path = path if path is not None else self.ctx.resolve(Text.literal(base), state)
             if path is not None or self.ctx.observe(state, ProgramTarget(base, batch_path)) is FileKind.FILE:

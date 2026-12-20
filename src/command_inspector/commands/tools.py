@@ -1067,10 +1067,10 @@ class Interpreter:
 # Build tools and compilers --------------------------------------------------------------------
 
 class BuildTool:
-    """cmake, ninja, meson, bazel, scons, ant, mvn, gradle: they run the
+    """cmake, ninja, meson, bazel, scons, ant, msbuild: they run the
     project's build code (CMakeLists.txt, build.ninja rules, ...), which is
     not read."""
-    names = frozenset({"cmake", "ninja", "meson", "bazel", "bazelisk", "scons", "ant", "mvnw", "gradlew", "ctest", "cpack", "samu", "xmake", "premake5", "msbuild", "msbuild.exe",
+    names = frozenset({"cmake", "ninja", "meson", "bazel", "bazelisk", "scons", "ant", "ctest", "cpack", "samu", "xmake", "premake5", "msbuild", "msbuild.exe",
                        "nmake", "nmake.exe"})
 
     def run(self, call: Invocation) -> CommandResult:

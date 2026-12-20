@@ -1,11 +1,13 @@
 """Android's package, settings and app-ops services as the device shell runs
-them (pm, settings, appops): android.permission-change, settings-change, security-policy-change, settings-read, app-install,
+them (pm, settings, appops, and cmd SERVICE), and the programs that report on
+the device or change its state (dumpsys, getprop, setprop, logcat): android.permission-change, settings-change, security-policy-change, settings-read, app-install,
 app-uninstall, app-disable and app-clear."""
 import pytest
 
 from command_inspector import Analyzer, MemoryEvidence
 from command_inspector.policy import load_policy
 from command_inspector.config import AnalyzerConfig
+from command_inspector.core.paths import PathStyle
 
 
 def findings(line, shell="bash", config=None):
@@ -210,3 +212,87 @@ def test_pwsh_runs_the_same_programs():
     assert rules("pm uninstall com.example.app", shell="pwsh") == ["android.app-uninstall"]
     assert rules("settings put global adb_enabled 1", shell="pwsh") == ["android.security-policy-change"]
     assert rules("appops set com.example.app CAMERA allow", shell="pwsh") == ["android.permission-change"]
+
+
+S_READ, S_CHANGE, S_SECURITY = "android.settings-read", "android.settings-change", "android.security-policy-change"
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("dumpsys", [S_READ]), ("dumpsys -l", [S_READ]), ("dumpsys battery", [S_READ]),
+    ("dumpsys meminfo com.example.app", [S_READ]), ("dumpsys activity top", [S_READ]),
+    ("dumpsys -t 10 package com.example.app", [S_READ]), ("dumpsys deviceidle whitelist", [S_READ]),
+    ("dumpsys deviceidle get deep", [S_READ]), ("dumpsys batterystats --checkin", [S_READ]),
+    ("dumpsys procstats --hours 3", [S_READ]), ("dumpsys gfxinfo com.example.app framestats", [S_READ]),
+    ("dumpsys vendor.custom", [S_READ]),
+    ("dumpsys battery set level 5", [S_CHANGE]), ("dumpsys battery unplug", [S_CHANGE]),
+    ("dumpsys battery reset", [S_CHANGE]), ("dumpsys deviceidle force-idle", [S_CHANGE]),
+    ("dumpsys deviceidle whitelist +com.example.app", [S_CHANGE]), ("dumpsys batterystats --reset", [S_CHANGE]),
+    ("dumpsys procstats --clear", [S_CHANGE]), ("dumpsys gfxinfo com.example.app reset", [S_CHANGE]),
+    ("dumpsys SurfaceFlinger --latency-clear", [S_CHANGE]),
+    ("getprop", [S_READ]), ("getprop ro.build.version.sdk", [S_READ]),
+    ("setprop debug.firebase.analytics.app com.example.app", [S_CHANGE]),
+    ("setprop service.adb.tcp.port 5555", [S_SECURITY]), ("setprop persist.sys.usb.config adb", [S_SECURITY]),
+    ("setprop ctl.restart zygote", ["system.service-change"]),
+    ("logcat -d", ["system.read"]), ("logcat -d -s MyTag:V *:S", ["system.read"]), ("logcat -c", ["system.event-log-clear"]),
+    ("logcat -b all -c", ["system.event-log-clear"]),
+], ids=lambda value: value.replace(" ", "_")[:30] if isinstance(value, str) else None)
+def test_device_state_programs(line, expected):
+    assert rules(line) == expected
+
+
+def test_a_battery_optimization_exemption_names_the_app():
+    [finding] = findings("dumpsys deviceidle whitelist -com.example.app")
+    assert finding.data["app"] == "com.example.app"
+    assert finding.title.endswith("exemption removed for com.example.app")
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("cmd -l", [S_READ]),
+    ("cmd package list packages", [S_READ]),
+    ("cmd package uninstall com.example.app", ["android.app-uninstall"]),
+    ("cmd package install-existing com.example.app", ["android.app-install"]),
+    ("cmd settings put global adb_enabled 1", [S_SECURITY]),
+    ("cmd appops set com.example.app CAMERA allow", ["android.permission-change"]),
+    ("cmd battery unplug", [S_CHANGE]), ("cmd deviceidle whitelist +com.example.app", [S_CHANGE]),
+    ("cmd wifi status", [S_READ]), ("cmd wifi list-networks", [S_READ]),
+    ("cmd wifi set-wifi-enabled disabled", [S_CHANGE]), ("cmd wifi forget-network 0", [S_CHANGE]),
+    ("cmd connectivity airplane-mode", [S_READ]), ("cmd connectivity airplane-mode enable", [S_CHANGE]),
+    ("cmd bluetooth_manager disable", [S_CHANGE]),
+    ("cmd wifi help", []), ("cmd package", []),
+    ("adb shell cmd package uninstall com.example.app", ["android.app-uninstall"]),
+], ids=lambda value: value.replace(" ", "_")[:30] if isinstance(value, str) else None)
+def test_cmd_runs_a_service_command(line, expected):
+    assert rules(line) == expected
+
+
+def test_cmd_is_the_android_program_on_posix_and_the_shell_on_windows():
+    assert rules("cmd /c rd /s /q /etc") == ["execution.unknown-option"]
+    assert rules('cmd /c "rd /s /q /etc"', shell="pwsh") == ["execution.unknown-option"]
+    windows = Analyzer(evidence=MemoryEvidence({}, style=PathStyle.WINDOWS))
+    found = {f.rule for f in windows.analyze_report('cmd /c "rd /s /q C:\\Windows"', "C:\\w", shell="pwsh").findings}
+    assert "file.delete.critical" in found
+
+
+@pytest.mark.parametrize("line", ["dumpsys vendor.custom frob", "dumpsys batterystats --frob", "dumpsys --frob",
+                                  "logcat --frob", "getprop --frob", "cmd activity start-activity x",
+                                  "cmd wifi frob"])
+def test_forms_of_device_programs_not_modeled_are_unknown_options(line):
+    assert "execution.unknown-option" in rules(line)
+
+
+@pytest.mark.parametrize("line", ["setprop x", "setprop", "cmd"])
+def test_an_incomplete_device_program_does_nothing(line):
+    assert rules(line) == ["execution.broken"]
+
+
+@pytest.mark.parametrize("shell", ["cmd", "pwsh"])
+@pytest.mark.parametrize("line, expected", [
+    ("adb shell cmd package list packages", "android.settings-read"),
+    ("adb shell cmd package uninstall com.example.app", "android.app-uninstall"),
+    ('adb shell "cmd package uninstall com.example.app"', "android.app-uninstall"),
+], ids=["list", "uninstall", "quoted"])
+def test_on_windows_adb_shell_cmd_is_the_device_program(line, expected, shell):
+    # The device runs the command: its cmd is Android's, not the Windows shell.
+    windows = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    findings = windows.analyze_report(line, "C:\\w", shell=shell).findings
+    assert [(f.rule, f.data["labels"]) for f in findings] == [(expected, ["remote"])]

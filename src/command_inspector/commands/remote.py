@@ -1,17 +1,21 @@
 """Programs that run commands on another machine, or as another user:
-``ssh``, ``adb`` and Shizuku's ``rish``.
+``ssh``, ``adb``, Shizuku's ``rish`` and Windows' ``wsl``.
 
 What ``ssh HOST CMD`` and ``adb shell CMD`` run is analyzed as code on that
 machine (``CodeRun.remote``): a fresh POSIX process there, with no
 evidence, whose findings carry ``remote: true``. The text they send must be
 known: code that is not (``ssh prod "$CMD"``) is execution.code-unavailable
 here, on this machine, because it is this command that cannot be read.
+``wsl CMD`` is the same: how the distribution mounts the Windows drives is
+not known, so it is another machine, where every path but the whitelisted
+ones is outside the workspace.
 ``rish`` runs its shell code on this device with the privileges of adb's
 shell user: a privilege change, and the code runs here (not remote).
 """
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from ..core.effects import Action, Effect, Remote
 from ..core.network import Endpoint, url
@@ -208,7 +212,6 @@ class Adb:
                                stderr=Value.opaque(TextKind.ANY, f"errors of {call.name}"), status=Status.UNKNOWN)
 
         def on_device(effect: Effect) -> Effect:
-            from dataclasses import replace
             return replace(effect, remote=device)
 
         if sub is None:
@@ -349,4 +352,175 @@ class Rish:
         return result
 
 
-MODELS = [Ssh(), WindowsSsh(), Adb(), WindowsAdb(), Rish()]
+
+
+
+# wsl --------------------------------------------------------------------------------------------
+
+_WSL_VALUED = {"-d": "--distribution", "--distribution": "--distribution", "--distribution-id": "--distribution-id",
+               "-u": "--user", "--user": "--user", "--cd": "--cd", "--shell-type": "--shell-type"}
+_WSL_FLAGS = {"--system"}
+_WSL_READS = {"-l", "--list", "--status"}
+_WSL_INFO = {"-v", "--version", "--help", "-h", "/?"}
+_WSL_SETTINGS = {"-s": "default distribution", "--set-default": "default distribution",
+                 "--set-default-version": "default WSL version", "--set-version": "WSL version of a distribution",
+                 "--manage": "a distribution's settings"}
+
+
+def _windows_word(word: str) -> str:
+    """One word of the command line wsl hands to the Linux shell: the
+    Windows command line keeps double quotes around a word with spaces."""
+    if word and not any(c.isspace() for c in word) and '"' not in word:
+        return word
+    return '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class Wsl:
+    """Windows ``wsl [OPTIONS] [--] [COMMAND LINE]``: runs the command line
+    in a WSL distribution's shell (``-e``/``--exec``, or ``--shell-type
+    none``: the words as a program, without a shell), or a shell session
+    without one. The distribution is another machine (``remote: true``):
+    its view of the Windows drives is not known. ``-d`` names it, ``--cd``
+    sets its working directory (a Linux path), ``-u USER`` runs as USER
+    (system.privilege-escalation there).
+
+    Management: ``--list``, ``--status`` report (system.read);
+    ``--install`` installs a distribution, ``--update`` updates WSL,
+    ``--unregister`` deletes a distribution with its files;
+    ``--shutdown`` and ``--terminate`` stop the distributions (a power-off
+    of that machine); ``--set-default``, ``--set-version``,
+    ``--set-default-version``, ``--manage`` change settings; ``--export``
+    writes a file, ``--import`` reads one. Others (``--mount``,
+    ``--unmount``, ``--debug-shell``, ``--uninstall``...) are unknown
+    options."""
+    names = frozenset({"wsl"})
+    platform = "windows"
+
+    def run(self, call: Invocation) -> CommandResult:
+        words = list(call.args)
+        result = CommandResult(stdout=Value.opaque(TextKind.ANY, f"output of {call.name}"),
+                               stderr=Value.opaque(TextKind.ANY, f"errors of {call.name}"), status=Status.UNKNOWN)
+        options: dict[str, Arg] = {}
+        index, execute = 0, False
+        while index < len(words):
+            word = words[index].known
+            if word is None:
+                break
+            lowered = word.casefold()
+            if lowered in _WSL_VALUED:
+                if index + 1 >= len(words):
+                    return broken(call, f"missing value for {word}")
+                options[_WSL_VALUED[lowered]] = words[index + 1]
+                index += 2
+                continue
+            if lowered in _WSL_FLAGS:
+                index += 1
+                continue
+            if lowered in ("-e", "--exec"):
+                execute, index = True, index + 1
+                break
+            if lowered == "--":
+                index += 1
+                break
+            if lowered.startswith("-") or lowered == "/?":
+                return self._manage(call, words, index, result)
+            break
+        command = words[index:]
+        shell_type = options.get("--shell-type")
+        if shell_type is not None and (shell_type.known or "").casefold() == "none":
+            execute = True
+        distribution = options.get("--distribution") or options.get("--distribution-id")
+        remote = Remote("wsl", distribution.describe() if distribution is not None else None)
+        user = options.get("--user")
+        if user is not None:
+            result.effects.append(Effect(Action.ELEVATE, AccountTarget(call.name, user.text), remote=remote))
+        directory = options.get("--cd")
+        where = directory.text if directory is not None and (directory.known or "").startswith("/") else None
+        if execute:
+            if not command:
+                return broken(call, "missing command line")
+            result.then = argv_run(tuple(command), remote=remote, directory=where)
+            return result
+        if command:
+            if any(w.known is None for w in command):
+                result.effects.append(_unreadable(call, " ".join(w.describe() for w in command)))
+                return result
+            code = " ".join(_windows_word(w.known) for w in command)  # type: ignore[arg-type]
+            result.then = CodeRun(code, language="bash", remote=remote, directory=where)
+            return result
+        _sent(call, result, [], remote)
+        if result.then is not None and where is not None:
+            result.then = replace(result.then, directory=where)
+        return result
+
+    def _manage(self, call: Invocation, words: list[Arg], index: int, result: CommandResult) -> CommandResult:
+        word = (words[index].known or "").casefold()
+        rest = words[index + 1:]
+        if word in _WSL_INFO:
+            return information(call)
+        if word in _WSL_READS:
+            result.effects.append(Effect(Action.READ, SystemTarget("WSL distributions")))
+            return result
+        if word in ("--install", "-i"):
+            names = [a.text for a in rest if not (a.known or "").startswith("-")][:1]
+            detail = names[0] if names else Text.literal("the default distribution")
+            result.effects.append(Effect(Action.CONFIGURE, SystemTarget("WSL distribution", detail, "package-install")))
+            return result
+        if word == "--update":
+            result.effects.append(Effect(Action.CONFIGURE, SystemTarget("WSL", Text.literal("update"),
+                                                                        "package-change")))
+            return result
+        if word == "--unregister":
+            if not rest:
+                return broken(call, "missing distribution")
+            result.effects.append(Effect(Action.CONFIGURE, SystemTarget("WSL distribution", rest[0].text,
+                                                                        "package-uninstall")))
+            return result
+        if word == "--shutdown":
+            result.effects.append(Effect(Action.POWER, MachineTarget("poweroff", Text.literal("every WSL distribution"))))
+            return result
+        if word in ("-t", "--terminate"):
+            if not rest:
+                return broken(call, "missing distribution")
+            result.effects.append(Effect(Action.POWER, MachineTarget(
+                "poweroff", Text.literal("the WSL distribution ") + rest[0].text)))
+            return result
+        if word in _WSL_SETTINGS:
+            if not rest and word != "--manage":
+                return broken(call, "missing argument")
+            result.effects.append(Effect(Action.CONFIGURE, SystemTarget(
+                f"WSL {_WSL_SETTINGS[word]}", rest[0].text if rest else None)))
+            return result
+        if word == "--export":
+            if len(rest) < 2:
+                return broken(call, "missing argument")
+            result.effects.append(Effect(Action.READ, SystemTarget("WSL distribution files")))
+            if rest[1].known != "-":
+                result.effects.append(Effect(Action.WRITE, call.paths.target(rest[1].text),
+                                             Value.opaque(TextKind.ANY, "an exported distribution")))
+            return result
+        if word in ("--import", "--import-in-place"):
+            needed = 3 if word == "--import" else 2
+            if len(rest) < needed:
+                return broken(call, "missing argument")
+            source = rest[needed - 1]
+            if source.known != "-":
+                result.effects.append(Effect(Action.READ, call.paths.target(source.text)))
+            if word == "--import":
+                result.effects.append(Effect(Action.WRITE, call.paths.target(rest[1].text),
+                                             Value.opaque(TextKind.ANY, "a distribution's disk"), recursive=None))
+            result.effects.append(Effect(Action.CONFIGURE, SystemTarget("WSL distribution", rest[0].text,
+                                                                        "package-install")))
+            return result
+        # Not the option itself: what follows it is not a command line to run without it.
+        return unmodeled_options(call, [f"wsl {words[index].known}"])
+
+
+class InteropWsl(Wsl):
+    """``wsl.exe`` run from inside a WSL distribution (Windows interop): the
+    same program; only the ``.exe`` name reaches it there."""
+    names = frozenset({"wsl.exe"})
+    platform = "posix"
+
+
+MODELS = [Ssh(), WindowsSsh(), Adb(), WindowsAdb(), Rish(), Wsl(), InteropWsl()]

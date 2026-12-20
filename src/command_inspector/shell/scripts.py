@@ -42,6 +42,19 @@ def windows_language(name: str) -> str | None:
     return None
 
 
+# Build tool wrappers a project keeps next to its build (gradlew.bat, mvnw.cmd):
+# they only start the build tool, so the tool's model judges them, not their code.
+WRAPPER_SCRIPTS = frozenset({"gradlew", "mvnw"})
+
+
+def wrapper_name(name: str) -> str | None:
+    """``gradlew`` for ``gradlew.bat``, ``mvnw`` for ``mvnw.cmd``; else None."""
+    stem, extension = ntpath.splitext(ntpath.basename(name))
+    if extension.casefold() in (".bat", ".cmd") and stem.casefold() in WRAPPER_SCRIPTS:
+        return stem.casefold()
+    return None
+
+
 def program_name(name: str) -> str:
     """``/bin/bash`` and ``bash.exe`` are ``bash``."""
     base = name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]

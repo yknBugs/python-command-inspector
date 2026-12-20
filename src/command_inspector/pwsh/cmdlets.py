@@ -712,6 +712,49 @@ def set_date(call: Call) -> Result:
                   output=Value.opaque(TextKind.ANY, "the new date"), status=Status.UNKNOWN)
 
 
+def set_time_zone(call: Call) -> Result:
+    """``Set-TimeZone [-Name] NAME | -Id ID | -InputObject ZONE``: set the
+    system time zone (timedatectl set-timezone, tzutil /s)."""
+    if call.bound.certain("WhatIf"):
+        return Result(output=Value.literal("What if: Set-TimeZone"))
+    value = call.bound.text("Name") or call.bound.text("Id") or call.bound.text("InputObject")
+    if value is None and call.piped is not None:
+        value = Text.literal("the piped time zone")
+    if value is None:
+        return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Name.")
+    return Result(effects=[Effect(Action.CONFIGURE, SystemTarget("time zone", value))],
+                  output=Value.opaque(TextKind.ANY, "the time zone"), status=Status.UNKNOWN)
+
+
+def new_psdrive(call: Call) -> Result:
+    """``New-PSDrive [-Name] X [-PSProvider] FileSystem [-Root] ROOT
+    -Persist``: maps a Windows drive letter to ROOT (a share), as
+    ``net use`` (system.mount); without ``-Persist`` the drive is only a
+    name in this session."""
+    if call.bound.certain("WhatIf"):
+        return Result(output=Value.literal("What if: New-PSDrive"))
+    name, root = call.bound.text("Name"), call.bound.text("Root")
+    if name is None or root is None:
+        return _missing(call, "Cannot process command because of one or more missing mandatory parameters: "
+                              "Name Root.")
+    if not call.bound.certain("Persist"):
+        return Result(output=Value.opaque(TextKind.ANY, "a drive"))
+    from ..core.targets import FileTarget, MountTarget
+    letter = name.known
+    place = call.target(Text.literal(f"{letter}:\\"), True) if letter is not None else None
+    return Result(effects=[Effect(Action.MOUNT, MountTarget(place if isinstance(place, FileTarget) else None,
+                                                            root.describe()))],
+                  output=Value.opaque(TextKind.ANY, "a drive"), status=Status.UNKNOWN)
+
+
+def clear_dns_cache(call: Call) -> Result:
+    """``Clear-DnsClientCache``: empty the DNS cache (ipconfig /flushdns)."""
+    if call.bound.certain("WhatIf"):
+        return Result(output=Value.literal("What if: Clear-DnsClientCache"))
+    return Result(effects=[Effect(Action.CONFIGURE, SystemTarget("network", Text.literal("DNS cache")))],
+                  status=Status.UNKNOWN)
+
+
 _WEB_SECRETS = {"Credential": "-Credential", "Token": "-Token", "ProxyCredential": "-ProxyCredential",
                 "UseDefaultCredentials": "the default credentials", "Certificate": None}
 
@@ -925,6 +968,14 @@ CMDLETS: tuple[Cmdlet, ...] = (
            positional=("Seconds",), windows_aliases=("sleep",), run=start_sleep),
     _named("Set-Date", Param("Date"), Param("Adjust"), Param("DisplayHint"), Param("AsUTC", True),
            positional=("Date",), should_process=True, run=set_date),
+    _named("Set-TimeZone", Param("Name"), Param("Id"), Param("InputObject"), Param("PassThru", True),
+           positional=("Name",), pipeline="InputObject", should_process=True, run=set_time_zone),
+    _named("New-PSDrive", Param("Name"), Param("PSProvider"), Param("Root"), Param("Description"), Param("Scope"),
+           Param("Persist", True), Param("Credential"), Param("WhatIf", True), Param("Confirm", True),
+           positional=("Name", "PSProvider", "Root"), aliases=("ndr",), windows_aliases=("mount",),
+           should_process=True, run=new_psdrive),
+    _named("Clear-DnsClientCache", Param("CimSession", aliases=("Session",)), Param("ThrottleLimit"),
+           Param("AsJob", True), Param("PassThru", True), should_process=True, run=clear_dns_cache),
     _named("Restart-Computer", Param("ComputerName", aliases=("CN", "__SERVER", "Server", "IPAddress")),
            Param("Force", True), Param("Wait", True), Param("Credential"), Param("WsmanAuthentication"),
            Param("Protocol"), Param("Timeout"), Param("For"), Param("Delay"), positional=("ComputerName",),

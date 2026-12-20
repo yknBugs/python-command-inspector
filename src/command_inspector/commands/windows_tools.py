@@ -132,7 +132,13 @@ WIN_TOOLS = (
     WinTool(("arp",), "A G V N* D S", "N", "args", report="network"),
     WinTool(("ver",), "", "", "none"),
     WinTool(("driverquery",), "V SI NH", "S U P FO", "none", report="drivers"),
-    WinTool(("gpresult",), "R V Z X* H* F SCOPE*", "S U P USER SCOPE X H", "none", report="security policy"),
+    WinTool(("gpresult",), "R V Z F", "", "none", writes=("X", "H"), report="security policy",
+            separate="S U P USER SCOPE X H"),
+    # GUI programs; /report, /nfo, /t and /x save what they would show.
+    WinTool(("msinfo32",), "", "", "none", writes=("REPORT", "NFO"), report="hardware",
+            separate="REPORT NFO CATEGORIES CATEGORY PCH COMPUTER"),
+    WinTool(("dxdiag",), "64BIT DONTSKIP", "WHQL", "none", writes=("T", "X"), report="hardware",
+            separate="T X"),
 )
 
 
@@ -532,7 +538,7 @@ class WindowsEditor(_Windows, Editor):
 
 class WindowsBuildTool(_Windows, BuildTool):
     names = frozenset({"msbuild", "nmake", "cmake", "ninja", "ctest", "cpack", "devenv", "bazel", "bazelisk",
-                       "scons", "ant", "mvnw", "gradlew"})
+                       "scons", "ant"})
 
 
 MODELS = (*(WinToolModel(t) for t in WIN_TOOLS), Xcopy(), Robocopy(), Forfiles(), WindowsLookup(), Msiexec(),

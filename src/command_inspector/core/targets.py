@@ -174,8 +174,12 @@ class MachineTarget:
 @dataclass(frozen=True, slots=True)
 class MountTarget:
     """A mounted filesystem, named by its mount point or device (``place``);
-    ``None`` is every mounted filesystem (``umount -a``)."""
+    ``None`` is every mounted filesystem (``umount -a``), or every one
+    /etc/fstab lists (``mount -a``), or with a ``source`` a free drive
+    letter (``mount \\\\srv\\share *``). ``source``: what is mounted there
+    (a device, an image, a folder bound, a remote share), when named."""
     place: FileTarget | DeviceTarget | TerminalTarget | None
+    source: str | None = None
 
     def describe(self) -> str:
         return self.place.describe() if self.place is not None else "every mounted filesystem"
@@ -335,6 +339,31 @@ class GitHubTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class InfraTarget:
+    """What an infrastructure tool does (``aws``, ``gcloud``, ``az``,
+    ``terraform``, ``pulumi``), as GitHubTarget for gh. ``kind`` is one of
+    "resource.read", "resource.change", "resource.destroy" (cloud resources
+    and infrastructure state), "config.read", "config.change" (the tool's
+    own settings, profiles and credentials); the rules make a read or a
+    change sensitive when the policy's infrastructure lists match
+    ``match``. ``detail`` is the operation (``ec2 terminate-instances``),
+    ``name`` the resource or setting it names."""
+    program: str
+    kind: str
+    detail: str
+    name: str | None = None
+    options: tuple[str, ...] = ()     # the operation's option names (--with-decryption), for the policy
+
+    @property
+    def match(self) -> str:
+        """``aws ssm get-parameter --name --with-decryption``: what the policy's patterns search."""
+        return " ".join((self.program, self.detail, *self.options))
+
+    def describe(self) -> str:
+        return f"{self.program} {self.detail}" + (f" {self.name}" if self.name else "")
+
+
+@dataclass(frozen=True, slots=True)
 class ErrorOutputTarget:
     """Error output dropped before it reaches the caller: ``how`` is
     ``redirect`` (2>/dev/null, >nul 2>&1, 2>$null, 2>&-), ``error_action``
@@ -432,7 +461,7 @@ class SqlTarget:
 
 
 Target = (FileTarget | DeviceTarget | TerminalTarget | NetworkTarget | ProcessTarget | MachineTarget | MountTarget
-          | AccountTarget | CredentialTarget | RemoteCodeTarget | AndroidTarget | ContentTarget | GitConfigTarget | RepoTarget | GitHubTarget | ErrorOutputTarget | SystemTarget
+          | AccountTarget | CredentialTarget | RemoteCodeTarget | AndroidTarget | ContentTarget | GitConfigTarget | RepoTarget | GitHubTarget | InfraTarget | ErrorOutputTarget | SystemTarget
           | ProgramTarget | VariableTarget | SqlTarget | UnknownTarget)
 
 

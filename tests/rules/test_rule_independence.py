@@ -64,7 +64,7 @@ CASES = [
     ("bash", f"echo {TOKEN} > out.txt; curl -u user:pw https://h.example"),
     ("bash", "echo $AWS_SECRET; export X=1; cat notes.md"),
     ("bash", "echo 'def f(:' > bad.py"),
-    ("bash", "sudo reboot; pkill node; umount /mnt; dd if=/dev/sda of=x; dd if=x of=/dev/sda"),
+    ("bash", "sudo reboot; pkill node; umount /mnt; mount /dev/sdb1 /mnt; dd if=/dev/sda of=x; dd if=x of=/dev/sda"),
     ("bash", "systemctl restart nginx; useradd bob; ufw disable; mkfs.ext4 /dev/sdb1; cat /proc/cpuinfo"),
     ("bash", "sysctl -w x=1; setenforce 0; npm install; apt remove x; docker run x"),
     ("bash", "ls 2>/dev/null; exit 3"),
@@ -75,6 +75,10 @@ CASES = [
     ("bash", "git commit -m x; git push; git push -f; git remote add o u; git reset --hard; git checkout -b x"),
     ("bash", "gh pr view 1; gh pr merge 1; gh repo delete x; gh config get editor; gh config set editor vim; "
              "gh auth token; gh auth logout"),
+    # Infrastructure.
+    ("bash", "terraform plan; terraform apply; terraform destroy; aws iam create-role --role-name r; "
+             "aws ecr get-login-password; aws configure get region; aws configure set region x; "
+             "aws configure get aws_secret_access_key; aws configure set aws_secret_access_key x"),
     # SQL.
     ("bash", "psql -c 'UPDATE t SET a = 1 WHERE id = 1; UPDATE t SET a = 2; ALTER TABLE t ADD c int; "
              "TRUNCATE t; DROP SCHEMA s; GRANT ALL ON t TO u; CREATE USER u; DROP TABLE t'"),

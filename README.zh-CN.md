@@ -75,7 +75,8 @@
 | 网络与数据传输 | `curl`、`wget`、`Invoke-WebRequest`、`scp`、`rsync`、克隆、上传 |
 | 凭据 | `--password`、`Authorization:` 头、URL userinfo、凭据形态的字面量 |
 | Git 与 GitHub | force-push、改写历史、敏感配置项、`gh` 的远端与认证操作 |
-| 软件包、服务、磁盘、电源 | 安装与卸载、`systemctl`、注册表、原始设备、关机/重启 |
+| 软件包、服务、磁盘、电源 | 各类语言与系统包管理器的安装卸载、`systemctl`/`systemd`、挂载、注册表、原始设备、关机/重启 |
+| 云与基础设施 | AWS/GCP/Azure CLI 的读取、变更与凭据操作；Terraform、Pulumi 的计划、应用与销毁 |
 | SQL | 不连接数据库的前提下判断 DDL/DML 的影响范围 |
 | 内容 | 从文件读到的提示注入文本、混淆载荷、被写入的脚本 |
 | 环境 | 变量被修改或持久化、调用方变量被打印到终端 |
@@ -207,7 +208,7 @@ wire = analyzer.analyze_json("git push --force origin main", "/work/project", sh
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.6.37', 'rule_catalog_version': '2.34.0',
+{'schema_version': '2.0', 'analyzer_version': '2.7.0', 'rule_catalog_version': '2.39.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -282,8 +283,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.6.37",
-  "rule_catalog_version": "2.34.0",
+  "analyzer_version": "2.7.0",
+  "rule_catalog_version": "2.39.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -331,7 +332,7 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 等级按规则固定；少数规则会随上下文给出不同等级。它表达的是审查优先级，不是 CVSS 式的
 漏洞严重度。
 
-规则目录分为十三个家族：
+规则目录分为十四个家族：
 
 | 家族 | 覆盖内容 |
 | --- | --- |
@@ -348,6 +349,7 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 | `network` | 请求、下载、上传 |
 | `git` | 提交、推送、force-push、远端与配置变更、仓库状态 |
 | `github` | `gh` 对 GitHub 的读取、修改和破坏性操作，以及 `gh` 自身的设置与凭据 |
+| `infrastructure` | 云资源与工具配置：AWS、GCP、Azure、Terraform、Pulumi 的读取、变更、敏感凭据和销毁操作 |
 
 完整目录（id、家族、等级、说明）不需要创建 `Analyzer` 就能拿到：
 

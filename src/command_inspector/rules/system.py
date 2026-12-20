@@ -1,4 +1,4 @@
-"""system.power-change, system.umount, system.drive-read and
+"""system.power-change, system.mount, system.umount, system.drive-read and
 system.drive-write: what a command does to the machine rather than to files."""
 from __future__ import annotations
 
@@ -63,6 +63,21 @@ def system_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -
             found.add("system.umount", effect, command, f"Unmounts {what}",
                       f"{command} detaches {what}: its files are no longer reachable, and programs using it fail.",
                       {"target": what, "all": target.place is None})
+        elif effect.action is Action.MOUNT and isinstance(target, MountTarget):
+            place = target.place.describe() if target.place is not None else None
+            every = place is None and target.source is None
+            if every:
+                title, what = "Mounts every filesystem /etc/fstab lists", "every filesystem /etc/fstab lists"
+            elif place is None:
+                title, what = f"Mounts {target.source}", f"{target.source} on a free drive"
+            elif target.source is not None:
+                title, what = f"Mounts {target.source} on {place}", f"{target.source} on {place}"
+            else:
+                title, what = f"Mounts {place}", place
+            found.add("system.mount", effect, command, title,
+                      f"{command} attaches {what}: the files under the mount point are replaced by the mounted "
+                      "filesystem's, which programs then read and write.",
+                      {"target": place, "source": target.source, "all": every})
         elif isinstance(target, SystemTarget) and effect.action is Action.READ:
             found.add("system.read", effect, command, f"Reads system information: {target.subject}",
                       f"{command} reports on the system's {target.subject}.", {"subject": target.subject})

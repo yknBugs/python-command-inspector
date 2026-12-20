@@ -1,5 +1,9 @@
 """Android's package, settings and app-ops services, as the device shell runs
-them: ``pm``, ``settings`` and ``appops``.
+them: ``pm``, ``settings`` and ``appops``; and the programs that report on
+the device or change its state: ``dumpsys``, ``getprop``, ``setprop`` and
+``logcat``; and ``cmd SERVICE COMMAND``, which reaches the same services
+(``cmd package`` is ``pm``). Windows has a program of that name too: the
+cmd shell; this model is the POSIX (Android) one.
 
 What they change is a CONFIGURE effect on an :class:`AndroidTarget` whose
 ``kind`` names the rule (android.*); what they only report is a READ
@@ -13,6 +17,8 @@ subcommand is a possible change.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..core.effects import Action, Effect, Reach
 from ..core.state import Status
 from ..core.targets import AndroidTarget, SystemTarget
@@ -22,7 +28,7 @@ from .base import CommandResult, Invocation, broken, information, unmodeled_opti
 from .options import OptionSpec, parse
 
 
-def _change(kind: str, subject: str, name: Arg | Text | None = None, *, app: Arg | None = None,
+def _change(kind: str, subject: str, name: Arg | Text | None = None, *, app: Arg | Text | None = None,
             value: Arg | Text | None = None, namespace: str | None = None, user: Arg | None = None,
             reach: Reach = Reach.CERTAIN) -> Effect:
     return Effect(Action.CONFIGURE, _target(kind, subject, name, app, value, namespace, user), reach=reach)
@@ -400,4 +406,263 @@ class Appops:
         return _result(call, _change("permission", "app op", op, app=app, value=operands[2], user=user))
 
 
-MODELS = [Pm(), Settings(), Appops()]
+# dumpsys ----------------------------------------------------------------------------------------
+
+_DUMPSYS = _spec(("-l", "--help", "-h", "--pid", "--thread", "--proto", "--dump", "--clients", "--stability"),
+                 ("-t", "-T", "--priority", "--skip"))
+# Services whose dump reports whatever its arguments: they only select what to print.
+_DUMPSYS_READS = frozenset({
+    "activity", "package", "meminfo", "cpuinfo", "window", "input", "display", "power", "alarm", "jobscheduler",
+    "location", "account", "usagestats", "wifi", "connectivity", "netstats", "notification", "telephony.registry",
+    "audio", "media.audio_flinger", "media.audio_policy", "media.camera", "appops", "statusbar", "user",
+    "diskstats", "thermalservice", "sensorservice", "bluetooth_manager", "dropbox", "uimode", "mount", "storaged",
+    "iphonesubinfo", "phone", "isub", "carrier_config", "role", "permission", "device_policy", "vibrator_manager",
+    "batteryproperties", "netpolicy", "network_management", "input_method", "accessibility", "clipboard",
+    "media_session", "media_router", "overlay", "content", "settings", "webviewupdate", "shortcut", "backup",
+    "devicestoragemonitor", "fingerprint", "face", "biometric", "trust", "lock_settings", "keystore", "gpu",
+    "graphicsstats", "power_stats", "hardware_properties", "activity_task", "dbinfo", "wallpaper",
+    "SurfaceFlinger",
+})
+_BATTERY_CHANGES = frozenset({"set", "unplug", "reset", "suspend_input"})
+_DEVICEIDLE_READS = frozenset({"get", "help", "-h"})
+_STATS_CHANGES = {"batterystats": frozenset({"--reset", "--reset-all", "--write", "--enable", "--disable",
+                                             "--new-daily"}),
+                  "procstats": frozenset({"--reset", "--clear", "--write", "--start-testing", "--stop-testing"})}
+_STATS_READS = {"batterystats": frozenset({"--checkin", "-c", "--proto", "--history", "--history-start",
+                                           "--charged", "--daily", "-h", "--help"}),
+                "procstats": frozenset({"--checkin", "-c", "--csv", "--csv-screen", "--csv-proc", "--csv-mem",
+                                        "--details", "--full-details", "--current", "--hours", "--last", "--active",
+                                        "-a", "-h", "--help"})}
+
+
+_STATS_SUBJECTS = {"batterystats": "battery statistics", "procstats": "process statistics"}
+
+
+def _exemption(arg: Arg) -> Effect:
+    """``deviceidle whitelist +PKG|-PKG``: adds or removes an app's
+    exemption from battery optimization."""
+    word = arg.known
+    if word is not None and word[:1] in "+-" and len(word) > 1:
+        return _change("change", "battery optimization exemption " + ("added" if word[0] == "+" else "removed"),
+                       app=Text.literal(word[1:]))
+    return _change("change", "battery optimization exemption", app=arg)
+
+
+class Dumpsys:
+    """``dumpsys [OPTIONS] [SERVICE [ARGS...]]``: prints the state of the
+    device's system services (every one without SERVICE; ``-l`` lists
+    them): android.settings-read. A service dump takes its own arguments,
+    and a few change state: ``battery set|unplug|reset`` (fakes the battery
+    state), ``deviceidle`` (forces Doze, edits the battery-optimization
+    allow list), ``batterystats``/``procstats --reset|--write|--enable...``,
+    ``gfxinfo PKG reset``, ``SurfaceFlinger --latency-clear``. Arguments of
+    a service the model does not know are an unknown option."""
+    names = frozenset({"dumpsys"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        parsed = parse(call.args, OptionSpec(_DUMPSYS.flags, _DUMPSYS.valued, True, frozenset(), False))
+        if parsed.unknown:
+            return unmodeled_options(call, parsed.unknown)
+        if parsed.has("-h", "--help"):
+            return information(call)
+        if parsed.has("-l") or not parsed.operands:
+            return _result(call, _read("system services" if parsed.has("-l") else "every system service"))
+        service, args = parsed.operands[0], parsed.operands[1:]
+        name = service.known
+        if name is None:
+            return _result(call, _read("system service", service),
+                           *([_change("change", "system service state", service, reach=Reach.POSSIBLE)]
+                             if args else []))
+        words = [a.known for a in args]
+        reading = _result(call, _read("system service", service))
+        if not args:
+            return reading
+        if name == "battery":
+            verb = words[0]
+            if verb in _BATTERY_CHANGES:
+                detail = args[1] if verb == "set" and len(args) > 1 else args[0]
+                return _result(call, _change("change", "battery state", detail,
+                                             value=args[2] if verb == "set" and len(args) > 2 else None))
+            if verb in ("-h", "--help", "-a"):
+                return reading
+        elif name == "deviceidle":
+            verb = words[0]
+            if verb in _DEVICEIDLE_READS or (verb in ("whitelist", "tempwhitelist", "except-idle-whitelist",
+                                                      "sys-whitelist") and len(args) == 1):
+                return reading
+            if verb in ("whitelist", "except-idle-whitelist", "sys-whitelist", "tempwhitelist"):
+                return _result(call, *(_exemption(a) for a in args[1:]))
+            if verb is not None:
+                return _result(call, _change("change", "device idle (Doze) state", args[0]))
+        elif name in _STATS_CHANGES:
+            changes = [a for a, w in zip(args, words) if w in _STATS_CHANGES[name]]
+            unknown = [w for w in words if w is not None and w.startswith("-") and
+                       w not in _STATS_CHANGES[name] | _STATS_READS[name]]
+            if unknown:
+                return unmodeled_options(call, [f"dumpsys {name} {w}" for w in unknown])
+            if changes:
+                return _result(call, *(_change("change", _STATS_SUBJECTS[name], a) for a in changes))
+            return reading
+        elif name == "gfxinfo":
+            if "reset" in words:
+                return _result(call, _change("change", "graphics statistics", Text.literal("reset"),
+                                             app=args[0] if words[0] != "reset" else None))
+            return reading
+        elif name == "SurfaceFlinger" and "--latency-clear" in words:
+            return _result(call, _change("change", "graphics statistics", Text.literal("--latency-clear")))
+        elif name in _DUMPSYS_READS:
+            return reading
+        return unmodeled_options(call, [f"dumpsys {name} {words[0] if words[0] is not None else '?'}"])
+
+
+# getprop, setprop -------------------------------------------------------------------------------
+
+class Getprop:
+    """``getprop [-T|-Z] [NAME [DEFAULT]]``: prints system properties."""
+    names = frozenset({"getprop"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        parsed = parse(call.args, _spec(("-T", "-Z", "-h", "--help")))
+        if parsed.unknown:
+            return unmodeled_options(call, parsed.unknown)
+        if parsed.has("-h", "--help"):
+            return information(call)
+        if not parsed.operands:
+            return _result(call, _read("system properties"))
+        return _result(call, _read("system property", parsed.operands[0]))
+
+
+_CONTROL_PROPERTIES = {"ctl.start": "starts", "ctl.stop": "stops", "ctl.restart": "restarts"}
+
+
+class Setprop:
+    """``setprop NAME VALUE``: sets a system property, judged like a
+    setting by the policy's android lists (``service.adb.tcp.port`` turns on
+    wireless debugging). ``ctl.start|stop|restart SERVICE`` controls an init
+    service instead (system.service-change)."""
+    names = frozenset({"setprop"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        if any(a.known in ("-h", "--help") for a in call.args):
+            return information(call)
+        if len(call.args) != 2:
+            return broken(call, "usage: setprop NAME VALUE")
+        name, value = call.args
+        if name.known in _CONTROL_PROPERTIES:
+            return _result(call, Effect(Action.CONFIGURE, SystemTarget("init service", value.text, "service")))
+        return _result(call, _change("setting", "system property", name, value=value))
+
+
+# logcat -----------------------------------------------------------------------------------------
+
+_LOGCAT = OptionSpec(
+    frozenset({"-s", "-D", "--dividers", "-c", "--clear", "-d", "-g", "-L", "--last", "-B", "--binary", "-S",
+               "--statistics", "-p", "--print", "--wrap", "-h", "--help", "-q", "--uid"}),
+    frozenset({"-f", "--file", "-r", "--rotate-kbytes", "-n", "--rotate-count", "-v", "--format", "-e", "--regex",
+               "-m", "--max-count", "-t", "-T", "-G", "-b", "--buffer", "-P", "--pid", "--id"}),
+    False, frozenset({"--buffer-size", "--prune"}), False)
+
+
+class Logcat:
+    """``logcat [OPTIONS] [TAG:PRIORITY...]``: prints the device logs
+    (system.read); ``-c`` clears them (system.event-log-clear, as ``adb
+    logcat -c``); ``-f FILE`` writes them to FILE; ``-G SIZE`` and ``-P
+    LIST`` change the log buffers."""
+    names = frozenset({"logcat"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        parsed = parse(call.args, _LOGCAT)
+        if parsed.unknown:
+            return unmodeled_options(call, parsed.unknown)
+        if parsed.has("-h", "--help"):
+            return information(call)
+        if parsed.has("-c", "--clear"):
+            return _result(call, Effect(Action.CONFIGURE, SystemTarget("logs", None, "eventlog")))
+        effects = [Effect(Action.READ, SystemTarget("logs"))]
+        for name in ("-f", "--file"):
+            for value in parsed.options.get(name, []):
+                if value is not None:
+                    effects.append(Effect(Action.WRITE, call.paths.target(value.text),
+                                          Value.opaque(TextKind.ANY, "device logs")))
+        size = parsed.value("-G", "--buffer-size")
+        prune = parsed.value("-P", "--prune")
+        if size is not None or prune is not None:
+            effects.append(Effect(Action.CONFIGURE, SystemTarget(
+                "logs", Text.literal("buffer size" if size is not None else "prune list"))))
+        return _result(call, *effects)
+
+
+# cmd --------------------------------------------------------------------------------------------
+
+_WIFI_READS = frozenset({"status", "list-networks", "list-scan-results", "list-suggestions", "get-country-code",
+                         "is-verbose-logging", "network-requests", "list-requests", "get-softap-supported-features",
+                         "get-ipreach-disconnect", "get-overlay-config-values"})
+_WIFI_CHANGES = {"set-wifi-enabled": "wifi", "connect-network": "wifi network", "add-network": "saved wifi networks",
+                 "forget-network": "saved wifi networks", "add-suggestion": "wifi suggestions",
+                 "remove-suggestion": "wifi suggestions", "remove-all-suggestions": "wifi suggestions",
+                 "start-scan": "wifi scan", "set-scan-always-available": "wifi scanning",
+                 "start-softap": "wifi hotspot", "stop-softap": "wifi hotspot", "set-verbose-logging": "wifi logging",
+                 "force-country-code": "wifi country code", "set-country-code": "wifi country code",
+                 "disconnect": "wifi network", "reconnect": "wifi network", "set-connected-score": "wifi network"}
+_BLUETOOTH = {"enable": "bluetooth", "disable": "bluetooth"}
+
+
+def _as(call: Invocation, name: str, args: tuple[Arg, ...]) -> Invocation:
+    """``call`` as ``name ARGS``: ``cmd package list`` is ``pm list``."""
+    return replace(call, name=name, args=args)
+
+
+class Cmd:
+    """Android ``cmd [-l] SERVICE COMMAND [ARGS...]``: runs a system
+    service's shell command. ``package``, ``settings`` and ``appops`` are
+    ``pm``, ``settings`` and ``appops``; ``battery`` and ``deviceidle`` take
+    the commands their dumpsys takes; ``wifi`` (status and lists report;
+    set-wifi-enabled, connect-network, add-network, forget-network,
+    suggestions, the hotspot... change), ``connectivity airplane-mode
+    [enable|disable]`` and ``bluetooth_manager enable|disable``. Other
+    services are an unknown option."""
+    names = frozenset({"cmd"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        if not call.args:
+            return broken(call, "No service specified; use -l to list all running services.")
+        first = call.args[0]
+        if first.known in ("-l", "-w"):
+            return _result(call, _read("system services"))
+        service, args = first.known, call.args[1:]
+        if service is None:
+            return _result(call, _change("change", "system service state", first, reach=Reach.POSSIBLE))
+        verb = args[0].known if args else None
+        if args and verb in ("help", "-h", "--help"):
+            return information(call)
+        if service == "package":
+            return Pm().run(_as(call, "pm", args))
+        if service == "settings":
+            return Settings().run(_as(call, "settings", args))
+        if service == "appops":
+            return Appops().run(_as(call, "appops", args))
+        if not args:
+            return information(call)          # a service's usage text
+        if service in ("battery", "deviceidle"):
+            return Dumpsys().run(_as(call, "dumpsys", call.args))
+        if verb is None:
+            return _result(call, _change("change", f"{service} state", args[0], reach=Reach.POSSIBLE))
+        if service == "wifi":
+            if verb in _WIFI_READS:
+                return _result(call, _read("wifi state", args[0]))
+            if verb in _WIFI_CHANGES:
+                detail = args[1] if verb == "set-wifi-enabled" and len(args) > 1 else args[0]
+                return _result(call, _change("change", _WIFI_CHANGES[verb], detail))
+        elif service == "connectivity" and verb == "airplane-mode":
+            if len(args) == 1:
+                return _result(call, _read("airplane mode"))
+            return _result(call, _change("change", "airplane mode", args[1]))
+        elif service == "bluetooth_manager":
+            if verb in _BLUETOOTH:
+                return _result(call, _change("change", "bluetooth", args[0]))
+            if verb == "wait-for-state":
+                return _result(call, _read("bluetooth"))
+        return unmodeled_options(call, [f"cmd {service} {verb}"])
+
+
+MODELS = [Pm(), Settings(), Appops(), Dumpsys(), Getprop(), Setprop(), Logcat(), Cmd()]

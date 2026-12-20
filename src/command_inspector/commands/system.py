@@ -1,9 +1,10 @@
 """Programs that act on the whole machine: ``reboot``, ``poweroff``,
 ``halt``, ``shutdown`` (systemd and sysvinit forms, and the Windows
-``shutdown``), ``umount`` (util-linux), and ``dd``, which copies raw bytes.
+``shutdown``), ``mount`` and ``umount`` (util-linux), and ``dd``, which
+copies raw bytes.
 
-The power commands record a POWER effect naming the operation; ``umount``
-an UNMOUNT effect per filesystem. ``dd`` reads and writes like any other
+The power commands record a POWER effect naming the operation; ``mount`` a
+MOUNT effect, ``umount`` an UNMOUNT effect per filesystem. ``dd`` reads and writes like any other
 program: its input and output are files or devices, and a raw disk among
 them is judged by the system rules, an ordinary file by the file rules.
 What follows any of them is analyzed as usual.
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 from ..core.effects import Action, Effect
 from ..core.state import Status
-from ..core.targets import MachineTarget, MountTarget
+from ..core.targets import MachineTarget, MountTarget, SystemTarget
 from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
 from .base import CommandResult, Invocation, broken, information, unmodeled_options
@@ -155,6 +156,105 @@ class Umount:
             return broken(call, "bad usage")
         return CommandResult(effects=[Effect(Action.UNMOUNT, t) for t in targets],
                              stderr=Value.opaque(TextKind.ANY, "errors of umount"), status=Status.UNKNOWN)
+
+
+_MOUNT = OptionSpec.of("acfFnrwvVhilBMRm", "tOoLUTN", long_flags=(
+    "--all", "--no-canonicalize", "--fake", "--fork", "--no-mtab", "--read-only", "--rw", "--read-write",
+    "--verbose", "--version", "--help", "--internal-only", "--show-labels", "--bind", "--rbind", "--move",
+    "--make-shared", "--make-slave", "--make-private", "--make-unbindable", "--make-rshared", "--make-rslave",
+    "--make-rprivate", "--make-runbindable", "--onlyonce", "--mkdir", "--beneath"),
+    long_valued=("--types", "--test-opts", "--options", "--label", "--uuid", "--fstab", "--namespace", "--source",
+                 "--target", "--target-prefix", "--options-mode", "--options-source", "--map-users", "--map-groups"),
+    long_optional=("--options-source-force",))
+_MOUNT_PROPAGATION = ("--make-shared", "--make-slave", "--make-private", "--make-unbindable", "--make-rshared",
+                      "--make-rslave", "--make-rprivate", "--make-runbindable")
+
+
+class Mount:
+    """util-linux ``mount [OPTIONS] [SOURCE] [DIRECTORY]``: attaches SOURCE
+    (a device, an image, a share, a folder with ``--bind``) over DIRECTORY
+    (system.mount); one operand is looked up in /etc/fstab; ``-a`` mounts
+    every filesystem it lists; ``--make-*`` and ``-o remount`` change a
+    mount. Without operands (or with ``-l``) it lists the mounts
+    (system.read); ``--fake`` changes nothing."""
+    names = frozenset({"mount"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        parsed = parse(call.args, _MOUNT)
+        if parsed.unknown:
+            return unmodeled_options(call, parsed.unknown)
+        if parsed.has("-h", "--help", "-V", "--version"):
+            return information(call)
+        result = CommandResult(stdout=Value.opaque(TextKind.ANY, "output of mount"),
+                               stderr=Value.opaque(TextKind.ANY, "errors of mount"), status=Status.UNKNOWN)
+        fstab = parsed.value("-T", "--fstab")
+        if fstab is not None:
+            result.effects.append(Effect(Action.READ, call.paths.target(fstab.text)))
+        if parsed.has("-f", "--fake"):
+            return result
+        source = parsed.value("--source", "-L", "--label", "-U", "--uuid")
+        place = parsed.value("--target")
+        operands = list(parsed.operands)
+        if place is None and operands:
+            place = operands.pop()
+        if source is None and operands:
+            source = operands.pop()
+        if place is None:
+            if parsed.has("-a", "--all"):
+                if fstab is None:
+                    result.effects.append(Effect(Action.READ, call.paths.target(Text.literal("/etc/fstab"))))
+                result.effects.append(Effect(Action.MOUNT, MountTarget(None)))
+                return result
+            if source is None:
+                result.effects.append(Effect(Action.READ, SystemTarget("filesystems")))
+                return result
+            place, source = source, None
+        what = None
+        if source is not None:
+            label = parsed.value("-L", "--label")
+            uuid = parsed.value("-U", "--uuid")
+            what = (f"the filesystem labeled {label.describe()}" if label is source else
+                    f"the filesystem {uuid.describe()}" if uuid is source else source.describe())
+        if parsed.has("-m", "--mkdir"):
+            result.effects.append(Effect(Action.CREATE, call.paths.target(place.text)))
+        result.effects.append(Effect(Action.MOUNT, MountTarget(call.paths.target(place.text), what)))
+        return result
+
+
+class WindowsMount:
+    """The Windows NFS client: ``mount [-o OPTIONS] [-u:USER] [-p:PASSWORD]
+    \\\\SERVER\\SHARE DRIVE|*`` maps the share to a drive letter
+    (system.mount); ``mount`` alone lists the mounts."""
+    names = frozenset({"mount"})
+    platform = "windows"
+
+    def run(self, call: Invocation) -> CommandResult:
+        operands: list[Arg] = []
+        args = list(call.args)
+        index = 0
+        while index < len(args):
+            word = args[index].known
+            index += 1
+            if word is None or not word.startswith("-"):
+                operands.append(args[index - 1])
+            elif word in ("-h", "-?", "/?"):
+                return information(call)
+            elif word == "-o":
+                index += 1
+            elif not (word.startswith(("-o=", "-u:", "-p:")) or word in ("-f", "-s")):
+                return unmodeled_options(call, [word.split(":")[0]])
+        result = CommandResult(stdout=Value.opaque(TextKind.ANY, "output of mount"),
+                               stderr=Value.opaque(TextKind.ANY, "errors of mount"), status=Status.UNKNOWN)
+        if not operands:
+            result.effects.append(Effect(Action.READ, SystemTarget("filesystems")))
+            return result
+        if len(operands) != 2:
+            return broken(call, "a share and a drive must be given")
+        share, drive = operands
+        letter = drive.known
+        place = None if letter in (None, "*") else call.paths.target(Text.literal(letter.rstrip("\\") + "\\"))
+        result.effects.append(Effect(Action.MOUNT, MountTarget(place, share.describe())))
+        return result
 
 
 _DD_KEYS = {"if", "of", "bs", "ibs", "obs", "cbs", "count", "skip", "seek", "iseek", "oseek", "conv", "iflag",

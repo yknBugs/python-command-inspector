@@ -8,6 +8,11 @@ npx, pnpm, yarn, pip, pip3, twine, pytest, make).
 - Publishing (``npm publish``, ``twine upload``, ``dotnet nuget push``) sends
   local files: network.upload. A package named by URL is downloaded
   (network.download) and its code runs unread (execution.code-unavailable).
+  Packages from the default index are not a reported download
+  (``pip install torch``); from an index the command names they are
+  (``--extra-index-url URL``, ``--registry URL``).
+- What a project has installed (``pip list``, ``npm ls``) and dry runs
+  report nothing: each project has its own packages.
 - Scripts in ``package.json`` (``npm run``, ``npm test``, ``yarn build``) are
   read and analyzed as shell code when the file's content is known, and so
   are the lifecycle scripts ``npm install`` runs. Code that cannot be read
@@ -121,6 +126,27 @@ def _downloads(call: Invocation, operands: list[Arg], *, runs_code: bool) -> lis
             effects.extend(_Request().effects(call, arg.text, url(arg.text), saved=True))
             if runs_code:
                 effects.append(_unreadable(call, f"code of the package from {arg.describe()}", possible=False))
+    return effects
+
+
+def _index_downloads(call: Invocation, options: dict[str, list[Arg | None]], names: tuple[str, ...] | frozenset[str],
+                     *, paths: bool = False) -> list[Effect]:
+    """Packages fetched from an index the command names (``pip install
+    --extra-index-url URL``, ``npm install --registry URL``): a download
+    from it. The default index is not reported (``pip install torch``), nor
+    is an index named otherwise (``conda -c conda-forge``); with ``paths``
+    a local folder given as index is read (``pip -f ./wheels``)."""
+    effects: list[Effect] = []
+    for name in names:
+        for value in options.get(name, []):
+            if value is None:
+                continue
+            word = value.known
+            if word is not None and "://" not in word:
+                if paths and not word.lower().startswith("file:"):
+                    effects.append(Effect(Action.READ, call.paths.target(value.text)))
+            elif not (word or "").lower().startswith("file:"):
+                effects.extend(_Request().effects(call, value.text, url(value.text, default_scheme=None), saved=True))
     return effects
 
 
@@ -328,6 +354,7 @@ class Npm:
             if dry:
                 return _done(call, [])
             effects += _downloads(call, rest, runs_code=True)
+            effects += _index_downloads(call, options, ("--registry",))
             effects.append(_package("package-install", "npm packages", rest, "from package.json"))
             runs = [] if rest or "--ignore-scripts" in options or sub in ("link", "ln") else _lifecycle(call, effects)
             if sub in ("install-test", "it", "install-ci-test", "cit", "clean-install-test", "sit"):
@@ -508,6 +535,9 @@ _PIP_INSTALL_FLAGS = {"--user", "-U", "--upgrade", "--force-reinstall", "-I", "-
                       "--include-editable", "--all", "--files", "-f", "--no-binary", "--json"}
 
 
+_PIP_INDEX = ("-i", "--index-url", "--extra-index-url", "-f", "--find-links")
+
+
 class Pip:
     """pip: install (system.package-install; ``-r FILE`` and ``-c FILE``
     are read; a URL is downloaded and its build code runs), uninstall,
@@ -542,6 +572,7 @@ class Pip:
             if "--dry-run" in options:
                 return _done(call, effects)
             effects += _downloads(call, rest + editable, runs_code=True)
+            effects += _index_downloads(call, options, _PIP_INDEX, paths=True)
             target = (options.get("-t") or options.get("--target") or [None])[-1]
             if target is not None:
                 effects.append(Effect(Action.WRITE, call.paths.target(target.text),
@@ -553,6 +584,7 @@ class Pip:
             return _done(call, effects)
         if sub in ("download", "wheel"):
             effects += _downloads(call, rest, runs_code=sub == "wheel")
+            effects += _index_downloads(call, options, _PIP_INDEX, paths=True)
             where = (options.get("-d") or options.get("--dest") or options.get("-w") or options.get("--wheel-dir")
                      or [None])[-1]
             effects.append(Effect(Action.WRITE, call.paths.target(where.text if where else Text.literal(".")),
@@ -768,6 +800,7 @@ class Conda:
                 set(rest) & {"create", "update"}:
             if dry:
                 return _done(call, effects)
+            effects += _index_downloads(call, options, ("-c", "--channel"))
             effects.append(_package("package-install", "conda packages",
                                     [n for n in names if n.known not in ("create", "update")],
                                     "from the environment file"))
@@ -830,7 +863,8 @@ _DOTNET_VALUED = {"-c", "--configuration", "-f", "--framework", "-r", "--runtime
 
 
 class Dotnet:
-    """dotnet (v1's contract): build, test, list, sln list report; restore,
+    """dotnet: build, test, msbuild, pack, publish run the project's build
+    code and tests (execution.code-unavailable); list, sln list report; restore,
     add, remove, tool install/update/uninstall, nuget sources, workload
     changes are package-change; ``run``, ``exec``, ``tool run`` run code that
     is not analyzed; ``nuget push`` uploads; publish, pack, new, format write."""
@@ -856,7 +890,11 @@ class Dotnet:
         if operation is None:
             return _done(call, [_unreadable(call, f"the subcommand {operands[0].describe()}", possible=True)]
                          if operands else [])
-        if operation in ("build", "test", "help", "list", "msbuild", "clean", "sdk", "--info"):
+        if operation in ("build", "test", "msbuild"):
+            # MSBuild targets of the project, and its tests: code that cannot be read (as javac, pytest).
+            return _done(call, [_unreadable(call, f"the project's build and test code (dotnet {operation})",
+                                            possible=False)])
+        if operation in ("help", "list", "clean", "sdk", "--info"):
             return _done(call, [])
         if operation == "sln":
             return _done(call, [] if "list" in rest else [_package("package-change", "solution membership", [])])
@@ -886,10 +924,11 @@ class Dotnet:
                 "install", "uninstall", "update", "restore", "repair", "clean"}:
             return _done(call, [_package("package-change", ".NET package sources, packages or workloads", [])])
         if operation in ("publish", "pack"):
+            built = _unreadable(call, f"the project's build code (dotnet {operation})", possible=False)
             output = (options.get("-o") or options.get("--output") or [None])[-1]
             if output is None:
-                return _done(call, [])
-            return _done(call, [Effect(Action.CREATE, call.paths.target(output.text))])
+                return _done(call, [built])
+            return _done(call, [built, Effect(Action.CREATE, call.paths.target(output.text))])
         if operation in ("new", "format"):
             if operation == "format" and "--verify-no-changes" in options:
                 return _done(call, [])
@@ -916,8 +955,10 @@ _PACMAN_VALUED = {"--dbpath", "--root", "--sysroot", "--config", "--cachedir", "
 
 class Pacman:
     """pacman/paru (v1's contract): -R and -Sc change packages; -U, -S
-    (without -s, -i, -l), -Sy, -Su install; -Q, -Ss, -Si report; ``--print``
-    only prints. Bare paru is ``paru -Syu``."""
+    (without -s, -i, -l), -Sy, -Su install; -Q, -T and -D checks read what is
+    installed (system.read); -Ss, -Si, -Sl, -Sg and -F look up the
+    repositories' catalog (nothing); ``--print`` simulates (system.read). Bare paru is
+    ``paru -Syu``."""
     names = frozenset({"pacman", "paru", "yay"})
     platform = "posix"
 
@@ -940,7 +981,8 @@ class Pacman:
         if not flags and call.name != "pacman" and not operands:
             flags = "Syu"
         if "--print" in options or "p" in flags and ("S" in flags or "U" in flags):
-            return _done(call, [])
+            # What would be downloaded and installed: a simulation, more than a probe.
+            return _done(call, [Effect(Action.READ, SystemTarget("packages"))])
         packages = [a for a in operands]
         if "R" in flags:
             return _done(call, [_package("package-uninstall", "packages", packages)])
@@ -955,8 +997,11 @@ class Pacman:
             return _done(call, effects)
         if "D" in flags and options.keys() & {"--asdeps", "--asexplicit"}:
             return _done(call, [_package("package-change", "packages", packages)])
-        if "Q" in flags or "S" in flags or "F" in flags and "y" not in flags or "T" in flags or "D" in flags:
-            return _done(call, [])
+        if "Q" in flags or "T" in flags or "D" in flags:
+            # What is installed here: system information, as which reads the PATH.
+            return _done(call, [Effect(Action.READ, SystemTarget("packages"))])
+        if "S" in flags or "F" in flags and "y" not in flags:
+            return _done(call, [])          # the repositories' catalog (-Ss, -Si, -Sl, -Sg, -F): nothing of this machine
         if "F" in flags:
             return _done(call, [_package("package-change", "package file database", [])])
         return unmodeled_options(call, [f"{call.name} {' '.join(order) or '(no operation)'}"])
