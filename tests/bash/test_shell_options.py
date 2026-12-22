@@ -30,8 +30,11 @@ def test_nullglob_removes_a_pattern_that_matches_nothing():
     assert lines("shopt -s nullglob; ls *.zz", "execute") == ["execute ls"]
 
 
-def test_failglob_ends_the_shell_when_a_pattern_matches_nothing():
-    assert lines("shopt -s failglob; rm -f *.zz; rm -rf /etc", "execute", "delete") == []
+def test_failglob_skips_a_command_whose_pattern_matches_nothing():
+    # Bash skips the rest of the line; whether a pattern matches is the evidence's answer, which does
+    # not end the shell: what follows is analyzed.
+    assert lines("shopt -s failglob; rm -f *.zz; rm -rf /etc", "execute", "delete") == [
+        "execute rm -rf /etc", "delete /etc (recursive)"]
 
 
 def test_globstar_leaves_double_star_unexpanded():
@@ -85,3 +88,29 @@ def test_compgen_runs_its_command():
 ], ids=["runs", "lists"])
 def test_fc_runs_history_that_cannot_be_read(line, expected):
     assert lines(line, "unknown") == expected
+
+
+def deletes_reach(line):
+    return [(e.describe().removesuffix(" [possible]"), e.reach.name) for e in trace(line).effects
+            if e.action.value == "delete"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("set -e; false; rm -rf /etc", []),
+    ("set -e; (exit 1); rm -rf /etc", []),
+    ("set -e; cat /work/missing; rm -rf /etc", [("delete /etc (recursive)", "POSSIBLE")]),
+    ("set -o errexit; grep x /work/missing; rm -rf /etc", [("delete /etc (recursive)", "POSSIBLE")]),
+], ids=["false", "subshell-exit", "evidence", "evidence-grep"])
+def test_errexit_ends_the_shell_only_on_a_failure_the_command_decides(line, expected):
+    # A failure the evidence decides ends the shell possibly, as one not known without evidence.
+    assert deletes_reach(line) == expected
+
+
+@pytest.mark.parametrize("line, expected", [
+    (": ${X:?}; rm -rf /etc", [("delete /etc (recursive)", "POSSIBLE")]),
+    ("unset X; : ${X:?missing}; rm -rf /etc", []),
+    ("set -u; echo $X; rm -rf /etc", [("delete /etc (recursive)", "CERTAIN")]),
+], ids=["unknown", "unset", "nounset"])
+def test_only_a_variable_unset_by_the_command_ends_the_shell(line, expected):
+    # The caller's environment may hold any variable: an unknown one ends the shell possibly at most.
+    assert deletes_reach(line) == expected

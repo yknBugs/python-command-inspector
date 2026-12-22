@@ -291,6 +291,7 @@ class State:
     hashed: Mapping[str, tuple[Value, bool]] = field(default_factory=dict)
     status: Status = Status.SUCCESS
     positional: tuple[Value, ...] = ()
+    arg0: Value | None = None           # $0: the script as named (bash FILE), NAME of bash -c CODE NAME; None: bash
     buffers: Mapping[int, Value] = field(default_factory=dict)
     files: Overlay = field(default_factory=Overlay)
     reach: Reach = Reach.CERTAIN
@@ -523,6 +524,8 @@ def join_states(a: State | None, b: State | None, limits: Limits) -> State | Non
                  untracked=untracked, taint=a.taint, recency=a.recency,
                  options=(a.options & b.options) | ((a.options | b.options) & _UNION_OPTIONS),
                  aliases=a.aliases.join(b.aliases, limits), hashed=_join_aliases(a.hashed, b.hashed, limits), status=a.status.join(b.status), positional=positional,
+                 arg0=a.arg0 if a.arg0 == b.arg0 else (a.arg0 or Value.literal("bash")).join(
+                     b.arg0 or Value.literal("bash"), limits),
                  buffers=buffers, files=a.files.join(b.files, limits), reach=reach,
                  dirstack=dirstack, consumed=consumed, streams=_join_streams(a.streams, b.streams),
                  links={**a.links, **b.links})        # a link made on one path only may be followed

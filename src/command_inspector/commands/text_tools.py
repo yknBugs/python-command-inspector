@@ -195,7 +195,9 @@ class Dirname:
         for arg in parsed.operands:
             known = arg.known
             if known is not None:
-                out = out + Text.literal(posixpath.dirname(known.rstrip("/") or "/") or ".") + Text.literal("\n")
+                # dirname "" is ".", as dirname "a": both name the current folder.
+                folder = posixpath.dirname(known.rstrip("/") or "/") or "." if known else "."
+                out = out + Text.literal(folder) + Text.literal("\n")
                 continue
             parts = arg.text.split("/") if not arg.spread else None
             if parts is None or len(parts) < 2 or parts[-1].segments == ():

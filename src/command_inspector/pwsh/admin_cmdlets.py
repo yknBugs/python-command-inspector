@@ -15,9 +15,10 @@ from collections.abc import Callable
 from ..core.effects import Action, Effect
 from ..core.state import Status
 from ..core.targets import CredentialTarget, SystemTarget
-from ..core.text import Text, TextKind
+from ..core.evidence import FileKind
+from ..core.text import EMPTY, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value
-from .cmdlets import _LIMITS, Call, Cmdlet, Param, Result, _missing, _named, _targets
+from .cmdlets import _LIMITS, Call, Cmdlet, Param, Result, _dots, _found_items, _missing, _named, _status_of, _targets, _with_dots
 
 _REGISTRY = re.compile(r"(?i)^((microsoft\.powershell\.core\\)?registry::|hk(lm|cu|cr|u|cc):|hkey_[a-z_]+\\)")
 
@@ -28,12 +29,6 @@ def _change(kind: str, subject: str, detail: Text | None) -> Effect:
 
 def _read(subject: str) -> Effect:
     return Effect(Action.READ, SystemTarget(subject))
-
-
-def _what_if(call: Call) -> Result | None:
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal(f"What if: {call.name}"))
-    return None
 
 
 def _names(call: Call, *params: str) -> list[Text]:
@@ -47,9 +42,6 @@ def _names(call: Call, *params: str) -> list[Text]:
 
 def _system_change(kind: str, subject: str, *params: str) -> Callable[[Call], Result]:
     def run(call: Call) -> Result:
-        skipped = _what_if(call)
-        if skipped is not None:
-            return skipped
         names = _names(call, *params)
         if not names:
             return _missing(call, "Cannot process command because of one or more missing mandatory parameters: "
@@ -73,9 +65,6 @@ def _system_read(subject: str) -> Callable[[Call], Result]:
 def _security(call: Call) -> Result:
     """Set-ExecutionPolicy, Set/Add/Remove-MpPreference: every use changes a
     protection (v1: security-policy-change)."""
-    skipped = _what_if(call)
-    if skipped is not None:
-        return skipped
     detail = call.bound.text("ExecutionPolicy")
     if call.name.casefold() == "set-executionpolicy":
         if detail is None:
@@ -91,9 +80,6 @@ def _security(call: Call) -> Result:
 
 
 def _install(call: Call) -> Result:
-    skipped = _what_if(call)
-    if skipped is not None:
-        return skipped
     names = _names(call, "Name")
     if not names:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Name.")
@@ -124,9 +110,6 @@ def _add_type(call: Call) -> Result:
 
 
 def _clear_event_log(call: Call) -> Result:
-    skipped = _what_if(call)
-    if skipped is not None:
-        return skipped
     logs = call.bound.list("LogName")
     if not logs:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: LogName.")
@@ -145,9 +128,6 @@ def registry_aware(run: Callable[[Call], Result] | None, *, change: bool) -> Cal
         keys = _registry_keys(call)
         if not keys:
             return run(call) if run is not None else Result(status=Status.UNKNOWN)
-        skipped = _what_if(call)
-        if skipped is not None:
-            return skipped
         if change:
             return Result([_change("registry", "registry", k) for k in keys], status=Status.UNKNOWN)
         return Result([_read("registry")], output=Value.opaque(TextKind.ANY, f"output of {call.name}"),
@@ -161,9 +141,11 @@ def _get_item(call: Call) -> Result:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Path.")
     targets = _targets(call, paths)
     # The items stand for their paths: (Get-Item x).Delete() deletes x.
-    found = [converted for text, literal in paths if (converted := call.path_text(text, literal)) is not None]
-    output = Value(found, _LIMITS) if found else Value.opaque(TextKind.ANY, "items")
-    return Result([Effect(Action.LIST, t) for t in targets], output=output, status=Status.UNKNOWN)
+    found = _found_items(call, paths)
+    output = Value(found, _LIMITS)
+    # Piped on, the items give their paths (PSPath binds -LiteralPath by property name); -Stream's do not.
+    return Result([Effect(Action.LIST, t) for t in targets], output=output,
+                  status=_status_of(call, targets) if targets else Status.UNKNOWN, items=not call.bound.has("Stream"))
 
 
 def _item_property(call: Call) -> Result:

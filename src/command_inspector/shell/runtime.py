@@ -31,7 +31,8 @@ from ..core.limits import Limits
 from ..core.paths import FsPath, PathStyle, ResolvedPath, UnresolvedPath, UnresolvedReason, resolve
 from ..core.state import FileFact, FsView, State, Status, join_states, through_links
 from ..core.processes import selects_own
-from ..core.targets import (ContentTarget, CredentialTarget, FileTarget, DeviceTarget, NetworkTarget, ProcessTarget, ProgramTarget,
+from ..core.targets import (ContentTarget, CredentialTarget, DeviceKind, FileTarget, DeviceTarget, NetworkTarget,
+                            ProcessTarget, ProgramTarget,
                             RemoteCodeTarget, Stream, Target, TargetClassifier, TerminalTarget, UnknownReason, UnknownTarget)
 from ..core.text import DOWNLOADED, SECRET, Tag, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, join_values
@@ -179,6 +180,8 @@ def _run_code(ctx: Context, nested, run, state: State, io: Io, span: Span | None
         extra["positional"] = run.positional
     if run.env:
         extra["env"] = dict(run.env)
+    if run.clean_env:
+        extra["clean_env"] = True
     if run.remote is not None:
         extra["remote"] = run.remote
         if run.directory is not None:
@@ -423,16 +426,31 @@ class Context:
             return target
         return self.classifier.file(through_links(state.links[key], state))
 
-    def search(self, pattern: Text, state: State) -> tuple[Effect, list[Text] | None]:
+    def search(self, pattern: Text, state: State) -> tuple[Effect, list[Text] | None, frozenset[Text]]:
         """A wildcard path expanded against the evidence: the SEARCH effect
-        that names the matches, and the matches (None when the evidence
-        cannot tell)."""
-        from .patterns import expand_pathname
+        that names the matches, the matches (None when the evidence cannot
+        tell), and those only possible (a name starting with a dot that is
+        skipped when hidden: ``Glob.dots`` None)."""
+        from .patterns import expand_marked
         base = self.resolve(Text.literal("."), state) if state.cwd.single is not None else None
-        matches = expand_pathname(pattern, base if isinstance(base, FsPath) else None, self.fs(state),
-                                  self.style, self.limits)
+        marked = expand_marked(pattern, base if isinstance(base, FsPath) else None, self.fs(state),
+                               self.style, self.limits)
+        matches = None if marked is None else [text for text, _ in marked]
+        possible = frozenset(text for text, maybe in marked or () if maybe)
         found = tuple(self.file_target(m, state) for m in matches or ())
-        return Effect(Action.SEARCH, self.file_target(pattern, state), found=found), matches
+        return Effect(Action.SEARCH, self.file_target(pattern, state), found=found), matches, possible
+
+    def search_tree(self, folder: Text, name: Text, state: State, *, dots: bool | None
+                    ) -> tuple[Effect, list[Text] | None, frozenset[Text]]:
+        """``name`` in ``folder`` and every folder below it, as :meth:`search`."""
+        from .patterns import expand_tree
+        base = self.resolve(Text.literal("."), state) if state.cwd.single is not None else None
+        marked = expand_tree(folder, name, base if isinstance(base, FsPath) else None, self.fs(state),
+                             self.style, self.limits, dots=dots)
+        matches = None if marked is None else [text for text, _ in marked]
+        possible = frozenset(text for text, maybe in marked or () if maybe)
+        found = tuple(self.file_target(m, state) for m in matches or ())
+        return Effect(Action.SEARCH, self.file_target(folder, state), recursive=True, found=found), matches, possible
 
     # Effects ----------------------------------------------------------------
     def emit(self, state: State, effect: Effect, *, command: str | None = None, span: Span | None = None,
@@ -478,14 +496,16 @@ class Context:
         if isinstance(effect.target, NetworkTarget) and effect.target.site:
             self.requests.add(effect.target.site)
         state = apply_effect(self, state, effect)
-        if effect.action is Action.READ and isinstance(effect.target, FileTarget) and not effect.recursive:
+        piped = isinstance(effect.target, DeviceTarget) and effect.target.kind is DeviceKind.PIPE
+        if effect.action is Action.READ and (isinstance(effect.target, FileTarget) or piped) and not effect.recursive:
             self.secret_read(state, effect)
         else:
             self.check_written(effect, state)
         if effect.action in (Action.WRITE, Action.APPEND) and effect.content is not None:
             self.use_downloads(effect.content.tags)
-        if effect.action is Action.EXECUTE and isinstance(effect.target, (ProgramTarget, FileTarget)) \
+        if effect.action is Action.EXECUTE and (isinstance(effect.target, (ProgramTarget, FileTarget)) or piped) \
                 and isinstance(effect.target.path, FsPath):
+            # bash <(curl URL): the pipe holds what the process substitution wrote.
             # A program or script file whose content may be downloaded runs.
             tags = state.files.tags(effect.target.path)
             state = self.remote_code(state, tags, effect.command or "", effect.span)

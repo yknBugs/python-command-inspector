@@ -70,21 +70,100 @@ class Format:
 
 
 class Diskpart:
-    """``diskpart [/s SCRIPT]``: its commands (clean, format, delete
-    partition) come from the script or the input and are not modeled."""
+    """``diskpart [/s SCRIPT]``: its commands come from the script or the
+    input. A script whose content is known is analyzed (``_diskpart``);
+    otherwise its commands and the disks they select cannot be read."""
     names = frozenset({"diskpart"})
     platform = "windows"
 
     def run(self, call: Invocation) -> CommandResult:
+        from ..languages.python import read_source
         words = _words(call)
         if _help(words):
             return information(call)
         effects = []
+        script: str | None = None
+        given = False
         for index, word in enumerate(words):
             if word == "/s" and index + 1 < len(call.args):
-                effects.append(Effect(Action.READ, call.paths.target(call.args[index + 1].text)))
-        effects.append(_code_unavailable(call, "DiskPart commands and the disks they select"))
-        return _result(call, *effects)
+                target = call.paths.target(call.args[index + 1].text)
+                effects.append(Effect(Action.READ, target))
+                script, given = read_source(call, target), True
+        if not given and call.piped:
+            single = call.stdin.single
+            script = single.known if single is not None else None
+        if script is None:
+            effects.append(_code_unavailable(call, "DiskPart commands and the disks they select"))
+            return _result(call, *effects)
+        return _result(call, *effects, *_diskpart(call, script))
+
+
+# DiskPart's words, by their shortest accepted abbreviation (``sel dis 1``, ``cle``, ``del par``).
+def _dp(word: str, full: str) -> bool:
+    return len(word) >= min(3, len(full)) and full.startswith(word)
+
+
+def _diskpart(call: Invocation, script: str) -> list[Effect]:
+    """What a DiskPart script does: ``select disk|volume|partition`` picks
+    the object; ``clean``, ``create``, ``delete``, ``convert``, ``active``,
+    ``extend``, ``shrink``, ``gpt``, ``set id``, ``uniqueid`` write the
+    selected disk (system.drive-write); ``format`` formats the selected
+    volume; ``assign``/``remove`` mount and unmount it; ``online``,
+    ``offline``, ``attributes`` are settings; ``list``, ``detail`` read.
+    A script starts with nothing selected: a command that needs a selection
+    fails without one. A command no model knows cannot be read."""
+    from ..core.targets import FileTarget, MountTarget, unknown_drive
+    disk: object = None            # the selected disk's target
+    volume: Text | None = None     # how the selected volume (or partition) is named
+    effects: list[Effect] = []
+
+    def drive() -> object:
+        if disk is not None or volume is None:
+            return disk
+        return unknown_drive(f"the disk of {volume.describe()}")
+
+    for line in script.splitlines():
+        words = line.strip().casefold().split()
+        if not words or words[0] in ("rem", "exit", "help", "?"):
+            continue
+        verb, rest = words[0], words[1:]
+        if _dp(verb, "select"):
+            what = rest[0] if rest else ""
+            name = rest[1] if len(rest) > 1 else None
+            if _dp(what, "disk"):
+                target = call.paths.target(Text.literal(f"\\\\.\\PhysicalDrive{name}")) \
+                    if name is not None and name.isdigit() else None
+                disk = target if target is not None and not isinstance(target, FileTarget) else \
+                    unknown_drive(f"disk {name or 'not known'}")
+                volume = None
+            elif _dp(what, "volume"):
+                volume, disk = Text.literal(f"{name.upper()}:" if name and len(name) == 1 and name.isalpha()
+                                            else f"volume {name}"), None
+            elif _dp(what, "partition") and disk is not None:
+                held = disk.describe().rstrip("\\")  # type: ignore[attr-defined]
+                volume = Text.literal(f"partition {name} of {held}")
+            continue
+        if _dp(verb, "list") or _dp(verb, "detail") or _dp(verb, "filesystems") or _dp(verb, "rescan"):
+            effects.append(_read("disks"))
+        elif any(_dp(verb, w) for w in ("clean", "create", "delete", "convert", "active", "inactive", "extend",
+                                         "shrink", "gpt", "set", "uniqueid", "repair", "recover", "merge")):
+            what = "zeros" if verb.startswith("cle") and "all" in rest else f"DiskPart {verb}"
+            if drive() is not None:
+                effects.append(Effect(Action.WRITE, drive(), Value.opaque(TextKind.ANY, what)))  # type: ignore[arg-type]
+        elif _dp(verb, "format"):
+            if volume is not None:
+                effects.append(_change("format", "volume", volume))
+        elif (_dp(verb, "assign") or _dp(verb, "remove")) and volume is not None:
+            letter = next((w.split("=", 1)[1] for w in rest if w.startswith("letter=")), None)
+            place = call.paths.target(Text.literal(f"{letter.upper()}:\\")) if letter else None
+            where = place if isinstance(place, FileTarget) else unknown_drive(f"the drive of {volume.describe()}")
+            effects.append(Effect(Action.MOUNT if verb.startswith("as") else Action.UNMOUNT,
+                                  MountTarget(where, "a volume")))
+        elif _dp(verb, "online") or _dp(verb, "offline") or _dp(verb, "attributes") or _dp(verb, "automount"):
+            effects.append(_change("setting", "disks", Text.literal(" ".join(words))))
+        else:
+            effects.append(_code_unavailable(call, f"the DiskPart command {verb}"))
+    return effects
 
 
 class Vssadmin:

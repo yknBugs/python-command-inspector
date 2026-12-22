@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Callable
+import dataclasses
 from dataclasses import replace
 
 from ..core.numbers import parse_int
@@ -208,7 +209,10 @@ class PwshInterpreter:
             self.ctx.coverage.visit(target.type)
             target = target.operand
         self.ctx.coverage.visit(target)              # assigned, not read
+        self._items = False
         value, state, array = self._value_and_elements(node.value, state, io)
+        holds_items = self._items and isinstance(node.value, ast.Pipeline)
+        self._items = False
         if isinstance(target, ast.Variable) and target.name.casefold() == "erroractionpreference" and \
                 (target.drive or "").casefold() in ("", "global", "script", "local", "private") and \
                 any((t.known or "").casefold() in _SILENT for t in value):
@@ -260,6 +264,11 @@ class PwshInterpreter:
                     return outcome
                 outcome = self._assign_to(item, node, part, elements, None, after, io)
             return outcome
+        if isinstance(target, ast.Variable) and not target.drive and node.operator == "=":
+            # $files = Get-ChildItem ...: $files | Set-Content binds the items' paths.
+            marker = _ITEMS + self.key(target.name)
+            state = state.assign(marker, Value.literal("1")) if holds_items else \
+                (state.assign(marker, EMPTY_VALUE) if state.var(marker) is not None else state)
         return self._assign_to(target, node, value, array if node.operator == "=" else None,
                                self.type_of(node.value, state) if node.operator == "=" else "", state, io)
 
@@ -983,6 +992,14 @@ class PwshInterpreter:
         finally:
             self._piped_items = outer
 
+    def _holds_items(self, element, state: State) -> bool:  # type: ignore[no-untyped-def]
+        """``$files | ...``: a variable a pipeline of file system items was assigned to."""
+        if not isinstance(element, ast.CommandExpression) or not isinstance(element.expression, ast.Variable) \
+                or element.expression.drive:
+            return False
+        marker = state.var(_ITEMS + self.key(element.expression.name))
+        return marker is not None and any(t.known == "1" for t in marker.value)
+
     def _pipeline_elements(self, node: ast.Pipeline, state: State, io: Io) -> Outcome:
         piped: Value | None = None
         jumps: list[Jump] = []
@@ -1000,7 +1017,8 @@ class PwshInterpreter:
                 buffer = self.ctx.new_id()
                 self._items = False
                 outcome = self._element(element, current, io.with_fd(1, BufferSink(buffer)), piped)
-                self._piped_items = self._items and isinstance(element, ast.Command)
+                self._piped_items = self._items and isinstance(element, ast.Command) or \
+                    index == 0 and self._holds_items(element, current)
                 jumps.extend(outcome.jumps)
                 ends = [s for s in (outcome.ok, outcome.fail) if s is not None]
                 if not ends:
@@ -1417,9 +1435,10 @@ class PwshInterpreter:
             call = self._call(cmdlet.name, bound, piped, state)
             if not complete:
                 over = too_many_arguments(cmdlet.name, count).effects
-        if cmdlet.should_process and bound.certain("WhatIf"):
-            # -WhatIf: the cmdlet only says what it would do.
-            result = Result(output=Value.literal(f"What if: {cmdlet.name}\n"))
+        if cmdlet.should_process and bound.certain("WhatIf") and cmdlet.run is not None:
+            # -WhatIf: the cmdlet only says what it would do (pwsh/what_if.py).
+            from .what_if import what_if
+            result = what_if(call, cmdlet.run)
         else:
             result = cmdlet.run(call)
         self._items = result.items
@@ -1429,6 +1448,8 @@ class PwshInterpreter:
         effects, tags = self.ctx.spread(cmdlet.name, result.effects, inputs, state)
         result = replace(result, effects=effects, output=result.output.tagged(tags))
         for effect in (*over, *call.searches, *result.effects):
+            if call.possible and effect.target in call.possible:
+                effect = replace(effect, reach=Reach.POSSIBLE)
             state = self.ctx.emit(state, effect, command=cmdlet.name, span=span)
         state = run_handed_code(self.ctx, self.nested, result.runs, state, cmdlet.name, span)
         state = self.ctx.write_output(state, io.stdout, result.output, command=cmdlet.name, span=span)
@@ -1468,7 +1489,10 @@ class PwshInterpreter:
                 all(v.casefold() == "stop" for v in preference.value.known)
         if not stop:
             return outcome
-        return Outcome(outcome.ok, None, (*outcome.jumps, Jump(_THROW, outcome.fail, Status.FAILURE, levels=0)))
+        # The throw goes to a catch, possibly: whether the cmdlet fails is mostly the evidence's answer,
+        # and only exit and throw end the script for certain (user 2026-12-21). What follows is analyzed.
+        fail = outcome.fail.possible()
+        return Outcome(outcome.ok, fail, (*outcome.jumps, Jump(_THROW, fail, Status.FAILURE, levels=0)))
 
     def _call(self, name: str, bound: Bound, piped: Value | None, state: State) -> Call:
         return Call(name, bound, piped, state, self.ctx.style,
@@ -1567,10 +1591,11 @@ class PwshInterpreter:
                                             None if item is not None else piped, item, span)
             if bound.has("Parallel"):
                 process += self._scripts_in(bound.values.get("Parallel"))
-            items_in = self._piped_items
+            items_in = self._piped_items and any(_outputs_input(b) for b in process if b)
             outcome = self._foreach_object([b for b in begin if b], [b for b in process if b],
                                            [b for b in end if b], state, io, None if item is not None else piped, item)
-            self._items = items_in                    # % { $_ }: the objects may go on as they came
+            # % { $_ }: the objects may go on as they came; % { $_.FullName } writes strings.
+            self._items = items_in
             return outcome
         if title == "Invoke-Expression":
             # The code is the argument, or the pipeline input (Get-Content x.ps1 | iex).
@@ -1748,6 +1773,14 @@ class PwshInterpreter:
         any number of times."""
         if not scripts:
             return Outcome.of(state, state.status)
+        maybe_none = False
+        if piped is not None:
+            # An empty alternative is no object ($null from Get-Item missing): the scripts may not run.
+            objects_in = [t for t in piped if t.known != ""]
+            if not objects_in:
+                return Outcome.of(state, state.status)
+            maybe_none = len(objects_in) < len(piped)
+            piped = Value(objects_in, self.ctx.limits)
         current = piped if piped is not None else EMPTY_VALUE
         elements = tuple(Value.of(t) for t in item) if isinstance(item, tuple) else None
         if item is not None and not isinstance(item, tuple):
@@ -1786,7 +1819,7 @@ class PwshInterpreter:
 
         start = state
         first_jumps: list[Jump] = []
-        if all(t.known for t in piped):
+        if all(t.known for t in piped) and not maybe_none:
             following = once(state, first_jumps)
             if following is None:
                 return Outcome.unreachable(tuple(first_jumps))
@@ -2132,7 +2165,8 @@ class PwshInterpreter:
                         if len(piece) == 2 and piece[0] == "`":
                             segments.append(piece[1])
                         elif piece:
-                            segments.extend(Text.pattern(piece).segments)
+                            # A wildcard matches names starting with a dot unless hidden (Windows: an attribute).
+                            segments.extend(Text.pattern(piece, dots=None if self.windows else False).segments)
             else:
                 segments.append(segment)
         return Text(segments)
@@ -3079,6 +3113,35 @@ def _variable_options(bound: Bound) -> tuple[bool | None, bool]:
         return None, False
     return "readonly" in names, "constant" in names
 _TYPE = "\x00TYPE:"           # a hidden variable per variable: "number", "string" or "unknown"
+_ITEMS = "\x00ITEMS:"         # a hidden variable per variable: "1" when it holds file system items
+
+
+def _outputs_input(block) -> bool:  # type: ignore[no-untyped-def]
+    """Whether a script block writes its input object itself (``$_``,
+    ``$PSItem``, ``Write-Output $_``), not only something made from it
+    (``$_.FullName``); nested script blocks are not looked into."""
+    def bare(node) -> bool:  # type: ignore[no-untyped-def]
+        return isinstance(node, ast.Variable) and node.name.casefold() in ("_", "psitem")
+
+    def walk(node) -> bool:  # type: ignore[no-untyped-def]
+        if isinstance(node, ast.Pipeline) and len(node.elements) == 1:
+            element = node.elements[0]
+            if isinstance(element, ast.CommandExpression) and bare(element.expression):
+                return True
+            if isinstance(element, ast.Command) and any(bare(e) for e in element.elements) and \
+                    str(getattr(element.name, "value", "")).casefold() in ("write-output", "echo", "write"):
+                return True
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for field in dataclasses.fields(node):
+                value = getattr(node, field.name)
+                for child in value if isinstance(value, tuple) else (value,):
+                    if isinstance(child, tuple):
+                        if any(walk(c) for c in child if dataclasses.is_dataclass(c)):
+                            return True
+                    elif dataclasses.is_dataclass(child) and not isinstance(child, ast.ScriptBlock) and walk(child):
+                        return True
+        return False
+    return any(walk(b) for _, b in block.blocks)
 _NUMBER_TYPES = {"int", "int32", "int64", "long", "double", "float", "single", "decimal", "byte", "int16", "short",
                  "uint32", "uint64", "uint16", "sbyte"}
 _FORMAT_ITEM = re.compile(r"\{\{|\}\}|\{(\d+)\}|[{}]")

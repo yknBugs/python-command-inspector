@@ -112,6 +112,9 @@ class Expander:
     def __init__(self, interpreter: BashInterpreter):
         self.interp = interpreter
         self.ctx = interpreter.ctx
+        # failglob in the last bound_fields: True every reading had a pattern that matched
+        # nothing, None some did, False none. The command fails without running; the shell goes on.
+        self.unmatched: bool | None = False
 
     # Public entry points ------------------------------------------------------
     def fields(self, words: tuple[ast.Word, ...], state: State, io: Io,
@@ -152,13 +155,16 @@ class Expander:
             args = self._split(items[1:] if items and items[0] is BREAK else items, ifs_of(state))
             expanded, state, unmatched = self._glob(args, state, span)
             if unmatched:
-                failed += 1               # failglob: an expansion error, the shell exits
+                failed += 1               # failglob: an expansion error, the command does not run
                 continue
             vectors.append((tuple(expanded), bindings))
+        self.unmatched = False
         if failed:
+            # Bash skips the rest of the line. Whether a pattern matches is the evidence's answer,
+            # and the evidence does not end the shell (user 2026-12-21): what follows is analyzed.
             state = self.ctx.write_output(state, io.stderr, Value.literal("no match\n"), command=None, span=span,
                                           stream=Stream.STDERR)
-            aborts = True if not vectors or aborts is True else None     # every reading fails, or some
+            self.unmatched = True if not vectors else None     # every reading fails, or some
         return list(dict.fromkeys(vectors)), state, aborts
 
     def _braced(self, words: tuple[ast.Word, ...]) -> list[ast.Word]:
@@ -297,13 +303,13 @@ class Expander:
             value = Value.literal(str(len(state.positional)))
             return Var(value), value
         if name == "0":
-            value = Value.literal("bash")
+            value = state.arg0 or Value.literal("bash")
             return Var(value), value
         if name == "-":
             value = Value.literal("hB")
             return Var(value), value
         if name.isdigit() and parse_int(name) == 0:
-            value = Value.literal("bash")                # ${00} is $0
+            value = state.arg0 or Value.literal("bash")    # ${00} is $0
             return Var(value), value
         if name.isdigit():
             index = parse_int(name) - 1

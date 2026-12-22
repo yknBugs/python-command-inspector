@@ -117,7 +117,7 @@ def test_windows_reserved_names_are_devices(text):
     ("rm -rf ~/../../etc", "delete <any possible path>/etc (recursive)"),
     ("rm -rf $HOME/../etc", "delete <any possible path>/etc (recursive)"),
     ("rm -rf ~/a/../../x/../etc", "delete <any possible path>/etc (recursive)"),
-    ("rm -rf ~/..", "delete <any possible path> (recursive)"),
+    ("rm -rf ~/../x", "delete <any possible path>/x (recursive)"),
     ("rm -rf ~/a/../.ssh", "delete ~/.ssh (recursive)"),
 ], ids=["above", "home-variable", "above-then-down", "parent", "inside"])
 def test_above_an_unknown_home_is_any_path(line, expected):

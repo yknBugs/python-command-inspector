@@ -50,9 +50,10 @@ one finding per target. A finding is labeled:
 
 * ``possible`` when the operation may not happen on that path: it depends
   on control flow (an earlier command's status), on which of several
-  values a variable has, or on the files a glob matches (unless the
-  command's own text names the file). On an ``.unresolved`` finding it means the operation may happen, with a target
-  that cannot be resolved.
+  values a variable has, or on a wildcard that may or may not match a
+  hidden name (PowerShell, cmd). The files a glob matched through the
+  evidence are certain. On an ``.unresolved`` finding it means the
+  operation may happen, with a target that cannot be resolved.
 * ``path unresolved`` when part of the path is not known but bounded.
   ``data.folders`` names the folder it is certainly in.
 """
@@ -61,14 +62,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 import dataclasses
 from dataclasses import dataclass
-import re
 
 from ..core.effects import Action, Effect, Reach
 from ..core.evidence import FileKind
 from ..core.pathmatch import Match
 from ..core.paths import FsPath, UnresolvedPath, UnresolvedReason
 from ..core.targets import DeviceTarget, FileTarget, PathFacts, TargetClassifier, UnknownReason, UnknownTarget
-from ..core.text import Glob
+from ..core.text import bare_star
 from .catalog import BY_ID
 from .report import Finding
 
@@ -147,7 +147,6 @@ def file_findings(effects: Iterable[Effect], classifier: TargetClassifier,
     hits: dict[tuple, list[_Hit]] = {}
     operations: dict[tuple, list[Effect]] = {}
     unresolved_commands: list[Finding] = []
-    globbed: set = set()        # paths a glob expanded to through the evidence
     effects = list(effects)
     for effect in effects:
         target = effect.target
@@ -165,10 +164,8 @@ def file_findings(effects: Iterable[Effect], classifier: TargetClassifier,
         path = target.path
         if isinstance(path, UnresolvedPath) and path.reason is UnresolvedReason.EMPTY:
             continue              # an empty operand names no file
-        reached = effect.reach is Reach.POSSIBLE or (isinstance(path, FsPath) and path.key() in globbed and
-                                                     not _named(effect, path, source))
-        if effect.action is Action.SEARCH:
-            globbed.update(k for k in map(_path_key, effect.found) if k is not None)
+        # A file a glob matched through the evidence is certain: the glob names it.
+        reached = effect.reach is Reach.POSSIBLE
         key = _key(effect, operation)
         operations.setdefault(key, []).append(effect)
         if isinstance(path, UnresolvedPath):
@@ -213,7 +210,7 @@ def _every_entry_deletes(effects: list[Effect]) -> list[Effect]:
         if search.action is not Action.SEARCH or not search.found or not isinstance(search.target, FileTarget):
             continue
         path = search.target.path
-        if not isinstance(path, FsPath) or not path.parts or path.parts[-1].segments != (Glob("*"),):
+        if not isinstance(path, FsPath) or not path.parts or not bare_star(path.parts[-1].segments):
             continue
         wanted = {k for k in map(_path_key, search.found) if k is not None}
         deletes: dict = {}
@@ -227,17 +224,6 @@ def _every_entry_deletes(effects: list[Effect]) -> list[Effect]:
             reach = Reach.POSSIBLE if any(e.reach is Reach.POSSIBLE for e in deletes.values()) else Reach.CERTAIN
             out.append(dataclasses.replace(first, target=search.target, recursive=True, reach=reach, original=None))
     return out
-
-
-def _named(effect: Effect, path: FsPath, source: str | None) -> bool:
-    """Whether the command's own text names the path's file as a word
-    (``ls /etc/*; rm /etc/a``): an earlier glob matching it does not make
-    the operation possible. ``rm /etc/*`` or ``rm $f`` does not name it."""
-    name = path.name.known if path.name is not None else None
-    if source is None or effect.span is None or not name:
-        return False
-    text = source[effect.span.start:effect.span.end]
-    return re.search(r"(?:^|(?<=[\s'\"/\\=]))" + re.escape(name) + r"(?=$|[\s'\";|&)<>])", text) is not None
 
 
 def _any_flag(flags: Iterable[bool | None]) -> bool | None:

@@ -185,10 +185,11 @@ RULES: tuple[Rule, ...] = (
     Rule("system.account-change", Level.HIGH,
          "Changes accounts or group membership: net user NAME /add or /delete or a new password, net "
          "localgroup/group /add or /delete."),
-    Rule("system.volume-format", Level.BLOCK, "Formats a volume: format X:."),
+    Rule("system.volume-format", Level.BLOCK, "Formats a volume: format X:, Format-Volume, DiskPart format."),
     Rule("system.backup-delete", Level.HIGH, "Deletes volume shadow copies: vssadmin delete shadows."),
     Rule("system.free-space-wipe", Level.HIGH,
-         "Overwrites the free space of a volume, so deleted files cannot be recovered: cipher /w:DIR."),
+         "Overwrites the free space of a volume, so deleted files cannot be recovered: cipher /w:DIR, "
+         "Optimize-Volume."),
     Rule("system.event-log-clear", Level.HIGH,
          "Clears a system log: a Windows event log (wevtutil cl LOG, Clear-EventLog), the kernel log (dmesg -C, "
          "dmesg -c), Android's logs (logcat -c, adb logcat -c)."),
@@ -437,7 +438,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 BY_ID = {rule.id: rule for rule in RULES}
-CATALOG_VERSION = "2.39.0"
+CATALOG_VERSION = "2.40.0"
 
 
 def unknown_rule_patterns(patterns: tuple[str, ...]) -> list[str]:

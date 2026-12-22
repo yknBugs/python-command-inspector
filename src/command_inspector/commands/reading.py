@@ -108,6 +108,28 @@ def _combine(statuses: list[Status]) -> Status:
     return Status.UNKNOWN
 
 
+def _listing(call: Invocation, parsed) -> Value | None:  # type: ignore[no-untyped-def]
+    """``ls [-1aA] [DIR]``: the names the evidence lists, one per line (as
+    ls prints them to a pipe); None for other options or when it cannot tell."""
+    options = set(parsed.options)
+    if parsed.ambiguous or not options <= {"-1", "-a", "-A", "--all", "--almost-all"} or len(parsed.operands) > 1:
+        return None
+    operand = parsed.operands[0].text if parsed.operands else Text.literal(".")
+    path = call.paths.resolve(operand)
+    if not isinstance(path, FsPath):
+        return None
+    info = call.fs.stat(path)
+    if not isinstance(info, Stat) or info.kind is not FileKind.DIRECTORY:
+        return None
+    names = call.fs.list(path)
+    if not isinstance(names, tuple):
+        return None
+    shown = [n for n in names if options & {"-a", "-A", "--all", "--almost-all"} or not n.startswith(".")]
+    if options & {"-a", "--all"}:
+        shown = [".", "..", *shown]
+    return Value.literal("".join(f"{n}\n" for n in sorted(shown)))
+
+
 class Ls:
     names = frozenset({"ls"})
 
@@ -129,7 +151,7 @@ class Ls:
             statuses.append(Status.UNKNOWN if info is None else
                             Status.FAILURE if info.kind is FileKind.MISSING else Status.SUCCESS)
         result.status = _combine(statuses)
-        result.stdout = Value.opaque(TextKind.ANY, "directory listing")
+        result.stdout = _listing(call, parsed) or Value.opaque(TextKind.ANY, "directory listing")
         if result.status is not Status.SUCCESS:
             result.stderr = Value.opaque(TextKind.ANY, "ls error")
         return result

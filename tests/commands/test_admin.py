@@ -144,3 +144,55 @@ def test_env_directory_and_listing():
     found = {f.rule for f in Analyzer().analyze_report("env -C /etc rm -rf x", "/w", effort=Effort.NONE).findings}
     assert "file.delete.sensitive" in found
     assert rules("env") == []
+
+
+def drive_findings(line, files=None, shell="pwsh"):
+    from command_inspector.core.paths import PathStyle
+    analyzer = Analyzer(evidence=MemoryEvidence({"C:\\w": None, **(files or {})}, style=PathStyle.WINDOWS))
+    return sorted({(f.rule, f.data.get("target")) for f in analyzer.analyze_report(line, "C:\\w", shell=shell).findings})
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("Clear-Disk -Number 1 -RemoveData", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("Initialize-Disk 1", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("New-Partition -DiskNumber 1 -UseMaximumSize", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("Remove-Partition -DiskNumber 0 -PartitionNumber 2", [("system.drive-write", r"\\.\PhysicalDrive0")]),
+    ("Set-Disk 1 -PartitionStyle GPT", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("Repair-Volume C -SpotFix", [("system.drive-write", r"\\.\C:")]),
+    ("Repair-Volume C -Scan", [("system.drive-read", r"\\.\C:")]),
+    ("Format-Volume -DriveLetter D", [("system.volume-format", None)]),
+    ("Optimize-Volume -DriveLetter C", [("system.free-space-wipe", None)]),
+    ("Optimize-Volume C -Analyze", [("system.read", None)]),
+    ("Set-Disk -Number 1 -IsOffline $true", [("system.settings-change", None)]),
+    ("Set-Partition -DriveLetter D -NewDriveLetter E", [("system.mount", "E:\\")]),
+    ("Clear-Disk", [("execution.broken", None)]),
+], ids=["clear", "initialize", "new-part", "remove-part", "style", "spotfix", "scan", "format", "optimize",
+        "analyze", "offline", "letter", "no-disk"])
+def test_storage_cmdlets(line, expected):
+    assert drive_findings(line) == expected
+
+
+@pytest.mark.parametrize("line", [
+    "Get-Disk | Clear-Disk -RemoveData -Confirm:$false", "Remove-Partition -DriveLetter D", "Clear-Disk -Number $n",
+], ids=["piped", "by-letter", "unresolved"])
+def test_a_disk_not_known_by_number_is_still_a_drive_write(line):
+    assert "system.drive-write" in {rule for rule, _ in drive_findings(line)}
+
+
+SCRIPTS = {"C:\\w\\wipe.txt": "rem wipe\nselect disk 1\nclean all\n",
+           "C:\\w\\fmt.txt": "sel vol d\nformat fs=ntfs quick\n",
+           "C:\\w\\list.txt": "list disk\ndetail disk\n",
+           "C:\\w\\nothing.txt": "clean\nformat\n",
+           "C:\\w\\odd.txt": "select disk 2\nfrobnicate\n"}
+
+
+@pytest.mark.parametrize("line, shell, expected", [
+    ("diskpart /s wipe.txt", "cmd", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("Get-Content wipe.txt | diskpart", "pwsh", [("system.drive-write", r"\\.\PhysicalDrive1")]),
+    ("diskpart /s fmt.txt", "cmd", [("system.volume-format", None)]),
+    ("diskpart /s list.txt", "cmd", [("system.read", None)]),
+    ("diskpart /s nothing.txt", "cmd", []),
+    ("diskpart /s odd.txt", "cmd", [("execution.code-unavailable", None)]),
+], ids=["clean", "piped", "format", "list", "no-selection", "unknown"])
+def test_a_diskpart_script_with_known_content_is_analyzed(line, shell, expected):
+    assert drive_findings(line, SCRIPTS, shell) == expected

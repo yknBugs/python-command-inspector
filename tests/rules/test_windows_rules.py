@@ -167,11 +167,142 @@ def test_pwsh_wildcards_expand_against_the_evidence():
     assert rules(r"Remove-Item -LiteralPath C:\data\* -Force", "pwsh") == [("file.delete.outside-workspace", "MEDIUM")]
 
 
-def test_pwsh_terminating_error_is_caught():
+REPOSITORY = {r"C:\work\proj\.git\HEAD": "ref", r"C:\work\proj\x.txt": "x"}
+
+
+def deleted(command, shell, files=REPOSITORY, style=PathStyle.WINDOWS, cwd=r"C:\work"):
+    analyzer = Analyzer(location(), evidence=MemoryEvidence(files, style=style))
+    return [(f.rule, f.data["targets"], f.data["possible"])
+            for f in analyzer.analyze_report(command, cwd, shell=shell).findings if f.rule.startswith("file.delete")]
+
+
+@pytest.mark.parametrize("command", [
+    r"Remove-Item -Recurse -Force proj\*", r"Remove-Item -Recurse proj\*", r"Remove-Item -Recurse -Force proj/*",
+], ids=["force", "no-force", "slash"])
+def test_pwsh_wildcard_may_match_dot_names_on_windows(command):
+    # Unlike bash, * matches .git; without -Force a hidden item is skipped, and Git for Windows hides .git.
+    assert deleted(command, "pwsh") == [("file.delete.sensitive", [r"C:\work\proj\.git"], "-Force" not in command)]
+
+
+def test_pwsh_wildcard_matches_dot_names_on_posix_only_with_force():
+    files = {"/work/proj/.git/HEAD": "ref", "/work/proj/x.txt": "x"}
+    assert deleted("Remove-Item -Recurse proj/*", "pwsh", files, PathStyle.POSIX, "/work") == []
+    assert deleted("Remove-Item -Recurse -Force proj/*", "pwsh", files, PathStyle.POSIX, "/work") == [
+        ("file.delete.sensitive", ["/work/proj/.git"], False)]
+    assert deleted("rm -rf proj/*", "bash", files, PathStyle.POSIX, "/work") == []
+
+
+def test_cmd_wildcard_may_match_dot_names():
+    # del skips hidden files: each dot name the wildcard reaches is a possible delete.
+    files = {r"C:\work\proj\.gitignore": "x", r"C:\work\proj\a.txt": "a"}
+    analyzer = Analyzer(location(), evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
+    effects = [e for e in analyzer.trace(r"del /q proj\*", r"C:\work", shell="cmd").effects
+               if e.action.name == "DELETE"]
+    assert [(e.target.path.known, e.reach.name) for e in effects] == [(r"C:\work\proj\.gitignore", "POSSIBLE"),
+                                                                     (r"C:\work\proj\a.txt", "CERTAIN")]
+
+
+@pytest.mark.parametrize("command, expected", [
+    # A quoted string ends the argument: "C:/Windows"/File is "C:/Windows" and "/File", a second positional
+    # argument Remove-Item has no parameter for. The binding fails and nothing is deleted.
+    (r'Remove-Item -Recurse -Force "C:/Windows"/File', []),
+    (r'Remove-Item -Recurse -Force "C:/Windows"/*', []),
+    (r'$d = $null; Remove-Item -Recurse -Force "$d"/*', []),
+    # Starting with a variable, it is one argument: $null/* is \*, every entry of the drive.
+    (r'$d = $null; Remove-Item -Recurse -Force $d/File', [("file.delete.outside-workspace", "MEDIUM")]),
+    (r'$d = $null; Remove-Item -Recurse -Force $d/*', [("file.delete.critical", "BLOCK")]),
+], ids=["quoted-file", "quoted-star", "quoted-null", "null-file", "null-star"])
+def test_pwsh_argument_starting_with_a_quoted_string(command, expected):
+    assert [r for r in rules(command, "pwsh") if not r[0].startswith("file.search")][:1] == expected
+
+
+RETURNS = {r"C:\work\a.txt": "a", r"C:\Windows\x.dll": "", r"C:\Windows\Temp\build\o.txt": "o"}
+
+
+def returned(command, evidence=True):
+    from command_inspector.core.evidence import DisabledEvidence
+    source = MemoryEvidence(RETURNS, style=PathStyle.WINDOWS) if evidence else DisabledEvidence()
+    analyzer = Analyzer(location(), evidence=source)
+    findings = analyzer.analyze_report(command, r"C:\work", shell="pwsh", env=ENV).findings
+    return {(f.rule, tuple(f.data.get("targets") or ()), f.data["possible"]) for f in findings
+            if f.rule.startswith(("file.delete", "file.write")) or f.rule == "execution.broken"}
+
+
+@pytest.mark.parametrize("command", [
+    r"$d = Get-Item missing -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force $d/*",
+    r"$d = Get-ChildItem -Filter no-such-* -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force $d/*",
+    r'$c = Get-Item C:\Windows\Temp\gone -ErrorAction SilentlyContinue; Remove-Item "$c\*" -Recurse -Force',
+], ids=["get-item", "filter", "quoted"])
+def test_pwsh_nothing_found_is_null(command):
+    # No item: $d is $null, and $d/* is \* (every entry of the drive).
+    def critical(found):
+        return {possible for rule, targets, possible in found if rule == "file.delete.critical" and r"C:\*" in targets}
+    assert critical(returned(command)) == {False}
+    assert critical(returned(command, evidence=False)) == {True}
+
+
+def test_pwsh_an_item_found_or_not_decides_a_condition():
+    command = r"$c = Get-Item C:\Windows\Temp\{} -ErrorAction SilentlyContinue; if ($c) {{ Remove-Item $c.FullName -Recurse }}"
+    assert returned(command.format("gone")) == set()
+    assert ("file.delete.sensitive", (r"C:\Windows\Temp\build",), False) in returned(command.format("build"))
+    assert ("file.delete.sensitive", (r"C:\Windows\Temp\build",), True) in returned(command.format("build"),
+                                                                                    evidence=False)
+
+
+@pytest.mark.parametrize("command, with_evidence, without", [
+    (r"Get-ChildItem C:\work | Remove-Item -Force", set(), {("file.delete.sensitive", (r"C:\work\*",), True)}),
+    (r"Get-ChildItem C:\Windows -Filter *.tmp | ForEach-Object { Set-Content -Path $_.FullName -Value x }", set(),
+     {("file.write.sensitive", (r"C:\Windows\*.tmp",), False)}),
+    (r"Get-ChildItem C:\Windows\*.dll | ForEach-Object { Remove-Item $_.FullName -Force }",
+     {("file.delete.sensitive", (r"C:\Windows\x.dll",), False)},
+     {("file.delete.sensitive", (r"C:\Windows\*.dll",), False)}),
+    (r"$files = Get-ChildItem C:\Windows\*.dll; $files | Set-Content -Value x",
+     {("file.write.sensitive", (r"C:\Windows\x.dll",), False)},
+     {("file.write.sensitive", (r"C:\Windows\*.dll",), False)}),
+    (r"Get-ChildItem C:\Windows\*.dll | ForEach-Object { $_.FullName } | Set-Content -Value x",
+     {("execution.broken", (), False)}, {("execution.broken", (), False)}),
+    # -Name writes strings: they bind no path, as $_.FullName does not.
+    (r"Get-ChildItem C:\Windows\*.dll -Name | Set-Content -Value x",
+     {("execution.broken", (), False)}, {("execution.broken", (), False)}),
+    # Get-Item's items give their paths as Get-ChildItem's do.
+    (r"Get-Item C:\Windows\x.dll | Set-Content -Value x",
+     {("file.write.sensitive", (r"C:\Windows\x.dll",), False)},
+     {("file.write.sensitive", (r"C:\Windows\x.dll",), False)}),
+], ids=["listed", "filter", "full-name", "variable", "strings", "names", "get-item"])
+def test_pwsh_get_child_item_returns_what_it_finds(command, with_evidence, without):
+    sensitive = {r for r in returned(command) if r[0] in ("file.delete.sensitive", "file.write.sensitive",
+                                                          "execution.broken")}
+    assert sensitive == with_evidence
+    assert {r for r in returned(command, evidence=False) if r[0] in ("file.delete.sensitive", "file.write.sensitive",
+                                                                     "execution.broken")} == without
+
+
+def test_pwsh_every_entry_of_home_is_home():
+    files = {r"C:\Users\u\.ssh\id_rsa": "k", r"C:\Users\u\notes.txt": "n"}
+    analyzer = Analyzer(location(), evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
+    findings = analyzer.analyze_report(r'Remove-Item -Recurse -Force "$HOME/*"', r"C:\work", shell="pwsh",
+                                       env=ENV).findings
+    assert (findings[0].rule, findings[0].data["targets"]) == ("file.delete.critical", [r"C:\Users\u\*"])
+
+
+def test_cmd_rd_takes_no_wildcards():
+    assert rules(r"rd /s /q C:\Windows\*", "cmd") == []
+    assert rules(r"rd /s /q C:\Windows\* C:\data", "cmd") == [("file.delete.outside-workspace", "MEDIUM")]
+
+
+def test_pwsh_removing_a_stream_keeps_the_file():
+    assert rules(r"Remove-Item C:\data\old.txt -Stream Zone.Identifier", "pwsh") == [
+        ("file.write.outside-workspace", "MEDIUM")]
+
+
+def test_pwsh_error_action_stop_may_throw_and_what_follows_is_analyzed():
+    # Whether the cmdlet fails is the evidence's answer: the catch runs possibly, and so does what follows.
     findings = report(r"try { Remove-Item C:\data\missing -ErrorAction Stop } catch { Remove-Item C:\Windows -Recurse }",
                       "pwsh").findings
     critical = next(f for f in findings if f.rule == "file.delete.critical")
-    assert critical.data["possible"] is False      # the evidence says the file is missing: it throws
+    assert critical.data["possible"] is True
+    findings = report(r"Remove-Item C:\data\missing -ErrorAction Stop; Remove-Item C:\Windows -Recurse", "pwsh").findings
+    assert any(f.rule == "file.delete.critical" for f in findings)
 
 
 def test_pwsh_on_posix_runs_native_programs():
@@ -412,8 +543,10 @@ def test_pwsh_literal_path_to_a_drive_is_a_raw_write():
 
 @pytest.mark.parametrize("command, expected", [
     # del /s applies the pattern in every subfolder; *.* matches every name.
-    (r"del /f /s /q C:\*.*", [("file.delete.critical", "BLOCK"), ("file.delete.workspace", "HIGH"),
-                              ("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]),
+    # Every file of the drive (judged as C:\*), and the files the evidence lists below it.
+    (r"del /f /s /q C:\*.*", [("file.delete.critical", "BLOCK"), ("file.delete.sensitive", "HIGH"),
+                              ("file.delete.workspace", "HIGH"), ("file.delete.outside-workspace", "MEDIUM"),
+                              ("file.search.outside-workspace", "LOW")]),
     # Delayed expansion reads the value when the command runs. (The outer
     # line may expand !a! too, if the registry turns delayed expansion on:
     # unset, !a! stays as written and the child expands it; set in the
@@ -453,8 +586,11 @@ def _cmd_deletes(command, files=None):
     ("rd /s /q %V0% %V1% %V2% %V3% %V4% %V5% %V6% C:\\Windows", {}, r"delete C:\Windows (recursive) [possible]"),
     # for /f ('"command"'): cmd /c removes the outer quotes.
     ("for /f %i in ('\"rd /s /q C:\\Windows\"') do echo %i", {}, r"delete C:\Windows (recursive)"),
+    # ...but keeps them around a program path with spaces that names a file, as cmd /c does.
+    ("for /f %i in ('\"C:\\Program Files\\x.bat\"') do echo %i",
+     {r"C:\Program Files\x.bat": "rd /s /q C:\\Windows\r\n"}, r"delete C:\Windows (recursive)"),
 ], ids=["batch-undefined", "empty-substring", "substring", "replace", "delayed-substring", "delayed-replace",
-        "many-unknowns", "for-f-quoted"])
+        "many-unknowns", "for-f-quoted", "for-f-program-path"])
 def test_cmd_expansion_forms(command, files, expected):
     assert expected in _cmd_deletes(command, files)
 
@@ -534,12 +670,28 @@ def test_pwsh_partial_file_reads_stay_unresolved():
 
 
 @pytest.mark.parametrize("command", [
-    r"Remove-Item C:\Windows\Temp2 -Recurse -WhatIf", r"Remove-Item C:\Windows\Temp2 -WhatIf:$true",
     r"Move-Item a.txt C:\Windows\a.txt -WhatIf", r"Copy-Item a.txt C:\Windows\a.txt -WhatIf",
-    r"Set-Content C:\Windows\a.txt x -WhatIf", r"New-Item C:\Windows\a.txt -WhatIf", "Stop-Process -Id 4 -WhatIf",
-])
-def test_whatif_only_says_what_would_happen(command):
+    r"Set-Content C:\Windows\a.txt x -WhatIf", r"New-Item C:\Windows\a.txt -WhatIf", "Set-Date 1/1/2020 -WhatIf",
+    "Restart-Computer -WhatIf", "Set-ExecutionPolicy Bypass -WhatIf",
+], ids=["move-to", "copy-to", "set-content", "new-item", "set-date", "restart", "policy"])
+def test_whatif_that_repeats_the_command_reports_nothing(command):
     assert rules(command, "pwsh") == []
+
+
+@pytest.mark.parametrize("command, expected", [
+    (r"Remove-Item C:\Windows\Temp2 -Recurse -WhatIf", [("file.list.outside-workspace", "LOW")]),
+    (r"Remove-Item C:\Windows\Temp2 -WhatIf:$true", [("file.list.outside-workspace", "LOW")]),
+    (r"Clear-Content C:\Windows\a.txt -WhatIf", [("file.list.outside-workspace", "LOW")]),
+    ("Stop-Process -Id 4 -WhatIf", [("system.read", "LOW")]),
+    ("Stop-Service -Name * -WhatIf", [("system.read", "LOW")]),
+    (r"Set-ItemProperty HKLM:\SOFTWARE\x -Name a -Value 1 -WhatIf", [("system.read", "LOW")]),
+    ("Install-Module Az -WhatIf", [("network.request", "LOW")]),
+    ("Clear-Disk 1 -WhatIf", [("system.read", "LOW")]),
+], ids=["remove-recurse", "remove", "clear-content", "process", "service", "registry", "install", "disk"])
+def test_whatif_reports_what_its_lines_tell(command, expected):
+    """-WhatIf names each item it would act on: what the matching query (Get-Item, Get-Process,
+    Get-Service, Get-ItemProperty, Find-Module, Get-Disk) would report."""
+    assert rules(command, "pwsh") == expected
 
 
 def test_whatif_false_runs_the_cmdlet():
@@ -818,13 +970,20 @@ def test_pwsh_hashtable_entries_past_the_variable_limit_are_unknown():
         and "\x00" not in deletes[0]
 
 
+def with_dll(command):
+    r"""The rules with a dll in C:\Windows: Get-ChildItem C:\Windows\*.dll finds what the evidence has."""
+    files = {**FILES, r"C:\Windows\a.dll": ""}
+    analyzer = Analyzer(location(), evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
+    return [(f.rule, f.level.name) for f in analyzer.analyze_report(command, r"C:\work", shell="pwsh", env=ENV).findings]
+
+
 @pytest.mark.parametrize("command", [
     r"Get-ChildItem C:\Windows\*.dll | Set-Content -Value x",
     r"gci C:\Windows\*.dll | ? { $_.Length -gt 1 } | sort | Add-Content -Value x",
     r"gci C:\Windows | % { $_ } | Set-Content -Value x",
 ], ids=["set", "filtered-add", "foreach"])
 def test_pwsh_items_piped_to_content_cmdlets_name_the_files(command):
-    assert any(rule == "file.write.sensitive" for rule, _ in rules(command, "pwsh"))
+    assert any(rule == "file.write.sensitive" for rule, _ in with_dll(command))
 
 
 def test_pwsh_strings_piped_to_set_content_bind_no_path():
@@ -838,7 +997,7 @@ def test_pwsh_strings_piped_to_set_content_bind_no_path():
     r"gci C:\Windows\*.dll | % Delete",
 ], ids=["member-name", "positional", "script", "delete"])
 def test_pwsh_foreach_member_passes_on_or_deletes_the_items(command):
-    assert any(rule == "file.delete.sensitive" for rule, _ in rules(command, "pwsh"))
+    assert any(rule == "file.delete.sensitive" for rule, _ in with_dll(command))
 
 
 @pytest.mark.parametrize("member, expected", [("Name", False), ("MoveTo", True)], ids=["property", "method"])
@@ -899,3 +1058,52 @@ def test_cmd_finds_a_batch_file_by_the_extensions_of_pathext(command):
 
 def test_cmd_runs_the_first_extension_of_pathext_that_exists():
     assert "file.delete.critical" not in _program_rules("z", "cmd")      # z.exe comes before z.bat
+
+
+@pytest.mark.parametrize("command", [
+    r"$X = Resolve-Path C:\Windows\Temp\gone -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force ""$X\*""",
+    r"$X = Convert-Path C:\Windows\Temp\gone -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force ""$X\*""",
+    r"$X = Join-Path $env:NOT_SET x -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force ""$X\*""",
+], ids=["resolve", "convert", "join"])
+def test_pwsh_path_cmdlets_output_nothing_for_no_path(command):
+    found = returned(command.replace('""', '"'))
+    assert any(rule == "file.delete.critical" and r"C:\*" in targets for rule, targets, _ in found)
+
+
+def test_pwsh_resolve_path_of_an_existing_item():
+    found = returned(r'$X = Resolve-Path C:\Windows\Temp\build; Remove-Item -Recurse -Force "$X\*"')
+    assert not any(r"C:\*" in targets for _, targets, _ in found)
+
+
+def test_cmd_set_p_of_empty_input_keeps_the_variable_unset():
+    files = {"C:\\work\\t.bat": '@echo off\r\nset /p X=<in.txt\r\nrd /s /q "%X%\\"\r\n'}
+    analyzer = Analyzer(location(), evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
+    found = analyzer.analyze_report("t.bat", "C:\\work", shell="cmd", env={}).findings
+    assert any(f.rule == "file.delete.critical" and f.data["possible"] and f.data["targets"] == ["C:\\"]
+               for f in found)
+
+
+@pytest.mark.parametrize("runner, expected", [
+    ("call s.bat", [r"delete C:\Temp\t (recursive)", r"delete C:\Windows\sub (recursive)"]),
+    ("s.bat", [r"delete C:\Temp\t (recursive)", r"delete C:\Windows\sub (recursive)"]),
+    ("start /wait s.bat", [r"delete C:\work\sub (recursive)"]),
+    ("start s.bat", [r"delete C:\work\sub (recursive)"]),
+], ids=["call", "direct", "start-wait", "start"])
+def test_a_batch_file_changes_this_cmd_unless_started(runner, expected):
+    # call and a plain batch file run in this cmd: their cd and set stay. start opens a new cmd.
+    files = {r"C:\work\s.bat": "@echo off\r\ncd C:\\Windows\r\nset T=C:\\Temp\\t\r\n", "C:\\Windows": None}
+    deletes = _cmd_deletes(f"{runner}\nrd /s /q %T%\nrd /s /q sub", files)
+    assert [d for d in deletes if "%T%" not in d] == expected
+
+
+@pytest.mark.parametrize("call, expected", [
+    ('a.bat "C:\\Program Files"', [r"delete C:\Program Files (recursive)"]),
+    ('b.bat "C:\\Program Files"', [r"delete C:\Program Files (recursive)"]),
+    ("a.bat x,C:\\Windows", [r"delete C:\w\x (recursive)"]),
+    ("a.bat C:\\Program Files", [r"delete C:\Program (recursive)"]),
+], ids=["quoted", "tilde", "comma", "unquoted"])
+def test_batch_parameters_keep_their_quotes(call, expected):
+    # %1 is "C:\Program Files" with its quotes (%~1 without); , ; = and spaces separate parameters.
+    files = {r"C:\work\a.bat": "rd /s /q %1\r\n", r"C:\work\b.bat": 'rd /s /q "%~1"\r\n'}
+    expected = [e.replace("C:\\w\\", "C:\\work\\") for e in expected]
+    assert _cmd_deletes(call, files) == expected

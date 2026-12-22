@@ -114,10 +114,23 @@ def test_find_delete_without_a_test_deletes_the_tree():
 
 
 def test_find_delete_with_a_test_is_below_the_start():
-    [delete] = effects("find /etc -name shadow -delete", Action.DELETE)
+    # The evidence cannot tell what -size selects: a path below /etc, possibly.
+    [delete] = [e for e in effects("find /etc -size +1k -delete", Action.DELETE) if e.target.describe() != "/etc"]
     assert delete.reach is Reach.POSSIBLE and delete.target.describe().startswith("/etc/")
-    assert rules("find /etc -name shadow -delete") == ["file.delete.outside-workspace", "file.delete.sensitive",
-                                                        "file.search.outside-workspace"]
+    # /etc itself too, possibly (-size does not exclude it; -delete removes it once it is empty).
+    assert rules("find /etc -size +1k -delete") == ["file.delete.critical", "file.delete.outside-workspace",
+                                                     "file.delete.sensitive", "file.search.outside-workspace"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("find /etc -name hosts -delete", [("/etc/hosts", Reach.CERTAIN)]),
+    ("find /etc -name 'h*' -type f -delete", [("/etc/hosts", Reach.CERTAIN)]),
+    ("find /etc -iname HOSTS -delete", [("/etc/hosts", Reach.CERTAIN)]),
+    ("find /etc -name hosts -mtime +1 -delete", [("/etc/hosts", Reach.POSSIBLE)]),
+    ("find /etc -name shadow -delete", []),
+], ids=["name", "type", "iname", "other-test", "none"])
+def test_find_delete_by_name_deletes_what_the_evidence_lists(line, expected):
+    assert [(e.target.describe(), e.reach) for e in effects(line, Action.DELETE)] == expected
 
 
 @pytest.mark.parametrize("line, expected", [

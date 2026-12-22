@@ -9,12 +9,13 @@ from command_inspector.policy import PolicyError, load_policy
 FILES = {"/work/a.txt": "A"}
 
 
-def test_assignment_to_a_readonly_variable_exits_the_shell(run):
-    # Non-interactive Bash exits: "UID: readonly variable", nothing after it runs.
+def test_assignment_to_a_readonly_variable_fails_and_the_rest_is_analyzed(run):
+    # Non-interactive Bash exits there; only exit, exec and ${X:?} of an unset X end the shell in the
+    # analysis: the assignment fails, the old value stays, and what follows is analyzed.
     result = run("UID=0; echo $UID", env={"UID": "1000"})
-    assert lines(result, "output") == ["output stderr <- 'UID: readonly variable\\n'"]
+    assert lines(result, "output") == ["output stderr <- 'UID: readonly variable\\n'", "output stdout <- '1000\\n'"]
     result = run("UID=0 || echo handled; echo after", env={"UID": "1000"})
-    assert lines(result, "output") == ["output stderr <- 'UID: readonly variable\\n'"]
+    assert lines(result, "output")[1:] == ["output stdout <- 'handled\\n'", "output stdout <- 'after\\n'"]
 
 
 def test_prefix_assignment_to_a_readonly_variable_skips_the_command(run):
@@ -37,7 +38,7 @@ def test_the_list_is_configurable():
     policy = load_policy({"variables": {"bash": {"extend_readonly": ["PROJECT_ROOT"]}}})
     analyzer = Analyzer(AnalyzerConfig(policy=policy), evidence=MemoryEvidence(FILES))
     result = analyzer.trace('PROJECT_ROOT=/; rm -rf "$PROJECT_ROOT"/x', "/work", env={"PROJECT_ROOT": "/work"})
-    assert lines(result, "delete") == []        # the shell exits at the rejected assignment
+    assert lines(result, "delete") == ["delete /work/x (recursive)"]    # rejected: the old value stays
 
 
 def test_pwsh_list_is_case_insensitive_and_from_the_source():

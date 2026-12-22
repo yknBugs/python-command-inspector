@@ -76,8 +76,18 @@ _CHANGE_VERBS = ("create", "put", "update", "modify", "run", "start", "stop", "r
                  "lock", "unlock", "generate", "issue", "batch", "migrate", "failover", "rebuild", "recover")
 
 
+# Operations that use a key without changing anything (kms encrypt): exact names only, as
+# verify-email-identity creates an identity.
+_EXACT_READS = {"encrypt", "decrypt", "re-encrypt", "verify", "verify-mac", "generate-mac", "generate-random",
+                "generate-data-key", "generate-data-key-pair", "generate-data-key-without-plaintext",
+                "generate-data-key-pair-without-plaintext", "asymmetric-sign", "asymmetric-decrypt", "mac-sign",
+                "mac-verify", "raw-encrypt", "raw-decrypt", "sign"}
+
+
 def _verb_operation(verb: str, *, removal_changes: bool = False) -> str | None:
     """read, change or destroy by the verb's first word; None when unknown."""
+    if verb in _EXACT_READS:
+        return READ
     head = verb.split("-", 1)[0] if verb not in _READ_VERBS + _DESTROY_VERBS else verb
     for words, operation in ((_READ_VERBS, READ), (_DESTROY_VERBS, DESTROY), (_CHANGE_VERBS, CHANGE)):
         if verb in words or head in words or any(verb.startswith(w + "-") for w in words):
@@ -122,7 +132,7 @@ def _copy(call: Invocation, program: str, detail: str, source: Arg, destination:
 
 
 def _storage(call: Invocation, program: str, verb: str, operands: list[Arg], *, dry: bool,
-             recursive: bool, extra: tuple[str, ...] = ()) -> list[Effect] | None:
+             recursive: bool, extra: tuple[str, ...] = (), delete: bool = False) -> list[Effect] | None:
     """The bucket commands of aws s3, gsutil and gcloud storage; None when
     ``verb`` is not one."""
     detail = " ".join((*extra, verb))
@@ -132,7 +142,14 @@ def _storage(call: Invocation, program: str, verb: str, operands: list[Arg], *, 
     if verb in ("presign", "signurl", "sign-url"):
         return [_infra(program, "resource", READ, detail, name)]
     if dry:
-        return [_infra(program, "resource", READ, detail, name)]
+        # What would be copied is printed: the bucket's objects, and the names of local sources (and
+        # of a local destination that --delete would empty).
+        effects = [_infra(program, "resource", READ, detail, name)]
+        if verb in ("cp", "mv", "sync", "rsync") and len(operands) >= 2:
+            listed = operands[:-1] + (operands[-1:] if delete and verb in ("sync", "rsync") else [])
+            effects += [Effect(Action.LIST, call.paths.target(a.text), recursive=recursive or verb != "cp")
+                        for a in listed if a.known is not None and not _BUCKET.match(a.known)]
+        return effects
     if verb in ("cp", "mv", "sync", "rsync"):
         if len(operands) < 2:
             return None
@@ -140,6 +157,16 @@ def _storage(call: Invocation, program: str, verb: str, operands: list[Arg], *, 
         for source in operands[:-1]:
             effects += _copy(call, program, detail, source, operands[-1], move=verb == "mv",
                              recursive=recursive or verb in ("sync", "rsync"))
+        if delete and verb in ("sync", "rsync"):
+            # --delete removes what the source lacks: bucket objects, or files below a local destination.
+            destination = operands[-1]
+            if destination.known is not None and not _BUCKET.match(destination.known):
+                below = destination.text + Text.literal("/") + Text.opaque(TextKind.SAFE, "a file the source lacks")
+                effects.append(Effect(Action.DELETE, call.paths.target(below), recursive=True,
+                                      reach=Reach.POSSIBLE))
+            else:
+                effects.append(_infra(program, "resource", DESTROY, f"{detail} --delete", destination.describe(),
+                                      possible=True))
         return effects
     if verb in ("rm", "rb", "delete"):
         return [_infra(program, "resource", DESTROY, detail, o.describe()) for o in operands] or None
@@ -189,6 +216,12 @@ def _tf_words(args: tuple[Arg, ...]) -> tuple[list[Arg], dict[str, list[Arg | No
     return operands, options, unknown
 
 
+def _moved(call: Invocation, folder: Arg | None) -> Invocation:
+    """The call run from ``folder`` (terraform -chdir, pulumi --cwd)."""
+    from .language_packages import moved_call
+    return call if folder is None or folder.known == "" else moved_call(call, folder)
+
+
 class Terraform:
     """``terraform``/``tofu``: ``validate``, ``fmt -check`` check locally
     (nothing); ``fmt`` rewrites the files; ``init``/``get`` install the
@@ -200,12 +233,17 @@ class Terraform:
 
     def run(self, call: Invocation) -> CommandResult:
         operands, options, unknown = _tf_words(call.args)
+        missing = [name for name in unknown if name in _TF_VALUED]
+        if missing:
+            return broken(call, f"flag needs an argument: {missing[0]}")
         if unknown:
             return unmodeled_options(call, unknown)
         if not operands:
             return information(call)
         program = call.name
         effects = [Effect(Action.READ, call.paths.target(v.text)) for v in options.get("-chdir", []) if v is not None]
+        # -chdir=DIR: terraform works in DIR; -out, -var-file and the rest are relative to it.
+        call = _moved(call, next((v for v in reversed(options.get("-chdir", [])) if v is not None), None))
         for name in ("-var-file", "-backend-config", "-config"):
             for value in options.get(name, []):
                 # -backend-config KEY=VALUE sets a value; any other word names a file.
@@ -321,8 +359,12 @@ class Pulumi:
             return unmodeled_options(call, unknown)
         if not operands or options.keys() & {"--help", "-h", "--version"}:
             return information(call)
-        effects = [Effect(Action.READ, call.paths.target(v.text)) for n in ("-C", "--cwd", "--config-file")
+        effects = [Effect(Action.READ, call.paths.target(v.text)) for n in ("-C", "--cwd")
                    for v in options.get(n, []) if v is not None]
+        call = _moved(call, next((v for n in ("-C", "--cwd") for v in reversed(options.get(n, [])) if v is not None),
+                                 None))
+        effects += [Effect(Action.READ, call.paths.target(v.text)) for v in options.get("--config-file", [])
+                    if v is not None]
         stack = next((v.describe() for n in ("-s", "--stack") for v in options.get(n, []) if v is not None), None)
         names = tuple(sorted(options))
         verb = operands[0].known
@@ -355,6 +397,8 @@ class Pulumi:
                 return _result(call, effects + [_infra("pulumi", "resource", DESTROY, "stack rm", target or stack,
                                                        names)])
             if action == "import":
+                effects += [Effect(Action.READ, call.paths.target(v.text)) for v in options.get("--file", [])
+                            if v is not None]
                 return _result(call, effects + [_infra("pulumi", "resource", CHANGE, "stack import", stack, names)])
             return unmodeled_options(call, [f"pulumi stack {action}"])
         if verb == "config":
@@ -491,7 +535,11 @@ class Aws:
                                                    possible=True)])
         rest = words.operands[1:]
         if service == "configure":
-            return _result(call, effects + self.configure(rest, words))
+            found = self.configure(rest, words)
+            if not found:
+                return broken(call, "the following arguments are required: varname" + (
+                    ", value" if rest and rest[0].known == "set" else ""))
+            return _result(call, effects + found)
         if service == "s3":
             unknown = [f for f in words.flags if f not in _AWS_GLOBAL_FLAGS]
             if unknown:
@@ -500,8 +548,13 @@ class Aws:
             if verb is None:
                 return broken(call, "the following arguments are required: command") if not rest else \
                     _result(call, effects + [_infra("aws", "resource", CHANGE, "s3 ?", possible=True)])
-            found = _storage(call, "aws", verb, rest[1:], dry="--dryrun" in words.parameters,
-                             recursive="--recursive" in words.parameters, extra=("s3",))
+            paths = rest[1:]
+            if verb in ("cp", "mv", "sync") and len(paths) >= 2 and all(
+                    a.known is not None and not a.known.startswith("s3://") for a in paths):
+                return broken(call, "Error: Invalid argument type")      # aws s3 copies to or from a bucket
+            found = _storage(call, "aws", verb, paths, dry="--dryrun" in words.parameters,
+                             recursive="--recursive" in words.parameters, extra=("s3",),
+                             delete="--delete" in words.parameters)
             if found is None:
                 return unmodeled_options(call, [f"aws s3 {verb}"])
             return _result(call, effects + found)
@@ -514,6 +567,11 @@ class Aws:
         detail = f"{service} {operation}"
         name = next((vs[0].describe() for key, vs in words.parameters.items() if vs and _NAME_PARAMETER.search(key)),
                     None)
+        # Parameters naming a local file without file:// (cloudformation deploy --template-file).
+        effects += [Effect(Action.READ, call.paths.target(v.text)) for v in words.parameters.get("--template-file", [])
+                    if v.known is None or not _BUCKET.match(v.known)]
+        effects += [Effect(Action.WRITE, call.paths.target(v.text), Value.opaque(TextKind.ANY, "a template"))
+                    for v in words.parameters.get("--output-template-file", [])]
         options = tuple(sorted(words.parameters))
         if service == "sso" and operation in ("login", "logout"):
             return _result(call, effects + [_infra("aws", "config", CHANGE, detail, None, options)])
@@ -538,6 +596,8 @@ class Aws:
         options = tuple(sorted(words.parameters))
         if action is None and not rest:
             return [_infra("aws", "config", CHANGE, "configure", None, options)]
+        if action in ("get", "set") and len(rest) < (2 if action == "get" else 3):
+            return []          # a usage error: the caller reports it (broken)
         if action in ("get", "list", "list-profiles", "export-credentials"):
             return [_infra("aws", "config", READ, f"configure {action}" + (f" {key}" if key else ""), None, options)]
         if action in ("set", "sso", "sso-session", "import", "add-model"):
@@ -614,10 +674,14 @@ class Gcloud:
                 return _result(call, effects + [_package("package-uninstall", "gcloud components", operands[2:4])])
             return _result(call, effects)
         if words[0] in ("config", "auth", "init"):
+            if words[:2] == ["config", "set"] and len(operands) < 4 or words[:2] == ["config", "unset"] \
+                    and len(operands) < 3:
+                return broken(call, "argument SECTION/PROPERTY VALUE: Must be specified.")
             return _result(call, effects + [self.settings(operands, names)])
         if words[0] == "storage" and len(words) > 1 and words[1] is not None:
             found = _storage(call, "gcloud", words[1], operands[2:], dry="--dry-run" in options,
-                             recursive=bool(options.keys() & {"-r", "-R", "--recursive"}), extra=("storage",))
+                             recursive=bool(options.keys() & {"-r", "-R", "--recursive"}), extra=("storage",),
+                             delete="--delete-unmatched-destination-objects" in options)
             if found is not None:
                 return _result(call, effects + found)
         # The verb: the first command word read, change or destroy names (groups come before it).
@@ -693,7 +757,7 @@ class Gsutil:
                            + [_infra("gsutil", "resource", READ, "signurl", operands[-1].describe() if operands
                                      else None)])
         found = _storage(call, "gsutil", verb, operands, dry="-n" in flags and verb == "rsync",
-                         recursive=bool(flags & {"-r", "-R"}))
+                         recursive=bool(flags & {"-r", "-R"}), delete="-d" in flags and verb == "rsync")
         if found is None:
             return unmodeled_options(call, [f"gsutil {verb}"])
         return _result(call, found)
@@ -740,6 +804,13 @@ class Az:
         effects: list[Effect] = []
         verb = words[-1]
         files = [v for n in ("--file", "-f", "--template-file") for v in options.get(n, [])]
+        if verb == "download-batch":
+            # The blobs are written into the destination folder.
+            effects += [Effect(Action.WRITE, call.paths.target(v.text), Value.opaque(TextKind.ANY, "downloaded data"),
+                               recursive=True) for n in ("--destination", "-d") for v in options.get(n, [])]
+        elif verb == "upload-batch":
+            effects += [Effect(Action.READ, call.paths.target(v.text), recursive=True)
+                        for n in ("--source", "-s") for v in options.get(n, [])]
         if verb in ("download", "download-batch"):
             effects += [Effect(Action.WRITE, call.paths.target(v.text), Value.opaque(TextKind.ANY, "downloaded data"))
                         for v in files]

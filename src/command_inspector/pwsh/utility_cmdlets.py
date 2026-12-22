@@ -83,8 +83,6 @@ def _write_to(call: Call, names: tuple[str, ...], what: str, *, append: bool = F
 def writes_file(names: tuple[str, ...], what: str) -> Callable[[Call], Result]:
     """Export-Csv, Export-Clixml: the pipeline input written to a file."""
     def run(call: Call) -> Result:
-        if call.bound.certain("WhatIf"):
-            return Result(output=Value.literal(f"What if: {call.name}"))
         effects = _write_to(call, names, what, append=call.bound.switch("Append") is True)
         if not effects and not any(call.bound.has(n) for n in names):
             return _missing(call, f"Cannot process command because of one or more missing mandatory parameters: "
@@ -115,8 +113,6 @@ def split_path(call: Call) -> Result:
 
 
 def expand_archive(call: Call) -> Result:
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Expand-Archive"))
     effects = _reads(call, "Path", "LiteralPath")
     if not effects:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Path.")
@@ -127,8 +123,6 @@ def expand_archive(call: Call) -> Result:
 
 
 def compress_archive(call: Call) -> Result:
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Compress-Archive"))
     sources = [Effect(Action.READ, e.target, recursive=True) for e in _reads(call, "Path", "LiteralPath")]
     destination = call.bound.text("DestinationPath")
     if destination is None:
@@ -222,8 +216,6 @@ def read_host(call: Call) -> Result:
 
 def unblock_file(call: Call) -> Result:
     """Removes the downloaded-from-the-internet mark (Zone.Identifier)."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Unblock-File"))
     return Result([Effect(Action.CHANGE_METADATA, t) for t in _targets(call, call.paths("Path", "LiteralPath"))],
                   status=Status.UNKNOWN)
 

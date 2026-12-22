@@ -87,6 +87,13 @@ def test_basename_dirname(run):
     assert lines(result, "output") == ["output stdout <- 'b.tar /a/b\\n'"]
 
 
+def test_the_folder_of_an_empty_name_is_the_current_one(run):
+    # dirname "" prints ".", as dirname "a" does: "$(dirname "$X")/" with X empty is ./, not /,
+    # which rm refuses (POSIX: no operand ending in . or ..).
+    result = run('X=; rm -rf "$(dirname "$X")/"')
+    assert lines(result, "delete") == [] and len(lines(result, "reject")) == 1
+
+
 def test_unmodeled_program_is_an_explicit_unknown(run):
     result = run("frobnicate --all")
     actions = [e.action.value for e in result.effects]

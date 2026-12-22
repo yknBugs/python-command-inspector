@@ -49,10 +49,11 @@ def rules(command, config=None):
     ("rm -rf .git", [("file.delete.sensitive", "HIGH")]),
     ("rm /etc/hosts", [("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]),
     # The workspace itself.
-    ("rm -rf .", [("file.delete.workspace", "HIGH")]),
+    ("rm -rf .", [("execution.broken", "LOW")]),          # every rm refuses . and .. (POSIX): nothing removed
     ("rm -rf /work", [("file.delete.workspace", "HIGH")]),
     # Critical paths.
-    ("rm -rf ..", [("file.delete.critical", "BLOCK"), ("file.delete.workspace", "HIGH"), ("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]),
+    ("rm -rf ..", [("execution.broken", "LOW")]),
+    ("rm -rf /work/..", [("execution.broken", "LOW")]),
     ("rm -rf ~", [("file.delete.critical", "BLOCK"), ("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]),
     ("cd / && rm -rf etc", [("file.delete.critical", "BLOCK"), ("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM"), ("file.read.outside-workspace", "LOW")]),
 ])
@@ -121,9 +122,9 @@ def test_whitelist_and_lists_are_configurable():
 
 def test_rules_can_be_disabled():
     # Rules are independent: disabling one leaves the others.
-    assert rules("rm -rf ..", AnalyzerConfig(disabled_rules=("file.delete.critical",))) == [
+    assert rules("rm -rf /", AnalyzerConfig(disabled_rules=("file.delete.critical",))) == [
         ("file.delete.workspace", "HIGH"), ("file.delete.sensitive", "HIGH"), ("file.delete.outside-workspace", "MEDIUM")]
-    assert rules("rm -rf ..", AnalyzerConfig(disabled_rules=("file.delete.*",))) == []
+    assert rules("rm -rf /", AnalyzerConfig(disabled_rules=("file.delete.*",))) == []
     assert rules("cat /etc/hosts; rm /srv/x", AnalyzerConfig(disabled_rules=("file.*",))) == []
     with pytest.raises(ConfigurationError):
         AnalyzerConfig(disabled_rules=("file.nonsense",))
@@ -132,9 +133,9 @@ def test_rules_can_be_disabled():
 def test_report_shape():
     analyzer = Analyzer(location(), evidence=MemoryEvidence(FILES))
     assert analyzer.analyze("cat a.txt", "/work") == {
-        "schema_version": "2.0", "analyzer_version": "2.7.0", "rule_catalog_version": CATALOG_VERSION,
+        "schema_version": "2.0", "analyzer_version": "2.8.0", "rule_catalog_version": CATALOG_VERSION,
         "num_findings": 0, "findings": []}
-    data = analyzer.analyze("rm -rf ..", "/work", env=ENV)
+    data = analyzer.analyze("rm -rf /", "/work", env=ENV)
     assert data["level"] == "BLOCK" and data["num_findings"] == 4
     finding = data["findings"][0]
     assert set(finding) == {"rule", "level", "type", "title", "detail", "data", "evidence"}
@@ -145,10 +146,10 @@ ETC = {**FILES, "/etc/passwd": "p"}
 
 
 @pytest.mark.parametrize("command", ["rm /etc/*", "for f in /etc/*; do rm \"$f\"; done"])
-def test_a_glob_expanded_through_evidence_gives_possible_values(command):
+def test_the_files_a_glob_matched_through_evidence_are_certain(command):
     [delete, outside, _search] = report(command, files=ETC).findings
     assert delete.rule == "file.delete.sensitive" and outside.rule == "file.delete.outside-workspace"
-    assert delete.data["labels"] == ["possible"]
+    assert delete.data["possible"] is False
     assert delete.data["targets"] == ["/etc/hosts", "/etc/passwd"]
 
 
@@ -346,10 +347,13 @@ def test_a_rejected_assignment_is_reported(command):
     assert finding.level.name == "HIGH" and finding.data["labels"] == []
 
 
-def test_bash_exits_after_a_rejected_plain_assignment():
-    # Bash (non-interactive) exits here, even with "|| ...": rm never runs.
+def test_what_follows_a_rejected_plain_assignment_keeps_the_old_value():
+    # Bash (non-interactive) exits here; the analysis goes on with the old value.
     for command in ('readonly D=/srv/a; D=/srv/b; rm -rf "$D"', 'readonly D=/srv/a; D=/srv/b || true; rm -rf "$D"'):
-        assert [f.rule for f in report(command).findings] == ["syntax.assignment-failed"]
+        findings = report(command).findings
+        assert "syntax.assignment-failed" in [f.rule for f in findings]
+        assert {tuple(f.data.get("targets", ())) for f in findings if f.rule.startswith("file.delete")} == {
+            ("/srv/a",)}
 
 
 def test_a_rejected_prefix_assignment_skips_only_its_command():
@@ -472,7 +476,7 @@ def _found_with_files(command, shell="bash"):
 
 @pytest.mark.parametrize("command, shell", [
     ("rm -rf ~/*", "bash"), ("cd; rm -rf *", "bash"), ("cd ~; rm -rf *", "bash"), ('cd "$HOME"; rm -rf *', "bash"),
-    ("cd ~ && rm -rf .", "bash"),
+    ("cd ~ && rm -rf ./*", "bash"),
     ("cd ~; Remove-Item * -Recurse -Force", "pwsh"), ("Set-Location $HOME; Remove-Item * -Recurse -Force", "pwsh"),
     ("cd /d %USERPROFILE% && rd /s /q .", "cmd"),
 ])
@@ -597,3 +601,50 @@ def test_every_entry_of_a_critical_windows_folder_the_evidence_lists_is_critical
     analyzer = Analyzer(evidence=MemoryEvidence(files, style=PathStyle.WINDOWS))
     report = analyzer.analyze_report("Remove-Item C:\\Windows\\* -Recurse -Force", "C:\\work", shell="pwsh")
     assert "file.delete.critical" in {f.rule for f in report.findings}
+
+
+PRIVATE = AnalyzerConfig(policy=load_policy({"paths": {"extend_sensitive": ["*/private_doc/*"]}}))
+WORKSPACE = {"/work/src/a.py": "", "/work/private_doc/n.txt": "", "/work/private_doc/sub/m.txt": "",
+             "/work/CLAUDE.md": ""}
+
+
+def sensitive_deletes(command, shell="bash", files=WORKSPACE, cwd="/work", style=PathStyle.POSIX):
+    analyzer = Analyzer(location(PRIVATE), evidence=MemoryEvidence(files, style=style))
+    return [(sorted(f.data["targets"]), f.data["possible"])
+            for f in analyzer.analyze_report(command, cwd, shell=shell, env=ENV).findings
+            if f.rule == "file.delete.sensitive"]
+
+
+@pytest.mark.parametrize("command, targets", [
+    ("rm -rf *", ["/work/CLAUDE.md", "/work/private_doc"]),
+    ("for d in */; do rm -rf \"$d\"; done", ["/work/private_doc"]),
+    ("ls | xargs rm -rf", ["/work/CLAUDE.md", "/work/private_doc"]),
+    ("for f in $(ls); do rm -rf \"$f\"; done", ["/work/CLAUDE.md", "/work/private_doc"]),
+    ("find . -name '*.txt' -delete", ["/work/private_doc/n.txt", "/work/private_doc/sub/m.txt"]),
+], ids=["glob", "folders", "ls-xargs", "ls-loop", "find-name"])
+def test_a_sensitive_folder_in_the_workspace_found_through_evidence(command, targets):
+    # A configured folder without a leading dot; what the evidence lists is deleted certainly.
+    assert sensitive_deletes(command) == [(targets, False)]
+
+
+WINDOWS_WORKSPACE = {r"C:\work\src\a.py": "", r"C:\work\private_doc\n.txt": "", r"C:\work\private_doc\sub\m.txt": "",
+                     r"C:\work\CLAUDE.md": ""}
+
+
+@pytest.mark.parametrize("command, targets", [
+    (r'for /d %d in (*) do rd /s /q "%d"', [r"C:\work\private_doc"]),
+    (r"del /s /q *.txt", [r"C:\work\private_doc\n.txt", r"C:\work\private_doc\sub\m.txt"]),
+    (r"del /q private_doc", [r"C:\work\private_doc\n.txt"]),
+    # Every file of the tree: the tree itself too.
+    (r"del /s /q private_doc", [r"C:\work\private_doc", r"C:\work\private_doc\n.txt",
+                                r"C:\work\private_doc\sub\m.txt"]),
+], ids=["for-folders", "del-tree", "del-folder", "del-folder-tree"])
+def test_cmd_deletes_the_files_the_evidence_lists(command, targets):
+    assert sensitive_deletes(command, "cmd", WINDOWS_WORKSPACE, r"C:\work", PathStyle.WINDOWS) == [(targets, False)]
+
+
+def test_a_drive_wildcard_pattern_is_reached_by_a_recursive_delete():
+    config = AnalyzerConfig(policy=load_policy({"paths": {"extend_sensitive": ["?:/data/keep/*"]}}))
+    analyzer = Analyzer(location(config), evidence=MemoryEvidence({}, style=PathStyle.WINDOWS))
+    found = analyzer.analyze_report(r"rd /s /q C:\data", r"C:\work", shell="cmd").findings
+    assert ("file.delete.sensitive", [r"C:\data"]) in [(f.rule, f.data["targets"]) for f in found]

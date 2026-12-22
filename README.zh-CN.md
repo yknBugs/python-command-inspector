@@ -67,15 +67,15 @@
 | 范围 | 例子 |
 | --- | --- |
 | 文件触达 | 工作区外的读取、列目录、搜索；无法确定的目标 |
-| 破坏性文件操作 | `rm -rf /`、`Remove-Item -Recurse -Force C:\`、`shutil.rmtree`、`rd /s /q` |
+| 破坏性文件操作 | `rm -rf /`、`Remove-Item -Recurse -Force C:\`、`shutil.rmtree`、`rd /s /q`、`Clear-Disk`、`Format-Volume`、`diskpart /s` |
 | 写入与重定向 | `Set-Content`、`> file`、`sed -i`、`chmod`、`chown`、`setfacl`、`attrib` |
 | 执行与提权 | `sudo`、`su`、`Start-Process -Verb RunAs`、解释器和脚本调用 |
-| 远端执行 | `ssh HOST CMD`、`docker exec C CMD`、`adb shell CMD`、`rish`；以及 `curl … \| bash` 运行的下载内容 |
+| 远端执行 | `ssh HOST CMD`、`docker exec C CMD`、`adb shell CMD`、`wsl -d NAME CMD`、`rish`；以及 `curl … \| bash` 运行的下载内容 |
 | Android | `pm` 安装/卸载/清除、`settings put/delete`、`appops set`、权限与安全设置 |
 | 网络与数据传输 | `curl`、`wget`、`Invoke-WebRequest`、`scp`、`rsync`、克隆、上传 |
 | 凭据 | `--password`、`Authorization:` 头、URL userinfo、凭据形态的字面量 |
 | Git 与 GitHub | force-push、改写历史、敏感配置项、`gh` 的远端与认证操作 |
-| 软件包、服务、磁盘、电源 | 各类语言与系统包管理器的安装卸载、`systemctl`/`systemd`、挂载、注册表、原始设备、关机/重启 |
+| 软件包、服务、磁盘、电源 | 各类语言与系统包管理器的安装卸载、`systemctl`/`systemd`、挂载、注册表、原始设备、Windows 存储 cmdlet、关机/重启，以及 PowerShell 的 `-WhatIf` 预览 |
 | 云与基础设施 | AWS/GCP/Azure CLI 的读取、变更与凭据操作；Terraform、Pulumi 的计划、应用与销毁 |
 | SQL | 不连接数据库的前提下判断 DDL/DML 的影响范围 |
 | 内容 | 从文件读到的提示注入文本、混淆载荷、被写入的脚本 |
@@ -127,15 +127,25 @@ effect 会带着取值走：变量、`$VAR`、PowerShell 插值、数组、命�
 
 ### 远端机器与 Android
 
-`ssh HOST CMD`、`adb shell CMD` 和 `docker exec CONTAINER CMD` 会在别处运行代码。这段代码被
-当作那台机器上的一个新进程分析，没有工作区、也没有文件系统证据：所以路径都算在工作区外，
-也不能断言某个文件不存在。相关发现带 `remote_run: true`、`remote_kind`（`ssh`、`container`、
-`android`）和 `remote_target`（主机、容器、镜像或设备序列号），报告不会让人误以为影响发生在
-本机。
+`ssh HOST CMD`、`adb shell CMD`、`docker exec CONTAINER CMD` 和 `wsl -d NAME CMD` 会在别处
+运行代码。这段代码被当作那台机器上的一个新进程分析，没有工作区、也没有文件系统证据：所以路径
+都算在工作区外，也不能断言某个文件不存在。相关发现带 `remote_run: true`、`remote_kind`
+（`ssh`、`container`、`android`、`wsl`）和 `remote_target`（主机、容器、镜像、设备序列号或
+WSL 发行版），报告不会让人误以为影响发生在本机。
 
 Android 的 `pm`、`settings` 和 `appops` 服务会被直接建模。安装、卸载、清除或禁用应用，授予
 或撤销权限，修改设置，都是 `android.*` 发现；一个被修改的设置属于普通设置、安全保护还是
 权限，由策略里的 Android 列表决定。`adb shell` 会在设备上执行它们，并带上上面的远端标记。
+
+内容已知的 DiskPart 脚本（`/s FILE` 或管道输入）会按程序分析：`select disk`/`select volume`
+决定 `clean`、`format`、`assign` 等分区操作的目标，未知的 DiskPart 语句是
+`execution.code-unavailable`。PowerShell 的 `Clear-Disk`、`Format-Volume`、`Optimize-Volume`
+等存储 cmdlet 与对应的 Linux 设备工具使用同一组设备规则。npm/pnpm 的工作区脚本从选中软件包的
+`package.json` 读取，并在该软件包目录下分析。
+
+PowerShell 的 `-WhatIf` 是预览，不是变更本身。报告保留预览列出的事实：删除或原地修改文件会
+列出该文件；停止进程或服务、修改注册表值、清除磁盘则报告对应范围的 `system.read`；安装模块会
+询问 PowerShell 官方模块库。只复述命令的 cmdlet（例如 `Set-Date -WhatIf`）不报告任何发现。
 
 ### 有界的工作目录
 
@@ -208,7 +218,7 @@ wire = analyzer.analyze_json("git push --force origin main", "/work/project", sh
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.7.0', 'rule_catalog_version': '2.39.0',
+{'schema_version': '2.0', 'analyzer_version': '2.8.0', 'rule_catalog_version': '2.40.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -264,8 +274,8 @@ report = analyzer.analyze_report("ssh prod rm -rf /srv", "/work", shell="bash")
 print([(f.rule, f.data.get("remote_target")) for f in report.findings])
 ```
 
-`ssh`、`adb shell`、`docker exec` 之后的代码按“在那台机器上运行”判断，而不是按本机；报告用
-`remote_run` 和目标机器标记它。
+`ssh`、`adb shell`、`docker exec` 和 `wsl` 之后的代码按“在那台机器上运行”判断，而不是按
+本机；报告用 `remote_run` 和目标机器标记它。
 
 ### 降低文件系统检查力度
 
@@ -283,8 +293,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.7.0",
-  "rule_catalog_version": "2.39.0",
+  "analyzer_version": "2.8.0",
+  "rule_catalog_version": "2.40.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -425,8 +435,9 @@ extend_silent = [["npm", "test"]]
 
 所有预算都在一个 `Limits` 记录里：源码字节数与语法树节点数、嵌套深度、控制流步数、循环
 次数、每个变量保留的候选值数、每次分析的 effect 数、单文件与总读取字节数、目录项数、
-通配符匹配数、不同证据路径数。`findings_per_rule` 限制一条规则最多报告多少条发现；超出的
-部分计入 `Report.omitted`，在 JSON 里表现为 `omitted_findings`。可以在 `[limits]` 表中修改；
+通配符匹配数、不同证据路径数，以及递归目录搜索遍历的层数。`findings_per_rule` 限制一条规则
+最多报告多少条发现；超出的部分计入 `Report.omitted`，在 JSON 里表现为 `omitted_findings`。
+可以在 `[limits]` 表中修改；
 非法值会报错。碰到预算会变成一条覆盖类发现，而不是悄悄截断。
 
 ## 文件系统证据与检查力度

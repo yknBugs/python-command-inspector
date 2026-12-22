@@ -296,3 +296,17 @@ def test_a_file_this_command_filled_with_a_secret_goes_with_its_folder():
 def test_a_header_removed_from_a_hashtable_is_not_sent():
     line = "$h = @{Authorization = 'Bearer abc123'}; $h.Remove('Authorization'); iwr https://example.com -Headers $h"
     assert SEND not in rules(line, "pwsh")
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("rsync -n -a /srv/a/ /tmp/b", []),
+    ("rsync -nav /srv/a/ /tmp/b", ["file.list.outside-workspace"]),
+    ("rsync -avn --delete /w/ /srv/a", ["file.list.outside-workspace"]),
+    ("rsync /srv/a", ["file.list.outside-workspace"]),
+    ("aws s3 sync /srv/a s3://b --dryrun", ["file.list.outside-workspace", "infrastructure.resource.read"]),
+    ("aws s3 sync s3://b /srv/a --dryrun", ["infrastructure.resource.read"]),
+], ids=["quiet", "verbose", "delete", "list-only", "s3-up", "s3-down"])
+def test_a_dry_run_lists_the_local_files_it_names(line, expected):
+    """A dry run reports what its output tells: rsync -v and aws --dryrun name every local file they
+    would send (and that --delete would remove)."""
+    assert rules(line) == expected

@@ -129,9 +129,10 @@ class BashInterpreter:
             if background:
                 outcome = self._background(item, current, io)
             else:
+                asked = self.ctx.evidence.answered
                 outcome = self.run(item, current, io, condition and last)
                 if not isinstance(item, ast.AndOr) and not (condition and last):
-                    outcome = self.errexit(outcome)
+                    outcome = self.errexit(outcome, asked)
             jumps.extend(outcome.jumps)
             if last:
                 return Outcome(outcome.ok, outcome.fail, tuple(jumps))
@@ -155,18 +156,27 @@ class BashInterpreter:
         if start is None:
             self.ctx.coverage.skip([node.right])
             return left
+        asked = self.ctx.evidence.answered
         right = self.run(node.right, start, io, condition)
         if not condition:
-            right = self.errexit(right)
+            right = self.errexit(right, asked)
         if node.connector is ast.Connector.AND:
             return Outcome(right.ok, join_states(left.fail, right.fail, self.ctx.limits), left.jumps + right.jumps)
         return Outcome(join_states(left.ok, right.ok, self.ctx.limits), right.fail, left.jumps + right.jumps)
 
-    def errexit(self, outcome: Outcome) -> Outcome:
-        """``set -e``: a failure outside a condition exits the shell."""
+    def errexit(self, outcome: Outcome, asked: int) -> Outcome:
+        """``set -e``: a failure outside a condition exits the shell. The
+        shell ends for certain only on a failure the command itself decides
+        (``false``, ``exit 1`` in a subshell); one that may rest on the
+        evidence (the command asked it something since ``asked``) ends it
+        possibly: what follows is still analyzed, as after a command whose
+        result is not known."""
         fail = outcome.fail
         if fail is None or ShellOption.ERREXIT not in fail.options:
             return outcome
+        if self.ctx.evidence.answered != asked:
+            fail = fail.possible()
+            return Outcome(outcome.ok, fail, (*outcome.jumps, Jump(JumpKind.EXIT, fail, Status.FAILURE)))
         return Outcome(outcome.ok, None, (*outcome.jumps, Jump(JumpKind.EXIT, fail, Status.FAILURE)))
 
     # Pipelines and subshells ------------------------------------------------------------
@@ -632,9 +642,16 @@ class BashInterpreter:
             aborts = _either(aborts, assignment_aborts)
             assignments.append((assignment, value, elements))
         bound, state, word_aborts = self.expander.bound_fields(node.words, state, io, node.span)
+        unmatched = self.expander.unmatched
         vectors = [vector for vector, _ in bound]
         aborts = _either(aborts, word_aborts)
         jumps: tuple[Jump, ...] = ()
+        if unmatched is True and aborts is not True:
+            self.ctx.coverage.skip(node.redirects)                   # failglob: the command does not run
+            if aborts is None:                                       # and ${X:?} may end the shell
+                state = state.possible()
+                jumps = (Jump(JumpKind.EXIT, state, Status.FAILURE),)
+            return Outcome(None, state, jumps)
         if aborts is True:
             self.ctx.coverage.skip(node.redirects)                   # an expansion error: nothing is opened
             return Outcome.unreachable((Jump(JumpKind.EXIT, state, Status.FAILURE),))
@@ -675,6 +692,8 @@ class BashInterpreter:
                 outcomes.append(self.command(vector, assignments, branch, io, node.span,
                                              dynamic=dynamic,
                                              site_certain=site_certain))
+        if unmatched is None:
+            outcomes.append(Outcome(None, state.possible()))   # failglob on some readings: they do not run
         outcome = join_outcomes(outcomes, limits)
         outcome = self.close_redirects(outcome, opened.files)
         return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
@@ -687,9 +706,10 @@ class BashInterpreter:
             failed = failed or rejected     # rejected: the old value stays
         if failed:
             # A non-interactive Bash exits when a plain assignment hits a
-            # read-only variable ("R=2 || echo x" exits too; only the prefix
-            # form "R=2 cmd" skips the command and goes on).
-            return Outcome.unreachable((Jump(JumpKind.EXIT, state, Status.FAILURE),))
+            # read-only variable. Only exit, exec and an unset variable's
+            # ${X:?} end the shell here (user 2026-12-21): the assignment
+            # fails and what follows is analyzed.
+            return Outcome.of(state, Status.FAILURE)
         return Outcome.of(state, state.status if substituted else Status.SUCCESS)
 
     def guarded_assign(self, state: State, name: str, value: Value, elements: tuple[Value, ...] | None,
@@ -1234,7 +1254,9 @@ class BashInterpreter:
                                              code=Value.of(words[0].text))
             # bash -c CODE NAME ARGS: NAME is $0 and ARGS are $1...
             code = self.startup(name if not (interactive or posix) else "sh", env, state) + code
-            return self.nested("bash", code, state, io, span, positional=_positional(words[2:]), env=env)
+            arg0 = Value.of(words[1].text) if len(words) > 1 and not words[1].spread else None
+            return self.nested("bash", code, state, io, span, positional=_positional(words[2:]), env=env,
+                               arg0=arg0 if arg0 is not None else Value.literal(name))
         if words and not from_input:
             target = self.ctx.file_target(words[0].text, state)
             state = self.ctx.emit(state, Effect(Action.READ, target), command=name, span=span)
@@ -1248,14 +1270,15 @@ class BashInterpreter:
                 return self.code_unavailable(name, target.describe(), state, io, span)
             code = self.startup(name if not (interactive or posix) else "sh", env, state, lowered=True) + code
             return self.nested("bash", code, state, io, span, lowered=True,
-                               positional=_positional(words[1:]), env=env)
+                               positional=_positional(words[1:]), env=env, arg0=Value.of(words[0].text))
         stdin = self.remaining_stdin(state, io.stdin)
         code = stdin.known[0] if stdin.known is not None and len(stdin.known) == 1 else None
         if code is None:
             return self.code_unavailable(name, f"{name} reading {stdin.describe()}", state, io, span, code=stdin)
         if not sys_stdin_terminal(io):
             code = self.startup(name if not (interactive or posix) else "sh", env, state, lowered=True) + code
-        return self.nested("bash", code, state, io, span, lowered=True, positional=_positional(words), env=env)
+        return self.nested("bash", code, state, io, span, lowered=True, positional=_positional(words), env=env,
+                           arg0=Value.literal(name))
 
     def script(self, name: str, program: ProgramTarget, args: tuple[Arg, ...],
                assignments: list[tuple[ast.Assignment, Value, tuple[Value, ...] | None]],
@@ -1281,9 +1304,12 @@ class BashInterpreter:
         if language == "bash":
             # A script without #! is run by a new bash too.
             code = self.startup(_shebang_program(code) or "bash", env, state, lowered=True) + code
+        # $0 is the script as it was named ("./clean.sh"), or its path when found on PATH.
+        arg0 = Value.of(Text.literal(program.written)) if "/" in program.written else \
+            Value.of(Text.literal(program.path.known)) if program.path.known else None
         return self.nested(language, code, state, io, span, lowered=True,
                            positional=_positional(args) if language == "bash" else (),
-                           env=env)
+                           env=env, arg0=arg0 if language == "bash" else None)
 
     def startup(self, program: str, env: dict[str, Value], state: State, *, lowered: bool = False) -> str:
         """What a non-interactive bash runs before its code: the file

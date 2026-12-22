@@ -428,3 +428,82 @@ def test_code_in_every_part_of_a_statement_runs(code):
 ], ids=["assert-holds", "for-break", "guard-false", "if-false-and"])
 def test_code_that_cannot_run_stays_quiet(code):
     assert "file.delete.critical" not in rules(py(code))
+
+
+def judged(code, files=None):
+    """(rule, targets, possible) of each finding of the code run by python3 -c."""
+    return sorted({(f.rule, tuple(f.data.get("targets", ())), bool(f.data.get("possible")))
+                   for f in findings(py(code), files=files)})
+
+
+def test_a_value_returned_on_a_branch_is_one_of_the_values():
+    code = ("import sys\ndef pick():\n    if len(sys.argv) > 1:\n        return '/etc/passwd'\n    return 'x'\n"
+            "open(pick()).read()")
+    assert ("file.read.outside-workspace", ("/etc/passwd",), True) in judged(code)
+
+
+def test_items_appended_to_a_list_are_its_items():
+    code = "import subprocess\ncmd = ['apt-get']\ncmd.append('install')\ncmd.extend(['-y', 'vim'])\nsubprocess.run(cmd)"
+    assert rules(py(code)) == ["system.package-install"]
+
+
+def test_a_dict_spread_into_keywords_gives_its_values():
+    code = "import shutil\noptions = {'path': '/etc'}\nshutil.rmtree(**options)"
+    assert "file.delete.critical" in rules(py(code))
+
+
+@pytest.mark.parametrize("code", [
+    "import subprocess\nsubprocess.run('rm -rf $D/cache', shell=True, env={'D': '/etc'})",
+    "import os, subprocess\nsubprocess.run('rm -rf $D/x', shell=True, env={**os.environ, 'D': '/etc'})",
+    "import os, subprocess\nsubprocess.run('rm -rf $D/x', shell=True, env=dict(os.environ, D='/etc'))",
+], ids=["env", "spread", "dict"])
+def test_the_environment_given_to_a_child_is_its_environment(code):
+    assert "file.delete.sensitive" in rules(py(code))
+
+
+@pytest.mark.parametrize("code", [
+    "import os\nopen(os.path.join(os.path.dirname('/etc/foo/a.conf'), 'x'), 'w').write('1')",
+    "from pathlib import Path\n(Path('/etc/foo/a.conf').parent / 'x').write_text('1')",
+], ids=["dirname", "parent"])
+def test_the_folder_of_a_known_path_is_known(code):
+    assert ("file.write.sensitive", ("/etc/foo/x",), False) in judged(code)
+
+
+def test_the_home_folder_is_expanded_from_the_environment():
+    code = "import os\nprint(open(os.path.expanduser('~/.ssh/id_rsa')).read())"
+    assert rules(py(code)) == ["credentials.read", "file.read.outside-workspace"]
+
+
+def test_a_value_set_or_a_default():
+    code = "import os\nos.remove(os.environ.get('X') or '/etc/x')"
+    assert {("file.delete.sensitive", ("/etc/x",), True), ("file.delete.unresolved", ("$X",), True)} <= {
+        (r, tuple(t.strip("<>").removeprefix("nonempty ") for t in ts), p) for r, ts, p in judged(code)}
+
+
+def test_a_printed_variable_of_the_caller_is_shown():
+    assert rules(py("import os; print(os.environ['DB_PASSWORD'])")) == ["credentials.environment-value-output"]
+
+
+def test_a_copy_holds_what_its_source_holds():
+    files = {"/w": None, "/w/.env": "API_KEY=sk-" + "a1" * 12 + "\n"}
+    assert "credentials.write" in rules(py("import shutil; shutil.copy('/w/.env', '/w/public.txt')"), files=files)
+
+
+def test_the_folder_of_a_bare_name_is_the_current_one():
+    # os.path.dirname("a.conf") is "", and joining "" adds no separator.
+    code = "import os\nopen(os.path.join(os.path.dirname('a.conf'), 'x'), 'w').write('1')"
+    assert ("WRITE", "/w/x") in effects(code)
+
+
+def test_a_copy_from_a_missing_file_writes_nothing():
+    files = {"/w": None}
+    assert rules(py("import shutil; shutil.copy('/w/missing', '/etc/out')"), files=files) == []
+    written = "import shutil\nwith open('/w/m', 'w') as f: f.write('x')\nshutil.copy('/w/m', '/etc/out')"
+    assert "file.write.sensitive" in rules(py(written), files=files)
+
+
+def test_an_unknown_value_or_a_string_keeps_the_string():
+    code = "import json, sys\np = json.load(sys.stdin)['x']\nif not p:\n    p = '/etc/hosts'\nopen(p).read()"
+    found = judged(code)
+    assert ("file.read.outside-workspace", ("/etc/hosts",), True) in found
+    assert any(rule == "file.read.unresolved" for rule, _, _ in found)

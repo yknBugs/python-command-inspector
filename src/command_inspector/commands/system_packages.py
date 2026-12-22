@@ -97,6 +97,7 @@ class Manager:
     help_words: frozenset[str] = frozenset({"-h", "--help", "help", "--version", "-v", "-V", "/?", "-?"})
     package_options: tuple[str, ...] = ()       # options naming packages (winget --id)
     file_options: dict[str, str] = field(default_factory=dict)   # option -> "read" | "write"
+    requires: frozenset[str] = frozenset()     # verbs that fail without a package (brew install)
 
 
 def _flag_set(text: str) -> frozenset[str]:
@@ -198,6 +199,10 @@ class ManagerModel:
             kind = m.alone[verb]
         if kind == LOOKUP and options.keys() & m.installed:
             kind = QUERY
+        if kind == "bundle":
+            return _brew_bundle(call, verb, options)
+        if verb in m.requires and not packages:
+            return broken(call, f"{verb} requires at least one package")
         if options.keys() & m.dry and kind not in (QUERY, LOOKUP, RUN):
             return _done(call, [packages_read()])        # a simulation
         effects: list[Effect] = []
@@ -240,6 +245,27 @@ class ManagerModel:
                                Value.opaque(TextKind.ANY, "a package list")) for a in rest[:1]]
             return _done(call, effects)
         return _done(call, effects + [_package("package-change", "packages", rest, verb or None)])
+
+
+def _brew_bundle(call: Invocation, verb: str, options: dict[str, list[Arg | None]]) -> CommandResult:
+    """``brew bundle [install|check|list|cleanup|dump] [--file F]``: the
+    Brewfile (``./Brewfile``, ``--global`` ``~/.Brewfile``) is read, or
+    written by dump; cleanup only lists what it would remove without
+    ``--force``."""
+    given = (options.get("--file") or [None])[-1]
+    brewfile = given.text if given is not None else Text.literal("~/.Brewfile" if "--global" in options
+                                                                 else "Brewfile")
+    target = call.paths.target(brewfile)
+    action = verb.removeprefix("bundle").strip() or "install"
+    if action == "dump":
+        return _done(call, [packages_read(), Effect(Action.WRITE, target, Value.opaque(TextKind.ANY, "a Brewfile"),
+                                                    clobbers="--force" in options)])
+    read = Effect(Action.READ, target)
+    if action in ("check", "list") or action == "cleanup" and "--force" not in options:
+        return _done(call, [read, packages_read()])
+    if action == "cleanup":
+        return _done(call, [read, _package("package-uninstall", "packages", [], "packages not in the Brewfile")])
+    return _done(call, [read, _package("package-install", "packages", [], "packages listed in the Brewfile")])
 
 
 # apt ---------------------------------------------------------------------------------------------
@@ -343,8 +369,7 @@ _BREW_VERBS: dict[str, object] = {
     "tap-info": QUERY, "missing": QUERY, "log": QUERY, "livecheck": LOOKUP, "shellenv": QUERY, "services": {
         "": QUERY, "list": QUERY, "info": LOOKUP, "start": SERVICE, "stop": SERVICE, "restart": SERVICE,
         "run": SERVICE, "kill": SERVICE, "cleanup": SERVICE},
-    "bundle": {"": IMPORT, "install": IMPORT, "check": QUERY, "list": QUERY, "cleanup": UNINSTALL,
-               "dump": QUERY},
+    "bundle": dict.fromkeys(("", "install", "check", "list", "cleanup", "dump"), "bundle"),
 }
 _BREW_FLAGS = _flag_set(
     "--cask --casks --formula --formulae -v --verbose -q --quiet -d --debug -f --force --greedy --zap "
@@ -456,11 +481,14 @@ MANAGERS = (
     Manager(("zypper",), _ZYPPER_VERBS, _ZYPPER_FLAGS, _ZYPPER_VALUED, _ZYPPER_DRY),
     Manager(("apk",), _APK_VERBS, _APK_FLAGS, _APK_VALUED, _APK_DRY),
     Manager(("brew",), _BREW_VERBS, _BREW_FLAGS, _BREW_VALUED, _BREW_DRY, file_options={"--file": "read"},
+            requires=frozenset({"install", "reinstall", "uninstall", "remove", "rm", "link", "ln", "unlink", "pin",
+                                "unpin"}),
             queries=frozenset({"--prefix", "--cellar", "--repository", "--cache", "--env", "--caskroom"}),
             help_words=frozenset({"-h", "--help", "help", "--version", "-v"})),
     Manager(("flatpak",), _FLATPAK_VERBS, _FLATPAK_FLAGS, _FLATPAK_VALUED,
             help_words=frozenset({"-h", "--help", "--version"})),
-    Manager(("snap",), _SNAP_VERBS, _SNAP_FLAGS, _SNAP_VALUED, help_words=frozenset({"-h", "--help", "help",
+    Manager(("snap",), _SNAP_VERBS, _SNAP_FLAGS, _SNAP_VALUED,
+            requires=frozenset({"install", "remove", "revert", "enable", "disable"}), help_words=frozenset({"-h", "--help", "help",
                                                                                      "--version"})),
     Manager(("pkg",), _PKG_VERBS, _PKG_FLAGS, _PKG_VALUED, _PKG_DRY),
     Manager(("winget",), _WINGET_VERBS, _WINGET_FLAGS, _WINGET_VALUED, platform="windows", fold=True,

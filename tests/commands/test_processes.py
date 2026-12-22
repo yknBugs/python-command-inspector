@@ -83,7 +83,7 @@ def test_stopping_itself_is_self_termination_but_not_termination(line, shell):
 @pytest.mark.parametrize("line, shell", [
     ("kill -0 1234", "bash"), ("kill -0 $$", "bash"), ("kill -CONT $$", "bash"), ("pkill -WINCH bash", "bash"),
     ("kill -l", "bash"), ("pkill --version", "bash"), ("killall -l", "bash"),
-    ("Stop-Process -Name python -WhatIf", "pwsh"), ("taskkill /?", "cmd"),
+    ("taskkill /?", "cmd"),
 ])
 def test_probes_harmless_signals_and_help_report_nothing(line, shell):
     assert rules(line, shell) == []

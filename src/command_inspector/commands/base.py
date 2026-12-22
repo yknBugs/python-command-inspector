@@ -74,6 +74,8 @@ class CodeRun:
     # process there, with no evidence, whose changes do not reach this one.
     remote: Remote | None = None
     directory: Text | None = None                # its working directory there, when given
+    # The environment is only ``env`` (Python ``env=``, ``env -i``): nothing else is inherited.
+    clean_env: bool = False
 
 
 # Bash code that runs its arguments as a program: "$@" with positional = argv.
@@ -104,6 +106,8 @@ class CommandResult:
     # its status is the command's (sudo CMD, su -c CODE).
     then: CodeRun | None = None
     unknown_options: tuple[str, ...] = ()   # options the model does not know (see unmodeled_options)
+    # Python and JavaScript: what the code is known to print (print, console.log), when it prints.
+    shown: Value | None = None
 
 
 class CommandModel(Protocol):

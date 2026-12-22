@@ -420,7 +420,7 @@ def shape(path: FsPath) -> PathShape:
                 literal_part = False
                 cls = _OPAQUE_SAFE if segment.kind is TextKind.SAFE else _OPAQUE_ANY
                 name += [_Token(cls, False), _Token(cls, True)]
-        if part.segments and isinstance(part.segments[0], Glob):
+        if part.segments and isinstance(part.segments[0], Glob) and part.segments[0].dots is False:
             # The whole name, with what follows the glob ("*" then "git"): its start.
             name = _hide_dot_entries(name)
         tokens.extend(name)
@@ -448,7 +448,8 @@ def _prefix(tokens: list[_Token]) -> list[_Token]:
 
 def _hide_dot_entries(tokens: list[_Token]) -> list[_Token]:
     """A wildcard never matches the leading "." of a name (Bash without
-    ``dotglob``), and a name made of wildcards only is never empty."""
+    ``dotglob``; PowerShell and cmd wildcards, ``Glob.dots``, may), and a
+    name made of wildcards only is never empty."""
     if not tokens:
         return tokens
     first, rest = tokens[0], tokens[1:]
@@ -546,6 +547,7 @@ def affects(pattern: PathPattern, target: PathShape, home: str | None, recursive
     direct = match(pattern, target, home)
     if not recursive or direct is Match.YES:
         return direct
+    pattern = _on_drive(pattern, target)
     tokens = pattern.tokens(target.style, home)
     if tokens is None:
         return direct
@@ -560,6 +562,16 @@ def affects(pattern: PathPattern, target: PathShape, home: str | None, recursive
                 below = max(below, Match.YES if target.exact else Match.MAYBE)
                 break
     return max(direct, below)
+
+
+def _on_drive(pattern: PathPattern, target: PathShape) -> PathPattern:
+    """``?:/Windows/*`` on a path of drive C: is ``C:/Windows/*``: its anchor
+    folder is then known (rd /s /q C:\ reaches it)."""
+    known = target.known
+    if target.style is PathStyle.WINDOWS and pattern.text[:2] == "?:" and len(known) >= 2 and known[1] == ":" \
+            and known[0].isalpha():
+        return PathPattern(known[0] + pattern.text[1:])
+    return pattern
 
 
 def _text_ancestors(folder: str) -> list[str]:

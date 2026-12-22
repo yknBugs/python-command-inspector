@@ -261,6 +261,9 @@ class Evidence:
         self._bytes_read = 0
         self._entries_listed = 0
         self._paths: set[str] = set()      # distinct paths asked about, for the evidence_paths budget
+        # Questions the evidence answered: a command whose outcome may rest on the evidence asked one
+        # (set -e: a failure the evidence decides does not certainly end the shell).
+        self.answered = 0
 
     @property
     def effort(self) -> Effort:
@@ -324,6 +327,7 @@ class Evidence:
         if known not in self._stats:
             self._stats[known] = self.source.stat(known, path.style)
         info = self._stats[known]
+        self.answered += 1
         if effort is Effort.PARTIAL and isinstance(info, Stat) and info.size is not None:
             return replace(info, size=None)     # a byte size tells about the content
         return info
@@ -348,6 +352,7 @@ class Evidence:
                 if data is Unavailable.TOO_LARGE and budget < self.limits.file_bytes:
                     data = Unavailable.BUDGET
                 self._reads[known] = data
+        self.answered += 1
         return self._reads[known]
 
     def head(self, path: FsPath, size: int) -> bytes | Unavailable:
@@ -360,6 +365,7 @@ class Evidence:
             return Unavailable.UNRESOLVED_PATH
         cached = self._heads.get(known)
         if cached is not None and (isinstance(cached, Unavailable) or len(cached) >= size):
+            self.answered += 1
             return cached if isinstance(cached, Unavailable) else cached[:size]
         if not self._admit(known):
             return Unavailable.BUDGET
@@ -376,6 +382,7 @@ class Evidence:
         if isinstance(data, bytes):
             self._bytes_read += len(data)
         self._heads[known] = data
+        self.answered += 1
         return data
 
     def list(self, path: FsPath) -> tuple[str, ...] | Unavailable:
@@ -394,4 +401,5 @@ class Evidence:
             if isinstance(names, tuple):
                 self._entries_listed += len(names)
             self._lists[known] = names
+        self.answered += 1
         return self._lists[known]

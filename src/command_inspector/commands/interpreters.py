@@ -20,7 +20,7 @@ from ..core.paths import FsPath
 from ..core.state import Status
 from ..core.targets import CredentialTarget, UnknownReason, UnknownTarget
 from ..core.text import Arg, Text, TextKind
-from ..core.values import Value
+from ..core.values import Value, concat
 from .base import CommandResult, Invocation, broken, information, unmodeled_options
 from .packages import Pip, Pytest, Twine
 
@@ -33,9 +33,16 @@ def _unavailable(call: Invocation, what: str, *, possible: bool = False) -> Effe
                   reach=Reach.POSSIBLE if possible else Reach.CERTAIN)
 
 
-def _output(call: Invocation, effects: list[Effect], runs=(), status: Status = Status.UNKNOWN) -> CommandResult:
-    return CommandResult(effects=effects, runs=list(runs), stdout=Value.opaque(TextKind.ANY, f"output of {call.name}"),
-                         stderr=Value.opaque(TextKind.ANY, f"errors of {call.name}"), status=status)
+def _output(call: Invocation, effects: list[Effect], runs=(), status: Status = Status.UNKNOWN,
+            printed: tuple[Text, ...] = ()) -> CommandResult:
+    """``printed``: what the code is known to show (print, console.log), in
+    order. The rest of its output is not known."""
+    rest = Text.opaque(TextKind.ANY, f"output of {call.name}")
+    stdout = Value.of(concat([*printed, rest], call.limits.value_bytes, f"output of {call.name}")) if printed \
+        else Value.of(rest)
+    shown = Value.of(concat(list(printed), call.limits.value_bytes, f"output of {call.name}")) if printed else None
+    return CommandResult(effects=effects, runs=list(runs), stdout=stdout,
+                         stderr=Value.opaque(TextKind.ANY, f"errors of {call.name}"), status=status, shown=shown)
 
 
 def _python_options(call: Invocation) -> tuple[str, Arg | None, list[Arg], list[str]] | CommandResult:
@@ -449,7 +456,7 @@ def python_code(call: Invocation, source: str, origin: str, file: Text | None = 
         effect = Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.SYNTAX_ERROR, f"{origin}: not valid Python"))
         return CommandResult(effects=[effect], stderr=Value.literal(f"{call.name}: SyntaxError\n"),
                              status=Status.FAILURE)
-    return _output(call, list(analysis.effects), analysis.runs)
+    return _output(call, list(analysis.effects), analysis.runs, printed=tuple(analysis.printed))
 
 
 def javascript_code(call: Invocation, source: str, origin: str, base: Text | None = None) -> CommandResult:
@@ -468,7 +475,7 @@ def javascript_code(call: Invocation, source: str, origin: str, base: Text | Non
         effect = Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.SYNTAX_ERROR, f"{origin}: not valid JavaScript"))
         return CommandResult(effects=[effect], stderr=Value.literal(f"{call.name}: SyntaxError\n"),
                              status=Status.FAILURE)
-    return _output(call, list(analysis.effects), analysis.runs)
+    return _output(call, list(analysis.effects), analysis.runs, printed=tuple(analysis.printed))
 
 
 def _written_secret(call: Invocation, source: str) -> list[Effect]:

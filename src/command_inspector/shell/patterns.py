@@ -103,14 +103,26 @@ def _matches_partly(text: Text, pattern: Text, fold: bool) -> bool | None:
 def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathStyle,
                     limits: Limits, *, dotglob: bool = False, nocase: bool = False,
                     globstar: bool = False) -> list[Text] | None:
-    """Expand a glob against the filesystem view.
+    """Expand a glob against the filesystem view (see :func:`expand_marked`)."""
+    marked = expand_marked(pattern, cwd, fs, style, limits, dotglob=dotglob, nocase=nocase, globstar=globstar)
+    return None if marked is None else [text for text, _ in marked]
+
+
+def expand_marked(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathStyle,
+                  limits: Limits, *, dotglob: bool = False, nocase: bool = False,
+                  globstar: bool = False) -> list[tuple[Text, bool]] | None:
+    """Expand a glob against the filesystem view. Each match comes with
+    whether it is only possible: a wildcard whose ``Glob.dots`` is None
+    matched a name starting with a dot, which is skipped when hidden.
 
     Returns the sorted matches, ``[]`` when nothing matches, or ``None`` when
     evidence cannot answer (effort, changed directories, opaque parts).
     ``dotglob``: * matches names starting with a dot (never . or ..);
     ``nocase``: case is ignored; ``globstar``: a ``**`` component is not
-    expanded (any depth), so the answer is None.
+    expanded (any depth), so the answer is None. A Glob's ``dots`` (True or
+    None) also lets it match names starting with a dot.
     """
+    maybe: set[tuple[str, ...]] = set()      # parts reached through a name that may be hidden
     prefix: list[str] = []
     rooted: FsPath | None = None
     if style is PathStyle.WINDOWS:
@@ -154,6 +166,8 @@ def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathSt
                     if not isinstance(info, Stat):
                         return None
                     if info.kind is FileKind.DIRECTORY:
+                        if tuple(parts) in maybe:
+                            maybe.add((*parts, ""))
                         kept.append((path, parts + [""]))
                 candidates = kept
             continue
@@ -164,13 +178,19 @@ def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathSt
             return None
         if not component.has_glob:
             assert known is not None
+            for _, parts in candidates:
+                if tuple(parts) in maybe:
+                    maybe.add((*parts, known))
             candidates = [(path.child(known), parts + [known]) for path, parts in candidates]
             needs_check = needs_check or len(candidates) > 0 and index > 0
             continue
         regex = compile_pattern(component, fold=style is PathStyle.WINDOWS or nocase, path=True)
         if regex is None:
             return None
-        show_hidden = dotglob or isinstance(component.segments[0], str) and component.segments[0].startswith(".")
+        first = component.segments[0]
+        show_hidden = dotglob or isinstance(first, str) and first.startswith(".") or \
+            isinstance(first, Glob) and first.dots is not False
+        hidden_unknown = isinstance(first, Glob) and first.dots is None and not dotglob
         expanded: list[tuple[FsPath, list[str]]] = []
         for path, parts in candidates:
             names = fs.list(path)
@@ -180,6 +200,8 @@ def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathSt
                 if name.startswith(".") and not show_hidden or name in (".", ".."):
                     continue
                 if regex.fullmatch(name):
+                    if tuple(parts) in maybe or hidden_unknown and name.startswith("."):
+                        maybe.add((*parts, name))
                     expanded.append((path.child(name), parts + [name]))
                     if len(expanded) > limits.glob_matches:
                         return None
@@ -204,9 +226,37 @@ def expand_pathname(pattern: Text, cwd: FsPath | None, fs: FsView, style: PathSt
                 existing.append((path, parts))
         candidates = existing
     separator = style.separator
-    results = sorted(separator.join(parts) if parts != [""] else separator for _, parts in candidates)
-    return [Text.literal(r) for r in results]
+    results = sorted((separator.join(parts) if parts != [""] else separator, tuple(parts) in maybe)
+                     for _, parts in candidates)
+    return [(Text.literal(r), possible) for r, possible in results]
 
 
 def has_glob(text: Text) -> bool:
     return any(isinstance(s, Glob) for s in text.segments)
+
+
+def expand_tree(folder: Text, name: Text, cwd: FsPath | None, fs: FsView, style: PathStyle, limits: Limits,
+                *, dots: bool | None, nocase: bool = False) -> list[tuple[Text, bool]] | None:
+    """The paths named ``name`` (a pattern) in ``folder`` and every folder
+    below it (``del /s FOLDER\\NAME``, ``find FOLDER -name NAME``), level by
+    level while the evidence lists deeper entries. None when it cannot tell,
+    or past ``limits.tree_depth`` levels."""
+    sep = Text.literal("\\" if style is PathStyle.WINDOWS else "/")
+    star = Text((Glob("*", dots),))
+    base = folder if (folder.known or "x")[-1:] in ("/", "\\") else folder + sep
+    out: list[tuple[Text, bool]] = []
+    level = base
+    for _ in range(limits.tree_depth):
+        found = expand_marked(level + name, cwd, fs, style, limits, dotglob=dots is not False, nocase=nocase)
+        if found is None:
+            return None
+        out.extend(found)
+        deeper = expand_marked(level + star, cwd, fs, style, limits, dotglob=dots is not False)
+        if deeper is None:
+            return None
+        if not deeper:
+            return out
+        if len(out) > limits.glob_matches:
+            return None
+        level = level + star + sep
+    return None

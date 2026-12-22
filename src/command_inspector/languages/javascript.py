@@ -37,6 +37,9 @@ from __future__ import annotations
 
 import codecs
 import itertools
+import ntpath
+import posixpath
+import re
 from dataclasses import dataclass
 
 from ..core.numbers import parse_int
@@ -50,7 +53,42 @@ from ..core.text import Text, TextKind
 from ..core.values import Value
 from ..core.coverage import Coverage, describe, grouped
 from .python import (_NOT_MODELED, _OutOfSteps, _alternatives, UNKNOWN, Alt, Bound, Cls, Const, Dyn, Flags, Func, Handle, Inst, Obj, Partial, PathV,
-                     PythonAnalysis, Reader, Ref, Seq, Str, Super, Typed, _classes, _equal, _Exit, _mode, read_source)
+                     PythonAnalysis, Reader, Ref, Seq, Str, Super, Typed, _chosen, _classes, _equal, _Exit, _mode, _truth,
+                     read_source)
+
+def _computed_path(value: object) -> bool:
+    """A path argument whose value is not known: not a descriptor
+    (readFileSync(0) reads standard input), an open handle or a buffer of
+    data, so it names some file."""
+    return value is UNKNOWN or isinstance(value, Alt)
+
+
+def _js_join(parts: list[Text], windows: bool) -> Text:
+    """Node's path.join: the non-empty parts joined by the separator, then
+    normalized (repeated separators, "." and ".." of known text); "" is "."."""
+    sep = "\\" if windows else "/"
+    kept = [p for p in parts if p.known != ""]
+    if not kept:
+        return Text.literal(".")
+    out = kept[0]
+    for part in kept[1:]:
+        out = out + Text.literal(sep) + part
+    if out.known is not None:
+        module = ntpath if windows else posixpath
+        trailing = out.known.endswith(("/", "\\"))
+        normal = module.normpath(out.known)
+        return Text.literal(normal + sep if trailing and not normal.endswith(sep) else normal)
+    # Pieces not known: only the separators doubled around them go.
+    segments: list = []
+    for segment in out.segments:
+        if isinstance(segment, str):
+            segment = re.sub(r"[\\/]{2,}" if windows else r"/{2,}", lambda m: sep, segment)
+            if segments and isinstance(segments[-1], str):
+                segments[-1] = re.sub(r"[\\/]{2,}" if windows else r"/{2,}", lambda m: sep, segments[-1] + segment)
+                continue
+        segments.append(segment)
+    return Text(tuple(segments))
+
 
 _PARSER = None
 _MAX_NODES = 200_000
@@ -429,6 +467,8 @@ class JavaScriptAnalysis(PythonAnalysis):
                 self.merge(scope, first, second)
                 if self.exited_in_branch:
                     self.exited = True
+        elif kind == "for_in_statement" and self.js_for_of(node, scope):
+            pass
         elif kind in ("for_statement", "for_in_statement", "while_statement", "do_statement"):
             for field in ("initializer", "right", "condition"):
                 part = node.child_by_field_name(field)
@@ -685,16 +725,16 @@ class JavaScriptAnalysis(PythonAnalysis):
         if kind == "string":
             return Str(Text.literal(_string(node)))
         if kind == "template_string":
-            text = Text.literal("")
+            texts = [Text.literal("")]
             for part in node.named_children:
                 if part.type == "string_fragment":
-                    text = text + Text.literal(_text(part))
+                    texts = [t + Text.literal(_text(part)) for t in texts]
                 elif part.type == "escape_sequence":
-                    text = text + Text.literal(_escape(_text(part)))
+                    texts = [t + Text.literal(_escape(_text(part))) for t in texts]
                 elif part.type == "template_substitution":
                     inner = _operands(part)
-                    text = text + self.text(self.js_expr(inner[0], scope) if inner else UNKNOWN, "a substitution")
-            return Str(text)
+                    texts = self.joined(texts, self.js_expr(inner[0], scope) if inner else UNKNOWN, "a substitution")
+            return _alternatives([Str(t) for t in texts])
         if kind == "number":
             try:
                 return Const(parse_int(_text(node), 0))
@@ -737,6 +777,8 @@ class JavaScriptAnalysis(PythonAnalysis):
         if kind == "binary_expression":
             operator = _text(node.child_by_field_name("operator"))
             left = self.js_expr(node.child_by_field_name("left"), scope)
+            if operator in ("&&", "||", "??"):
+                return self.js_short_circuit(operator, left, node.child_by_field_name("right"), scope)
             right = self.js_expr(node.child_by_field_name("right"), scope)
             if operator == "+":
                 if isinstance(left, Str) or isinstance(right, Str):
@@ -745,8 +787,6 @@ class JavaScriptAnalysis(PythonAnalysis):
             if operator in ("===", "==", "!==", "!="):
                 same = _equal(left, right)
                 return UNKNOWN if same is None else Const(same if operator in ("===", "==") else not same)
-            if operator in ("&&", "||", "??"):
-                return UNKNOWN
             if operator == "|":
                 return self.binop(__import__("ast").BitOr(), left, right)
             return UNKNOWN
@@ -780,7 +820,7 @@ class JavaScriptAnalysis(PythonAnalysis):
                 second = self.js_expr(node.child_by_field_name("alternative"), scope)
             finally:
                 self.possible -= 1
-            return first if first == second else UNKNOWN
+            return _alternatives([first, second])       # a few strings stay alternatives
         if kind == "array":
             items: list | None = []
             for child in node.named_children:
@@ -1042,8 +1082,73 @@ class JavaScriptAnalysis(PythonAnalysis):
         self.modules.add(name)
         return name
 
+    def js_for_of(self, node, scope: dict) -> bool:  # type: ignore[no-untyped-def]
+        """``for (x of [a, b])`` over a known array: the body runs once per
+        item, with x that item (as Python's for). False when the loop is
+        another kind or its items are not known: it is then run once with x
+        unknown."""
+        operator = node.child_by_field_name("operator")
+        left = node.child_by_field_name("left")
+        if operator is None or operator.type != "of" or left is None or left.type != "identifier":
+            return False
+        right_node = node.child_by_field_name("right")
+        if right_node is None or right_node.type not in ("array", "identifier"):
+            return False                     # evaluated again by the general loop: only what has no effects
+        items = self.js_expr(right_node, scope)
+        if not isinstance(items, Seq) or not 0 < len(items.items) <= self.call.limits.code_iterations:
+            return False
+        self.coverage.visit(node)
+        self.coverage.visit(left)
+        self.coverage.visit(operator)
+        body = self.body_of(node.child_by_field_name("body"))
+        for item in items.items:
+            self.js_assign(left, item, scope)
+            try:
+                self.js_block(body, scope)
+            except _Exit as exit_:
+                if exit_.kind == "break":
+                    break
+                if exit_.kind != "continue":
+                    raise
+        return True
+
+    def js_short_circuit(self, operator: str, left: object, right_node, scope: dict) -> object:  # type: ignore[no-untyped-def]
+        """``a || b``, ``a && b``, ``a ?? b``: the operand the expression stops
+        at; when that is not known, either (the right side may not run)."""
+        if operator == "??":
+            nullish = True if isinstance(left, Const) and left.value is None else \
+                False if isinstance(left, (Str, PathV, Obj, Seq, Func)) or isinstance(left, Const) else None
+            truth = None if nullish is None else not nullish
+        else:
+            truth = _truth(left)
+        stop = operator != "&&"                      # || and ?? stop at a left side that is kept
+        if truth is stop:
+            self.skip([right_node])
+            return left
+        if truth is not None:
+            return self.js_expr(right_node, scope)
+        self.possible += 1
+        try:
+            right = self.js_expr(right_node, scope)
+        finally:
+            self.possible -= 1
+        kept = _chosen(left, stop) if operator == "||" else left if operator == "??" and left is not UNKNOWN \
+            else Str(Text.opaque(TextKind.ANY, "a value that is set")) if operator == "??" else None
+        return _alternatives([v for v in (kept, right) if v is not None])
+
     def js_library(self, name: str, args: list) -> object:
         name = name.removeprefix("globalThis.")
+        if name in ("console.log", "console.info", "console.debug"):
+            # What the program shows: its standard output (credentials.read, environment values shown).
+            for index, arg in enumerate(args):
+                if index:
+                    self.printed.append(Text.literal(" "))
+                self.printed.append(self.text(arg, "a logged value"))
+            self.printed.append(Text.literal("\n"))
+            return Const(None)
+        if name == "process.stdout.write" and args:
+            self.printed.append(self.text(args[0], "written text"))
+            return Const(True)
         result = self.js_dynamic(name, args)
         if result is _NOT_MODELED:
             result = self.js_modeled(name, args)
@@ -1182,9 +1287,14 @@ class JavaScriptAnalysis(PythonAnalysis):
             return _NOT_MODELED
         if module == "fs":
             return self.fs(function, first, second, args)
-        if module == "path" and function in ("join", "resolve", "normalize", "posix.join", "win32.join"):
+        if module == "path" and function in ("join", "posix.join", "win32.join", "normalize"):
+            # Unlike path.resolve (and Python's os.path.join), join does not restart at an absolute
+            # part: path.join("/w", "/etc/hosts") is "/w/etc/hosts".
+            windows = function == "win32.join" or self.windows and function != "posix.join"
+            return Str(_js_join([self.text(a, "a path part") for a in args], windows))
+        if module == "path" and function == "resolve":
             parts = [self.text(a, "a path part") for a in args]
-            if function == "resolve" and self.cwd is not None:
+            if self.cwd is not None:
                 parts.insert(0, self.cwd)
             return Str(self.join(parts))
         if name == "os.homedir":
@@ -1266,6 +1376,8 @@ class JavaScriptAnalysis(PythonAnalysis):
                 self.add(Action.READ, first.text)
                 return self.content(first.text) if function == "readFile" else \
                     Str(Text.opaque(TextKind.ANY, f"content of {first.text.describe()}"), first.text.describe())
+            if _computed_path(first):
+                self.add(Action.READ, Text.opaque(TextKind.ANY, "a computed path"))
         elif function == "createWriteStream":
             if isinstance(first, (Str, PathV)):
                 flags = options.get("flags") if options is not None else None
@@ -1276,17 +1388,24 @@ class JavaScriptAnalysis(PythonAnalysis):
         elif function in ("mkdir", "mkdtemp", "ensureDir"):
             if isinstance(first, (Str, PathV)) and function != "mkdtemp":
                 self.add(Action.CREATE, first.text, created=FileKind.DIRECTORY)
+            elif _computed_path(first) and function != "mkdtemp":
+                self.add(Action.CREATE, Text.opaque(TextKind.ANY, "a computed path"), created=FileKind.DIRECTORY)
         elif function in ("copyFile", "cp", "copy"):
-            if isinstance(first, (Str, PathV)):
-                self.add(Action.READ, first.text, recursive=flag("recursive"))
+            if isinstance(first, (Str, PathV)) or _computed_path(first):
+                self.add(Action.READ, first.text if isinstance(first, (Str, PathV)) else
+                         Text.opaque(TextKind.ANY, "a computed path"), recursive=flag("recursive"))
+            if self.missing(first):
+                return UNKNOWN           # the source is missing: it throws, nothing is written (as cp)
             target = second.text if isinstance(second, (Str, PathV)) else Text.opaque(TextKind.ANY, "a computed path")
             self.add(Action.WRITE, target, recursive=flag("recursive"),
                      content=Value.opaque(TextKind.ANY, "copied data"))
         elif function in ("rename", "move"):
             self.move(first, second)
         elif function in ("chmod", "chown", "lchown", "utimes", "lutimes"):
-            if isinstance(first, (Str, PathV)):
-                self.add(Action.CHANGE_METADATA, first.text, content=_mode(second) if function == "chmod" else None)
+            if isinstance(first, (Str, PathV)) or _computed_path(first):
+                self.add(Action.CHANGE_METADATA, first.text if isinstance(first, (Str, PathV)) else
+                         Text.opaque(TextKind.ANY, "a computed path"),
+                         content=_mode(second) if function == "chmod" else None)
         elif function == "truncate":
             if isinstance(first, (Str, PathV)):
                 empty = second is None or isinstance(second, Const) and second.value == 0
@@ -1296,6 +1415,8 @@ class JavaScriptAnalysis(PythonAnalysis):
                           "readlink", "statfs", "watchFile", "unwatchFile", "glob"):
             if isinstance(first, (Str, PathV)):
                 self.add(Action.LIST, first.text)
+            elif _computed_path(first):
+                self.add(Action.LIST, Text.opaque(TextKind.ANY, "a computed path"))
         elif function in ("mkfifo",):
             if isinstance(first, (Str, PathV)):
                 self.add(Action.CREATE, first.text, created=FileKind.FILE)

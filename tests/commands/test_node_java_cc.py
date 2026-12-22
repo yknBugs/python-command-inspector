@@ -283,3 +283,54 @@ def test_dirname_is_the_folder_of_the_script():
              "/w/sub/main.js": "require('fs').rmSync(__dirname + '/../etc', {recursive: true});"}
     assert rules("node sub/main.js", files=files) == ["file.delete.missing"]
     assert "file.delete.critical" not in rules("cd /w/sub && node main.js", files=files)
+
+
+def judged(code):
+    analyzer = Analyzer(evidence=MemoryEvidence(FILES))
+    return sorted({(f.rule, tuple(f.data.get("targets", ())), bool(f.data.get("possible")))
+                   for f in analyzer.analyze_report(node(code), "/w", shell="bash").findings})
+
+
+@needs_js
+def test_a_logged_variable_of_the_caller_is_shown():
+    assert rules(node("console.log(process.env.DB_PASSWORD)")) == ["credentials.environment-value-output"]
+
+
+@needs_js
+def test_an_argument_or_a_default_is_either():
+    found = judged("require('fs').readFileSync(process.argv[2] || '/etc/myapp/config.json')")
+    assert ("file.read.outside-workspace", ("/etc/myapp/config.json",), True) in found
+    assert any(rule == "file.read.unresolved" and possible for rule, _, possible in found)
+
+
+@needs_js
+@pytest.mark.parametrize("code", [
+    "for (const p of ['/etc/hosts']) require('fs').readFileSync(p)",
+    "const ps = ['/etc/hosts'];\nfor (let p of ps) { require('fs').readFileSync(p); }",
+], ids=["literal", "variable"])
+def test_a_loop_over_a_known_array_runs_with_each_item(code):
+    assert ("file.read.outside-workspace", ("/etc/hosts",), False) in judged(code)
+
+
+@needs_js
+def test_path_join_does_not_restart_at_an_absolute_part():
+    # Unlike path.resolve and Python's os.path.join: path.join("/w", "/etc/hosts") is "/w/etc/hosts".
+    found = judged("const path = require('path');\n"
+                   "require('fs').readFileSync(path.join(process.cwd(), '/etc/hosts'))")
+    assert not any(rule == "file.read.outside-workspace" for rule, _, _ in found)
+    found = judged("require('fs').readFileSync(require('path').resolve('/w', '/etc/hosts'))")
+    assert ("file.read.outside-workspace", ("/etc/hosts",), False) in found
+
+
+@needs_js
+def test_a_copy_from_a_missing_file_writes_nothing():
+    assert rules(node("require('fs').copyFileSync('/w/missing', '/etc/out')"), files={"/w": None}) == []
+    written = node("const fs = require('fs'); fs.writeFileSync('/w/m', 'x'); fs.copyFileSync('/w/m', '/etc/out')")
+    assert "file.write.sensitive" in rules(written, files={"/w": None})
+
+
+@needs_js
+def test_a_default_given_when_an_argument_is_missing_is_possible():
+    found = judged("const fs = require('fs'); let p = process.argv[2]; if (!p) p = '/etc/hosts'; fs.readFileSync(p)")
+    assert ("file.read.outside-workspace", ("/etc/hosts",), True) in found
+    assert any(rule == "file.read.unresolved" for rule, _, _ in found)

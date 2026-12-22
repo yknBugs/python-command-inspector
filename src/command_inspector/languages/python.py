@@ -46,8 +46,8 @@ from ..core.evidence import FileKind
 from ..core.paths import FsPath, PathStyle
 from ..core.processes import signal_name
 from ..core.targets import ProcessTarget, Selection, UnknownReason, UnknownTarget
-from ..core.text import Arg, Text, TextKind
-from ..core.values import Value, concat
+from ..core.text import Arg, Opaque, Text, TextKind
+from ..core.values import Value, concat, split_empty
 from ..core.coverage import Coverage, describe, grouped
 
 # A value with more string alternatives than this is unknown (_alternatives).
@@ -88,6 +88,13 @@ class Obj:
 
 
 @dataclass(frozen=True)
+class Inherited:
+    """``{**os.environ, "HOME": "/srv"}``, ``dict(os.environ, HOME="/srv")``:
+    the caller's environment with ``entries`` changed."""
+    entries: tuple          # (key, value) pairs
+
+
+@dataclass(frozen=True)
 class Reader:
     """A file opened for reading: ``.read()`` gives its content."""
     text: Text
@@ -109,6 +116,10 @@ def _alternatives(values: list) -> object:
                 flat.append(item)
     if len(flat) == 1:
         return flat[0]
+    if UNKNOWN in flat and any(isinstance(v, (Str, PathV)) for v in flat):
+        # Unknown on one path, a string on another (p = argv[2]; if not p: p = "/etc/hosts"): the
+        # strings stay, each possible, with an unknown string for the rest.
+        flat = [Str(Text.opaque(TextKind.ANY, "a computed value")) if v is UNKNOWN else v for v in flat]
     if all(isinstance(v, (Str, PathV)) for v in flat) and len(flat) <= _ALTERNATIVES:
         return Alt(tuple(flat))
     return UNKNOWN
@@ -346,6 +357,10 @@ class PythonAnalysis:
         self.exited = False           # a return/raise/break may have happened before
         self.handles: list[Handle] = []
         self.calling: list[ast.AST] = []
+        self.returns: list[list[object]] = []          # per call being run: the values its returns gave
+        self.printed: list[Text] = []                  # what print() and sys.stdout.write show, in order
+        self.child_env: tuple[tuple[str, Value], ...] | None = None   # env= of the subprocess call being run
+        self.child_overrides: tuple[tuple[str, Value], ...] = ()      # env={**os.environ, ...}: the changes
         self.module_scope: dict | None = None         # the top-level scope: where "global x" assigns
         self.exited_in_branch = False
         self.scope: dict | None = None    # the scope of the call being analyzed
@@ -504,8 +519,34 @@ class PythonAnalysis:
     def reach(self) -> Reach:
         return Reach.POSSIBLE if self.possible or self.exited else Reach.CERTAIN
 
+    def missing(self, value: object) -> bool:
+        """Whether a file the code reads is certainly missing: the evidence
+        shows no file there and the code has not written one (a copy from
+        it fails, as cp's does). Nothing else follows from it."""
+        if not isinstance(value, (Str, PathV)) or value.text.known is None:
+            return False
+        target = self.call.paths.target(self.path(value.text))
+        path = getattr(target, "path", None)
+        if not isinstance(path, FsPath):
+            return False
+        for effect in self.effects:
+            if effect.action in (Action.WRITE, Action.APPEND, Action.CREATE, Action.UNKNOWN) and (
+                    getattr(effect.target, "path", None) == path or not isinstance(
+                        getattr(effect.target, "path", None), FsPath)):
+                return False             # written here, or somewhere not known: it may exist
+        for handle in self.handles:      # opened for writing here: created now, written when closed
+            opened = getattr(self.call.paths.target(self.path(handle.text)), "path", None)
+            if opened == path or not isinstance(opened, FsPath):
+                return False
+        info = self.call.fs.stat(path)
+        return getattr(info, "kind", None) is FileKind.MISSING
+
     def add(self, action: Action, text: Text, **fields) -> None:
         self.effects.append(Effect(action, self.call.paths.target(self.path(text)), reach=self.reach, **fields))
+        for empty in _empty_pieces(text, self.call.limits):
+            # An unknown piece may be empty: X + "/" may be "/". A whole unknown path stays unresolved.
+            self.effects.append(Effect(action, self.call.paths.target(self.path(empty)), reach=Reach.POSSIBLE,
+                                       **fields))
 
     def too_large(self, what: str) -> None:
         """Code past a source budget: nothing of it is read, as a shell's own source is not."""
@@ -546,7 +587,8 @@ class PythonAnalysis:
                 out = part
             else:
                 tail = out.known
-                needs = not (tail is not None and tail.endswith(("/", "\\")))
+                # join("", "b") is "b": no separator after an empty part.
+                needs = not (tail is not None and (tail == "" or tail.endswith(("/", "\\"))))
                 out = out + Text.literal(sep) + part if needs else out + part
         return out if out is not None else Text.literal("")
 
@@ -743,6 +785,8 @@ class PythonAnalysis:
             self.merge(scope, scope, *(self.case(case, scope) for case in node.cases))
         elif isinstance(node, ast.Return):
             value = self.expr(node.value, scope) if node.value is not None else Const(None)
+            if self.returns:
+                self.returns[-1].append(value)     # a return in a branch that may not run counts too
             raise _Exit("return", value)
         elif isinstance(node, ast.Raise):
             if node.exc is not None:
@@ -1258,9 +1302,30 @@ class PythonAnalysis:
             if isinstance(member, Prop):
                 return self.accessor(owner.cls, owner.instance, attr, member.fget, [])
             return member if member is not None else UNKNOWN
+        if isinstance(owner, PathV) and attr in ("parent", "name", "stem", "suffix", "anchor"):
+            return self.path_part(owner, attr)
         if isinstance(owner, (Str, PathV, Handle, Alt, Reader, Dyn, Const, Prop)):
             return Bound(owner, attr)
         return UNKNOWN
+
+    def path_part(self, owner: PathV, attr: str) -> object:
+        """``Path(p).parent`` (a path), ``.name``, ``.stem``, ``.suffix`` (strings)."""
+        split = _path_split(owner.text, self.windows)
+        if split is None:
+            return PathV(Text.opaque(TextKind.ANY, "a computed path")) if attr == "parent" else \
+                Str(Text.opaque(TextKind.ANY, f"the {attr} of {owner.text.describe()}"))
+        head, name = split
+        if attr == "parent":
+            return PathV(head if head.segments else Text.literal("."))
+        known = name.known or ""
+        dot = known.rfind(".")
+        if attr == "stem":
+            return Str(Text.literal(known[:dot] if dot > 0 else known))
+        if attr == "suffix":
+            return Str(Text.literal(known[dot:] if dot > 0 else ""))
+        if attr == "anchor":
+            return Str(Text.opaque(TextKind.ANY, "a path's anchor"))
+        return Str(name)
 
     def accessor(self, cls: Cls, instance: object, attr: str, function: object, args: list) -> object:
         """A property's getter, setter or deleter, run for ``instance.attr``."""
@@ -1324,18 +1389,18 @@ class PythonAnalysis:
                 return Ref(f"{self.stars[-1]}.{node.id}")    # from M import *: M's, most likely
             return UNKNOWN
         if isinstance(node, ast.JoinedStr):
-            text = Text.literal("")
+            texts = [Text.literal("")]
             for part in node.values:
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                    text = text + Text.literal(part.value)
+                    texts = [t + Text.literal(part.value) for t in texts]
                 elif isinstance(part, ast.FormattedValue):
                     value = self.expr(part.value, scope)
                     if part.format_spec is not None:
                         self.expr(part.format_spec, scope)      # f"{x:{width}}": evaluated too
-                    text = text + self.text(value, "a formatted value",
-                                            plain=part.conversion in (-1, ord("s")) and part.format_spec is None)
+                    texts = self.joined(texts, value, "a formatted value",
+                                        plain=part.conversion in (-1, ord("s")) and part.format_spec is None)
                 self.coverage.visit(part)
-            return Str(text)
+            return _alternatives([Str(t) for t in texts])
         if isinstance(node, ast.BinOp):
             return self.binop(node.op, self.expr(node.left, scope), self.expr(node.right, scope))
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -1414,23 +1479,28 @@ class PythonAnalysis:
             return UNKNOWN
         if isinstance(node, ast.BoolOp):
             # Short-circuit: a and b stops at a false a, a or b at a true one; past an
-            # operand of unknown truth the rest may not run.
+            # operand of unknown truth the rest may not run. The value is the operand it stops at.
             stop = isinstance(node.op, ast.Or)
-            values: list = []
+            chosen: list = []
             raised = 0
             try:
                 for index, operand in enumerate(node.values):
-                    value = self.truth(operand, scope)
-                    values.append(value)
-                    if value is stop:
-                        self.skip(node.values[index + 1:])
-                        return Const(stop)
-                    if value is None and not raised:
-                        self.possible += 1
-                        raised = 1
+                    value = self.expr(operand, scope)
+                    truth = _truth(value)
+                    last = index == len(node.values) - 1
+                    if truth is stop or last:
+                        if truth is stop:
+                            self.skip(node.values[index + 1:])
+                        chosen.append(value)
+                        break
+                    if truth is None:
+                        chosen.append(_chosen(value, stop))
+                        if not raised:
+                            self.possible += 1
+                            raised = 1
             finally:
                 self.possible -= raised
-            return Const(not stop) if all(v is (not stop) for v in values) else UNKNOWN
+            return _alternatives([c for c in chosen if c is not None]) if chosen else UNKNOWN
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             value = self.truth(node.operand, scope)
             return UNKNOWN if value is None else Const(not value)
@@ -1447,6 +1517,17 @@ class PythonAnalysis:
                     return Str(Text.literal(json.dumps(literal)))
                 except (TypeError, ValueError):
                     return Str(Text.literal(repr(literal)))
+            if isinstance(node, ast.Dict) and any(k is None for k in node.keys) and all(
+                    k is None or isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys):
+                spreads = [self.expr(v, scope) for k, v in zip(node.keys, node.values) if k is None]
+                entries = tuple((k.value, self.expr(v, scope)) for k, v in zip(node.keys, node.values)
+                                if k is not None)
+                for key in node.keys:
+                    if key is not None:
+                        self.coverage.visit(key)
+                if all(isinstance(v, Ref) and v.name == "os.environ" for v in spreads):
+                    return Inherited(entries)
+                return UNKNOWN
             if isinstance(node, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str)
                                                   for k in node.keys):
                 # Known keys, computed values ({"Authorization": f"Bearer {k}"}).
@@ -1477,6 +1558,17 @@ class PythonAnalysis:
             self.possible -= 1
         return UNKNOWN
 
+    def expanduser(self, text: Text) -> Text:
+        """``~/x``: the home folder's x (HOME, or USERPROFILE on Windows)."""
+        segments = text.segments
+        first = segments[0] if segments else ""
+        if not (isinstance(first, str) and first.startswith("~") and (len(first) == 1 or first[1] in "/\\")):
+            return text
+        home = self.call.env.get("HOME") or self.call.env.get("USERPROFILE")
+        if home is None or home.single is None:
+            return text
+        return home.single + Text((first[1:], *segments[1:]))
+
     def headers(self, value: object) -> tuple[tuple[Text, Text], ...]:
         """The headers a request sends: a dict or object of them, or the
         JSON text of a literal one."""
@@ -1491,6 +1583,15 @@ class PythonAnalysis:
             return tuple((Text.literal(k), self.text(v, "a computed header")) for k, v in value.entries
                          if isinstance(k, str))
         return ()
+
+    def joined(self, texts: list[Text], value: object, origin: str, *, plain: bool = True) -> list[Text]:
+        """Each of ``texts`` followed by ``value``: by each of its few
+        alternatives (f"rm -rf {x}" with x "/" or "build"), else by its text."""
+        if isinstance(value, Alt) and len(texts) * len(value.items) <= _ALTERNATIVES:
+            return [t + self.text(item, origin, plain=plain) for t in texts for item in value.items]
+        if len(texts) > 1:
+            return [Text.opaque(TextKind.ANY, "a computed string")]  # too many: widened
+        return [texts[0] + self.text(value, origin, plain=plain)]
 
     def text(self, value: object, origin: str, *, plain: bool = True) -> Text:
         if plain and isinstance(value, (Str, PathV)):
@@ -1519,6 +1620,12 @@ class PythonAnalysis:
         if isinstance(op, (ast.BitOr, ast.Add)) and isinstance(left, Const) and isinstance(right, Const) and \
                 isinstance(left.value, int) and isinstance(right.value, int):
             return Const(left.value | right.value if isinstance(op, ast.BitOr) else left.value + right.value)
+        if isinstance(op, ast.Add) and (isinstance(left, Str) or isinstance(right, Str)) and \
+                not isinstance(left, (Seq, Const)) and not isinstance(right, (Seq, Const)):
+            # Text added to a value not known: the text stays (X + "/" may be "/").
+            unknown = Text.opaque(TextKind.ANY, "a computed string")
+            return Str((left.text if isinstance(left, Str) else unknown) + (right.text if isinstance(right, Str)
+                                                                              else unknown))
         if isinstance(left, Str) or isinstance(right, Str):
             return Str(Text.opaque(TextKind.ANY, "a computed string"))
         return UNKNOWN
@@ -1529,12 +1636,19 @@ class PythonAnalysis:
         if value is not None and value.single is not None:
             return Str(value.single)
         if value is None and name is not None and default is not None:
-            return Str(Text.opaque(TextKind.ANY, f"${name}")) if not isinstance(default, Str) else default
-        return Str(Text.opaque(TextKind.ANY, f"${name or 'variable'}"))
+            # The variable when it is set, else the default.
+            unknown = Str(Text.opaque(TextKind.NONEMPTY, f"${name}", variable=name))
+            return _alternatives([unknown, default]) if isinstance(default, Str) else \
+                Str(Text.opaque(TextKind.ANY, f"${name}", variable=name))
+        # The caller's variable, not set by the command: shown, it is an environment value shown.
+        return Str(Text.opaque(TextKind.ANY, f"${name or 'variable'}", variable=name if value is None else None))
 
     # Calls ---------------------------------------------------------------------------------------
 
     def call_(self, node: ast.Call, scope: dict) -> object:
+        changed = self.list_change(node, scope)
+        if changed is not None:
+            return changed
         function = self.expr(node.func, scope)
         args = []
         for arg in node.args:
@@ -1547,7 +1661,7 @@ class PythonAnalysis:
         keywords = {k.arg: self.expr(k.value, scope) for k in node.keywords if k.arg is not None}
         for k in node.keywords:
             if k.arg is None:                           # f(**d): the dict's values go in too
-                spread = self.expr(k.value, scope)
+                spread = _constant_dict(self.expr(k.value, scope))
                 if isinstance(spread, Obj):
                     keywords.update({key: value for key, value in spread.entries})
                 else:
@@ -1563,6 +1677,41 @@ class PythonAnalysis:
             return self.call_value(function, args, keywords)
         finally:
             self.scope = saved
+
+    def list_change(self, node: ast.Call, scope: dict) -> object | None:
+        """``NAME.append(x)``, ``.extend(xs)``, ``.insert(i, x)`` on a known
+        list: NAME is the longer list (``cmd = ["apt"]; cmd.append("install")``).
+        None when the call is something else."""
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and func.attr in ("append", "extend", "insert") and not node.keywords
+                and not any(isinstance(a, ast.Starred) for a in node.args)):
+            return None
+        current = scope.get(func.value.id)
+        if not isinstance(current, Seq):
+            return None
+        expected = 2 if func.attr == "insert" else 1
+        if len(node.args) != expected:
+            return None
+        self.coverage.visit(func)
+        self.coverage.visit(func.value)
+        values = [self.expr(a, scope) for a in node.args]
+        items = list(current.items)
+        if func.attr == "append":
+            items.append(values[0])
+        elif func.attr == "extend":
+            if not isinstance(values[0], Seq):
+                scope[func.value.id] = UNKNOWN
+                return Const(None)
+            items.extend(values[0].items)
+        else:
+            index = values[0].value if isinstance(values[0], Const) and isinstance(values[0].value, int) else None
+            if index is None:
+                scope[func.value.id] = UNKNOWN
+                return Const(None)
+            items.insert(index, values[1])
+        scope[func.value.id] = Seq(tuple(items))
+        return Const(None)
 
     def call_each(self, function: object, args: list, keywords: dict) -> object:
         """A call with an argument that is one of several strings: once per
@@ -1642,17 +1791,19 @@ class PythonAnalysis:
         if parameters.kwarg:
             local[parameters.kwarg.arg] = UNKNOWN
         self.calling.append(node)
+        self.returns.append([])
         exited = self.exited
         try:
             if isinstance(node, ast.Lambda):
                 return self.expr(node.body, local)
             self.block(node.body, local)
-            return Const(None)
+            return _returned(self.returns[-1], Const(None))
         except _Exit as exit_:
             if exit_.kind == "raise":
                 raise
-            return exit_.value if exit_.kind == "return" else UNKNOWN
+            return _returned(self.returns[-1], None) if exit_.kind == "return" else UNKNOWN
         finally:
+            self.returns.pop()
             self.calling.pop()
             self.exited = exited
             if not isinstance(node, ast.Lambda):
@@ -2047,12 +2198,14 @@ class PythonAnalysis:
             return UNKNOWN
         if name in ("os.path.join", "posixpath.join", "ntpath.join"):
             return Str(self.join([self.text(a, "a path part") for a in args]))
-        if name in ("os.path.expanduser",) and isinstance(first, Str):
-            known = first.text.known
-            home = self.call.env.get("HOME") or self.call.env.get("USERPROFILE")
-            if known is not None and known.startswith("~") and home is not None and home.single is not None:
-                return Str(home.single + Text.literal(known[1:]))
-            return first
+        if name in ("os.path.expanduser",) and isinstance(first, (Str, PathV)):
+            return Str(self.expanduser(first.text))
+        if name in ("os.path.dirname", "os.path.basename", "posixpath.dirname", "posixpath.basename",
+                    "ntpath.dirname", "ntpath.basename") and isinstance(first, (Str, PathV)):
+            split = _path_split(first.text, self.windows or name.startswith("ntpath"))
+            if split is None:
+                return Str(Text.opaque(TextKind.ANY, f"{name.rsplit('.', 1)[1]} of {first.text.describe()}"))
+            return Str(split[0] if name.endswith("dirname") else split[1])
         if name in ("os.path.abspath", "os.path.realpath", "os.path.normpath", "os.fspath", "str", "os.fsencode",
                     "os.fsdecode"):
             if isinstance(first, (Str, PathV)):
@@ -2091,9 +2244,13 @@ class PythonAnalysis:
             tree = name == "shutil.copytree"
             if isinstance(source, (Str, PathV)):
                 self.add(Action.READ, source.text, recursive=tree)
-            if isinstance(destination, (Str, PathV)):
-                self.add(Action.WRITE, destination.text, recursive=tree,
-                         content=Value.opaque(TextKind.ANY, "copied data"))
+            if self.missing(source) and not tree:
+                pass                     # the source is missing: shutil.copy raises, nothing is written
+            elif isinstance(destination, (Str, PathV)):
+                # The copy holds what the source holds (credentials.write of a copied secret).
+                copied = Value.of(self.content(source.text).text) if isinstance(source, (Str, PathV)) and not tree \
+                    else Value.opaque(TextKind.ANY, "copied data")
+                self.add(Action.WRITE, destination.text, recursive=tree, content=copied)
             else:
                 self.unknown_target("the copy destination")
         elif name in ("shutil.move", "os.rename", "os.replace", "os.renames"):
@@ -2134,6 +2291,19 @@ class PythonAnalysis:
             pieces.append(end)
             texts = [p.text if isinstance(p, Str) else Text.opaque(TextKind.ANY, "printed value") for p in pieces]
             self.method(keywords["file"], "write", [Str(concat(texts, self.call.limits.value_bytes, "printed text"))], {})
+        elif name == "dict" and len(args) == 1 and isinstance(args[0], Ref) and args[0].name == "os.environ":
+            return Inherited(tuple(keywords.items()))
+        elif name == "print" and (keywords.get("file") is None or keywords.get("file") == Ref("sys.stdout")):
+            # What the program shows: its standard output (credentials.read, environment values shown).
+            sep, end = keywords.get("sep", Str(Text.literal(" "))), keywords.get("end", Str(Text.literal("\n")))
+            for index, arg in enumerate(args):
+                if index:
+                    self.printed.append(self.text(sep, "a separator"))
+                self.printed.append(self.text(arg, "a printed value"))
+            self.printed.append(self.text(end, "a line end"))
+        elif name in ("sys.stdout.write", "sys.stdout.writelines") and args:
+            items = args[0].items if name.endswith("writelines") and isinstance(args[0], Seq) else args[:1]
+            self.printed.extend(self.text(item, "written text") for item in items)
         elif name in ("print", "len", "repr", "list", "tuple"):
             return Seq(tuple(args)) if name in ("list", "tuple") and args and isinstance(args[0], Seq) else UNKNOWN
         else:
@@ -2204,7 +2374,9 @@ class PythonAnalysis:
                 return self.open(owner, mode if mode is not None else Str(Text.literal("r")))
             elif name in ("joinpath",):
                 return PathV(self.join([owner.text, *(self.text(a, "a path part") for a in args)]))
-            elif name in ("resolve", "absolute", "expanduser"):
+            elif name == "expanduser":
+                return PathV(self.expanduser(owner.text))
+            elif name in ("resolve", "absolute"):
                 return owner
             elif name in ("symlink_to", "hardlink_to"):
                 self.link(first, owner, symbolic=name == "symlink_to")
@@ -2265,7 +2437,9 @@ class PythonAnalysis:
         data = self.call.fs.read(path) if isinstance(path, FsPath) else None
         if isinstance(data, Value) and data.single is not None and data.single.known is not None:
             return Str(data.single, text.describe())
-        return Str(Text.opaque(TextKind.ANY, f"content of {text.describe()}"), text.describe())
+        # Its source is the file: what is shown of it may hold the file's secrets (credentials.read).
+        source = path.known if isinstance(path, FsPath) else None
+        return Str(Text.opaque(TextKind.ANY, f"content of {text.describe()}", source), text.describe())
 
     def unknown_target(self, what: str) -> None:
         self.effects.append(Effect(Action.UNKNOWN, UnknownTarget(UnknownReason.UNSUPPORTED_ARGUMENTS,
@@ -2388,6 +2562,27 @@ class PythonAnalysis:
         self.python(source, f"the script {value.text.describe()}")
 
     def subprocess(self, command: object, keywords: dict, *, shell: object) -> object:
+        given = keywords.get("env")
+        saved = self.child_env, self.child_overrides
+        self.child_env = _child_env(given)
+        self.child_overrides = _env_entries(given.entries) if isinstance(given, Inherited) else ()
+        try:
+            return self._subprocess(command, keywords, shell=shell)
+        finally:
+            self.child_env, self.child_overrides = saved
+
+    def _subprocess(self, command: object, keywords: dict, *, shell: object) -> object:
+        if isinstance(command, Alt) or isinstance(command, Seq) and any(isinstance(w, Alt) for w in command.items):
+            # A command with a few alternatives (a word that is "/" or "build"): each may run.
+            choices = list(command.items) if isinstance(command, Alt) else _seq_choices(command)
+            if choices is not None:
+                self.possible += 1
+                try:
+                    for choice in choices:
+                        self.subprocess(choice, keywords, shell=shell)
+                finally:
+                    self.possible -= 1
+                return UNKNOWN
         if isinstance(shell, Const):
             uses_shell = bool(shell.value)
         else:
@@ -2411,6 +2606,12 @@ class PythonAnalysis:
                 if isinstance(command, Seq) and command.items and isinstance(command.items[0], Str) else None
             if code is None or code.known is None:
                 self.unresolved(f"the shell command {code.describe() if code is not None else '(computed)'}")
+                built = None if code is None or self.windows else _shell_with_variables(code)
+                if built is not None:
+                    # The rest of the command is known: run it with each unknown piece a variable.
+                    script, values = built
+                    run = self.shell_run(script, folder, stdin_value, False)
+                    self.add_run(dataclasses.replace(run, env=run.env + values))
                 return UNKNOWN
             self.add_run(self.shell_run(code.known, folder, stdin_value, certain))
             return UNKNOWN
@@ -2439,11 +2640,18 @@ class PythonAnalysis:
             self.add_run(self.shell_run(line, folder, stdin_value, certain))
             return UNKNOWN
         run = argv_run(tuple(args), stdin=stdin_value, directory=folder)
-        self.add_run(CodeRun(run.code, run.stdin, certain, run.language, run.positional, run.env))
+        positional = tuple(split_empty(v, self.call.limits) for v in run.positional)   # "x" + unknown may be "x"
+        self.add_run(CodeRun(run.code, run.stdin, certain, run.language, positional, run.env))
         return UNKNOWN
 
     def add_run(self, run: CodeRun) -> None:
-        """A child process: it gets the variables the code set in os.environ."""
+        """A child process: it gets the variables the code set in os.environ,
+        or only those of ``env=`` when the call gives them."""
+        if self.child_env is not None:
+            self.runs.append(dataclasses.replace(run, env=self.child_env + run.env, clean_env=True))
+            return
+        if self.child_overrides:
+            run = dataclasses.replace(run, env=self.child_overrides + run.env)
         if self.environ:
             given = dict(run.env)
             env = tuple((k, Value.of(v)) for k, v in self.environ.items() if k not in given) + run.env
@@ -2478,6 +2686,158 @@ class PythonAnalysis:
             self.unresolved("a program's arguments built at run time")
             return UNKNOWN
         return self.subprocess(Seq((program, *words)), {}, shell=Const(False))
+
+
+def _child_env(value: object) -> tuple[tuple[str, Value], ...] | None:
+    """``env={...}``: the child's whole environment, when its keys are
+    known (values may not be); None when not given or not known (the child
+    then inherits, as without env=)."""
+    value = _constant_dict(value)
+    if not isinstance(value, Obj):
+        return None
+    return _env_entries(value.entries)
+
+
+def _env_entries(entries: tuple) -> tuple[tuple[str, Value], ...]:
+    return tuple((key, Value.of(item.text) if isinstance(item, (Str, PathV)) else
+                  Value.opaque(TextKind.ANY, f"${key}")) for key, item in entries)
+
+
+def _path_split(text: Text, windows: bool) -> tuple[Text, Text] | None:
+    """(dirname, basename) of a path text, as ``os.path.split``; None when
+    the text after its last separator is not known (or it has none and is
+    not known)."""
+    separators = "\\/" if windows else "/"
+    segments = list(text.segments)
+    if text.known is not None:
+        known = text.known
+        cut = max(known.rfind(c) for c in separators)
+        if cut < 0:
+            return Text.literal(""), text
+        head = known[:cut + 1]
+        stripped = head.rstrip(separators)
+        root = len(stripped) == 0 or windows and len(stripped) == 2 and stripped[1] == ":"
+        return Text.literal(head if root else stripped), Text.literal(known[cut + 1:])
+    if not segments or not isinstance(segments[-1], str):
+        return None
+    last = segments[-1]
+    cut = max(last.rfind(c) for c in separators)
+    if cut < 0:
+        return None
+    head = Text((*segments[:-1], last[:cut]))
+    return head, Text.literal(last[cut + 1:])
+
+
+def _constant_dict(value: object) -> object:
+    """A dict of constants evaluates to its JSON text (as ``json=`` sends
+    it); as ``**kwargs`` it is the dict again: ``Obj`` of its entries."""
+    known = value.text.known if isinstance(value, Str) else None
+    if known is None or not known.startswith("{"):
+        return value
+    try:
+        loaded = json.loads(known)
+    except ValueError:
+        return value
+    if not isinstance(loaded, dict):
+        return value
+    return Obj(tuple((key, Str(Text.literal(item)) if isinstance(item, str) else
+                      Const(item) if item is None or isinstance(item, (bool, int, float)) else UNKNOWN)
+                     for key, item in loaded.items()))
+
+
+def _truth(value: object) -> bool | None:
+    """Whether a value is true, when known (Python's and JavaScript's rules
+    agree on these: "" and 0 are false, a non-empty string is true)."""
+    if isinstance(value, Const):
+        return bool(value.value)
+    if isinstance(value, (Str, PathV)) and value.text.known is not None:
+        return bool(value.text.known)
+    return None
+
+
+def _chosen(value: object, stop: bool) -> object | None:
+    """An operand of unknown truth as ``a or b`` (``stop`` True) gives it:
+    only when it is true, so not empty. ``a and b`` gives it only when it is
+    false: nothing a later call can use (None)."""
+    if not stop:
+        return None
+    if isinstance(value, Str) and value.text.known is None:
+        segments = value.text.segments
+        if len(segments) == 1 and isinstance(segments[0], Opaque):
+            return Str(Text((dataclasses.replace(segments[0], kind=TextKind.NONEMPTY),)))
+        return value
+    if value is UNKNOWN:
+        return Str(Text.opaque(TextKind.NONEMPTY, "a value that is set"))
+    return value
+
+
+def _returned(values: list, fallthrough: object) -> object:
+    """What a call returns: any of its returns that ran (one in a branch may
+    or may not), and ``fallthrough`` when the body can end without one. None
+    goes when there are other values: passed on it fails (``os.remove(None)``
+    raises, ``if p:`` is false), so only the others can do something."""
+    values = list(values) + ([fallthrough] if fallthrough is not None else [])
+    if not values:
+        return Const(None)
+    kept = [v for v in values if v != Const(None)]
+    return _alternatives(kept or values)
+
+
+def _seq_choices(command: Seq) -> list[Seq] | None:
+    """The argument lists a list with alternative words stands for (None: too many)."""
+    choices: list[tuple] = [()]
+    for word in command.items:
+        options = word.items if isinstance(word, Alt) else (word,)
+        choices = [(*c, o) for c in choices for o in options]
+        if len(choices) > _ALTERNATIVES:
+            return None
+    return [Seq(c) for c in choices]
+
+
+def _empty_pieces(text: Text, limits) -> list[Text]:  # type: ignore[no-untyped-def]
+    """The path with one or more of its unknown pieces empty, when it has
+    other text too (an empty path names nothing)."""
+    if not any(isinstance(s, Opaque) and s.kind is TextKind.ANY for s in text.segments) or len(text.segments) < 2:
+        return []
+    out = []
+    for option in split_empty(Value.of(text), limits):
+        if any(isinstance(s, Opaque) and s.kind is TextKind.ANY for s in text.segments) and option.segments \
+                and len(option.segments) < len(text.segments):
+            out.append(option)
+    return out
+
+
+def _shell_with_variables(code: Text) -> tuple[str, tuple[tuple[str, Value], ...]] | None:
+    """POSIX shell code with unknown pieces (``f"rm -rf {x}/*"``): each piece
+    becomes a variable the code expands where the piece is, None when the code
+    is all unknown. Inside single quotes the quotes are closed around it."""
+    script: list[str] = []
+    values: list[tuple[str, Value]] = []
+    quote = ""
+    escaped = False
+    for segment in code.segments:
+        if isinstance(segment, Opaque):
+            name = f"__CI_PIECE{len(values)}"
+            values.append((name, Value((Text((segment,)),))))
+            script.append(f"'\"${{{name}}}\"'" if quote == "'" else f"${{{name}}}")
+            escaped = False
+            continue
+        piece = Text((segment,)).known
+        if piece is None:                       # a glob of known text
+            return None
+        for char in piece:
+            if escaped:
+                escaped = False
+            elif quote == "'":
+                quote = "" if char == "'" else quote
+            elif char == "\\":
+                escaped = True
+            elif char in "'\"" and quote in ("", char):
+                quote = char if quote == "" else ""
+        script.append(piece)
+    if not values or not "".join(script).strip(" ${}_CIPEC0123456789"):
+        return None
+    return "".join(script), tuple(values)
 
 
 _PURE_PATH_METHODS = frozenset({"as_posix", "as_uri", "is_absolute", "is_relative_to", "match", "full_match",

@@ -32,6 +32,7 @@ class Limits:
     directory_entries: int = 32768  # directory entries listed per analysis
     evidence_paths: int = 4096      # distinct paths whose metadata or content is asked for per analysis
     glob_matches: int = 1024        # paths one pattern may expand to
+    tree_depth: int = 16            # folder levels a recursive search (del /s, find -name) walks in the evidence
     file_changes: int = 1024        # file changes tracked before anything may have changed
     effects: int = 4096             # effects recorded per analysis
     arguments: int = 512            # arguments one modeled command is analyzed with

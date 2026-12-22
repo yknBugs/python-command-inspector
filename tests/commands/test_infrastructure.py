@@ -155,3 +155,50 @@ def test_finding_data():
     assert finding.data["program"] == "aws"
     assert finding.data["operation"] == "ec2 terminate-instances"
     assert finding.data["name"] == "i-1"
+
+
+@pytest.mark.parametrize("line", [
+    "aws configure set", "aws configure set region", "aws configure get", "gcloud config set",
+    "gcloud config set project", "terraform apply -var-file", "aws s3 cp ./a.txt /tmp/out",
+], ids=["aws-set", "aws-set-key", "aws-get", "gcloud-set", "gcloud-set-key", "tf-var-file", "s3-local"])
+def test_usage_errors_do_nothing(line):
+    assert rules(line) == ["execution.broken"]
+
+
+def targets(line, rule, shell="bash"):
+    return [(f.data.get("targets", []), f.data["possible"]) for f in findings(line, shell) if f.rule == rule]
+
+
+def test_terraform_chdir_moves_its_files():
+    line = "terraform -chdir=/srv/infra plan -var-file=prod.tfvars -out=plan.tfplan"
+    assert targets(line, "file.write.outside-workspace") == [(["/srv/infra/plan.tfplan"], False)]
+    assert targets(line, "file.read.outside-workspace") == [(["/srv/infra", "/srv/infra/prod.tfvars"], False)]
+
+
+@pytest.mark.parametrize("line, rule, expected", [
+    ("aws cloudformation deploy --template-file /srv/t.yaml --stack-name s", "file.read.outside-workspace",
+     [(["/srv/t.yaml"], False)]),
+    ("pulumi stack import --file /srv/state.json", "file.read.outside-workspace", [(["/srv/state.json"], False)]),
+    ("aws s3 sync ./site s3://bucket/ --delete", RD, [([], True)]),
+    ("aws s3 sync s3://bucket/ /srv/site --delete", "file.delete.outside-workspace",
+     [(["/srv/site/<safe a file the source lacks>"], True)]),
+    ("gsutil rsync -d -r gs://b /srv/x", "file.delete.outside-workspace",
+     [(["/srv/x/<safe a file the source lacks>"], True)]),
+], ids=["template", "stack-import", "sync-up", "sync-down", "gsutil-rsync"])
+def test_infrastructure_files(line, rule, expected):
+    assert targets(line, rule) == expected
+
+
+def test_az_batch_download_writes_its_destination():
+    analyzer = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
+    found = analyzer.analyze_report(r"az storage blob download-batch -s c --destination C:\Users\u\data", "C:\\w",
+                                    shell="pwsh").findings
+    assert [(f.rule, f.data["targets"]) for f in found if f.rule.startswith("file.")] == [
+        ("file.write.outside-workspace", [r"C:\Users\u\data"])]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("aws kms decrypt --ciphertext-blob fileb://ct", RS), ("aws kms encrypt --key-id k --plaintext x", RR),
+], ids=["decrypt", "encrypt"])
+def test_kms_cryptography_reads_the_key(line, expected):
+    assert rules(line) == [expected]

@@ -257,6 +257,7 @@ class Analyzer:
                         self._run(runner, source, ctx, child, io, span)
                 else:
                     child = self._child_state(shell, runner, state, style)
+                    child = replace(child, arg0=Value.of(Text.literal(path.known))) if path.known else child
                     with ctx.lowered(span):
                         self._run(runner, source, ctx, child, io, span)
             finally:
@@ -270,10 +271,10 @@ class Analyzer:
                                                and getattr(e.target, "path", None) == path)]
 
     def _child_state(self, parent: str, child: str, state: State, style: PathStyle,
-                     extra: dict[str, Value] | None = None) -> State:
+                     extra: dict[str, Value] | None = None, *, clean: bool = False) -> State:
         variables = self.config.policy.variables
         env: dict[str, Value] = {}
-        for key, var in state.vars.items():
+        for key, var in state.vars.items() if not clean else ():
             if var.is_set is not True:
                 continue
             if parent == "pwsh":
@@ -287,7 +288,7 @@ class Analyzer:
         env.update(extra or {})
         windows_env = variables["cmd"].nonempty if child == "pwsh" and style is PathStyle.WINDOWS else frozenset()
         fresh = _initial_state(state.cwd, env, variables[child], style, child, windows_env, state.variable_limit,
-                               state.taint)
+                               state.taint, defaults=not clean)
         # bash hands the functions export -f marked to a child bash, through its environment.
         exported = state.functions.get(EXPORTED_FUNCTIONS, frozenset()) if parent == child == "bash" else ()
         functions = {name: state.functions[name] for name in exported if name in state.functions}
@@ -325,14 +326,17 @@ class Analyzer:
         def nested(inner: str, text: str, inner_state: State, inner_io: Io, inner_span, *,
                    delayed: bool | None = None, lowered: bool = False, positional: tuple[Value, ...] = (),
                    env: dict[str, Value] | None = None, batch: tuple[Value, ...] | None = None,
-                   remote: Remote | None = None, directory: Text | None = None) -> Outcome:
+                   remote: Remote | None = None, directory: Text | None = None,
+                   clean_env: bool = False, arg0: Value | None = None) -> Outcome:
             """A child process: it inherits the environment and the working
             directory; its variables and directory do not come back.
             ``lowered``: the code was read from a file, so it is analyzed one
             effort lower. ``positional``: $1... of a bash child; ``batch``:
             %0... of a batch file; ``env``: variables set for the child only.
             ``remote``: the child runs on another machine (``directory``, its
-            working directory there): see :meth:`_remote`."""
+            working directory there): see :meth:`_remote`. ``clean_env``: the
+            child's environment is only ``env``. ``arg0``: $0 of a bash child
+            (the script as named, or bash -c's NAME)."""
             ctx.depth += 1
             try:
                 if ctx.depth > ctx.limits.depth:
@@ -341,9 +345,10 @@ class Analyzer:
                 if remote is not None:
                     return self._remote(inner, text, ctx, inner_state, inner_io, inner_span, remote, directory,
                                         positional, env or {})
-                child = self._child_state(shell, inner, inner_state, ctx.style, env or {})
+                child = self._child_state(shell, inner, inner_state, ctx.style, env or {}, clean=clean_env)
                 if positional:
                     child = replace(child, positional=positional)
+                child = replace(child, arg0=arg0)
                 if lowered:
                     with ctx.lowered(inner_span):
                         outcome = self._run(inner, text, ctx, child, inner_io, inner_span, delayed=delayed,
@@ -355,7 +360,7 @@ class Analyzer:
                 return outcome.ended(ctx.limits).map(lambda s: replace(
                     s, vars=inner_state.vars, cwd=inner_state.cwd, dirstack=inner_state.dirstack,
                     functions=inner_state.functions, options=inner_state.options, positional=inner_state.positional,
-                    aliases=inner_state.aliases))
+                    arg0=inner_state.arg0, aliases=inner_state.aliases))
             finally:
                 ctx.depth -= 1
 
@@ -424,10 +429,12 @@ def _report_errors(ctx: Context, errors) -> None:  # type: ignore[no-untyped-def
 
 def _initial_state(cwd: Value, env: Mapping[str, Value], protected: VariablePolicy, style: PathStyle,
                    shell: str = "bash", windows_env: frozenset[str] = frozenset(),
-                   variable_limit: int = 1024, taint=None) -> State:  # type: ignore[no-untyped-def]
+                   variable_limit: int = 1024, taint=None,  # type: ignore[no-untyped-def]
+                   defaults: bool = True) -> State:
     """Variables when the command starts. Bash keys are names as written;
     PowerShell keys are folded to lower case (``env:`` keys too on Windows);
-    cmd keys are folded to upper case."""
+    cmd keys are folded to upper case. ``defaults``: the variables the policy
+    says are set (HOME, PATH) are, unless the environment was replaced."""
     from .core.state import Var
     windows = style is PathStyle.WINDOWS
 
@@ -460,7 +467,7 @@ def _initial_state(cwd: Value, env: Mapping[str, Value], protected: VariablePoli
     # Variables the policy says are set and non-empty at the start. Every
     # other variable the command reads without assigning may be empty.
     nonempty = [key(n) for n in sorted(protected.nonempty)] + [env_key(n) for n in sorted(windows_env)]
-    for target in nonempty:
+    for target in nonempty if defaults else ():
         name = target.removeprefix("env:")
         if target not in variables:
             caller = shell != "pwsh" or target.startswith("env:")

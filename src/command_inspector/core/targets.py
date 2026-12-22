@@ -5,6 +5,7 @@ Every target is a small frozen record. Files are classified once, here, by
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -12,7 +13,7 @@ from enum import Enum
 from ..policy import Policy
 from .pathmatch import Match, PathShape, contains, match_any, shape, within
 from .paths import HOME_ROOTS, FsPath, PathStyle, ResolvedPath, UnresolvedPath
-from .text import Arg, Glob, Text
+from .text import Arg, Text, bare_star
 
 
 class Location(Enum):
@@ -21,10 +22,14 @@ class Location(Enum):
     UNKNOWN = "unknown"
 
 
+#: A descriptor the process already holds, named as a path (bash <(cmd) gives /dev/fd/63).
+_DESCRIPTOR = re.compile(r"/(?:dev|proc/self)/fd/(\d+)")
+
 class DeviceKind(Enum):
     NULL = "null"
     RAW_DISK = "raw_disk"
     GENERATOR = "generator"     # /dev/zero, /dev/urandom: endless bytes to read, writes discarded
+    PIPE = "pipe"               # /dev/fd/63: a descriptor the process holds (<(cmd)), not a file anywhere
 
 
 class Stream(Enum):
@@ -63,6 +68,14 @@ class DeviceTarget:
 
     def describe(self) -> str:
         return self.path.describe()
+
+
+def unknown_drive(what: str) -> DeviceTarget:
+    """A Windows raw disk or volume whose name is not known (``Clear-Disk``
+    of a piped disk, DiskPart's selected disk): ``\\\\.\\`` and a
+    described piece."""
+    from .text import TextKind
+    return DeviceTarget(FsPath(PathStyle.WINDOWS, "\\\\.\\", (Text.opaque(TextKind.SAFE, what),)), DeviceKind.RAW_DISK)
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,10 +560,10 @@ class TargetClassifier:
         sensitive, sensitive_patterns = match_any(sensitive_list, target, home, recursive=recursive)
         critical, critical_patterns = match_any(paths.critical, target, home, recursive=recursive)
         workspace = contains(target, self.workspace)
-        every_entry = bool(path.parts) and path.parts[-1].segments == (Glob("*"),)
+        every_entry = bool(path.parts) and bare_star(path.parts[-1].segments)
         if recursive and every_entry:
             # rm -rf DIR/*: every entry of a folder, recursively, is the folder
-            # (but for dot entries). It is sensitive and critical as DIR is,
+            # (but for dot entries in bash). It is sensitive and critical as DIR is,
             # not because "*" might be named AGENTS.md.
             folder = shape(path.parent)
             if sensitive is Match.MAYBE:
@@ -597,6 +610,9 @@ class TargetClassifier:
                 return Stream.STDERR if known.endswith(("stderr", "/2")) else Stream.STDOUT
             if known in devices.generators:
                 return DeviceKind.GENERATOR
+            descriptor = _DESCRIPTOR.fullmatch(known)
+            if descriptor is not None and int(descriptor.group(1)) > 2:
+                return DeviceKind.PIPE
         # \\.\PhysicalDrive0 parses as a UNC root, which carries a final separator.
         candidate = known.rstrip("\\") if path.style is PathStyle.WINDOWS else known
         if any(pattern.fullmatch(candidate) for pattern in devices.raw_disk_patterns):

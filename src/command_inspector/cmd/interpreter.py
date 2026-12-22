@@ -38,7 +38,7 @@ from ..core.paths import link_destination, FsPath, ResolvedPath
 from ..core.state import FileFact, State, Status, unknown_var
 from ..core.targets import SystemTarget, DeviceKind, DeviceTarget, ErrorOutputTarget, FileTarget, ProgramTarget, Stream, Target, UnknownReason, UnknownTarget, UsageTarget, \
     VariableTarget
-from ..core.text import EMPTY, Arg, Opaque, Text, TextKind
+from ..core.text import EMPTY, Arg, Glob, Opaque, Text, TextKind, bare_star
 from ..core.values import EMPTY_VALUE, Value, join_values, widen
 from ..policy import VariablePolicy
 from ..shell.loops import fixpoint, join_states_all, loop_continue
@@ -239,10 +239,11 @@ class CmdInterpreter:
         def flush() -> None:
             if literal:
                 text = "".join(literal)
-                piece = Text.pattern(text) if pattern else Text.literal(text)
+                # A wildcard matches names starting with a dot, but not hidden files (.git, usually).
+                piece = Text.pattern(text, dots=None) if pattern else Text.literal(text)
                 if pattern and not options and text[:4] in _LONG_PATH_PREFIXES:
                     # \\?\C:\Windows: the ? of the prefix is no wildcard.
-                    piece = Text.literal(text[:4]) + Text.pattern(text[4:])
+                    piece = Text.literal(text[:4]) + Text.pattern(text[4:], dots=None)
                 options.append([(piece, NO_BINDINGS)])
                 literal.clear()
 
@@ -601,10 +602,25 @@ class CmdInterpreter:
         certain = True
         if node.variant in (ast.ForVariant.FILES, ast.ForVariant.DIRECTORIES):
             values = []
+            folders = node.variant is ast.ForVariant.DIRECTORIES
             for token in split_tail(node.items):
                 for text, bindings in self.alternatives(state, _unquote(token), pattern=True):
-                    values.append((text, bindings))
-                    certain = certain and not text.has_glob
+                    if not text.has_glob:
+                        values.append((text, bindings))
+                        continue
+                    # A wildcard is each name it matches: folders with /d, files without.
+                    search, matches, hidden = self.ctx.search(text, state)
+                    state = self.ctx.emit(state, search, command="for")
+                    if matches is None:
+                        values.append((text, bindings))
+                        certain = False
+                        continue
+                    for match in matches:
+                        info = self._stat(self.ctx.file_target(match, state), state)
+                        kind = getattr(info, "kind", None)
+                        if kind is None or (kind is FileKind.DIRECTORY) is folders:
+                            values.append((match, bindings))
+                            certain = certain and kind is not None and match not in hidden
         elif node.variant is ast.ForVariant.NUMBERS:
             numbers = [t for t in re.split(r"[ ,;=\t]+", node.items.strip()) if t]
             try:
@@ -660,13 +676,19 @@ class CmdInterpreter:
         items = node.items.strip()
         command_quote, string_quote = ("`", "'") if backq else ("'", '"')
         if len(items) >= 2 and items[0] == command_quote and items[-1] == command_quote:
-            # Run as cmd /c COMMAND: its quote rule removes a leading quote and the last one.
-            code = cmd_invocation("/c " + items[1:-1]).command or ""
+            # Run as cmd /c COMMAND, with its quote rule: a quoted program path with spaces keeps its
+            # quotes when it names a file ("C:\Program Files\App\x.bat"), else the outer quotes go.
+            invocation = cmd_invocation("/c " + items[1:-1])
             if self.nested is None:
-                return self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, f"for /f: {code}", node.span)
+                return self.ctx.unknown(state, UnknownReason.CODE_UNAVAILABLE, f"for /f: {invocation.command or ''}",
+                                        node.span)
+            from ..shell.runtime import cmd_commands
             # cmd /c COMMAND; its output is what the loop reads, not printed.
             child = Io(Stdin(EMPTY_VALUE, self.ctx.new_id()), {1: BufferSink(self.ctx.new_id()), 2: io.fds.get(2, NullSink())})
-            after = self.nested("cmd", code, state, child, node.span).after(state, self.ctx.limits)
+            lines = cmd_commands(self.ctx, invocation, state) or [("", True)]
+            outcome = join_outcomes([self.nested("cmd", code, state if certain else state.possible(), child, node.span)
+                                     for code, certain in lines], self.ctx.limits)
+            after = outcome.after(state, self.ctx.limits)
             return replace(after, reach=state.reach, status=state.status) if after is not None else state
         if items.startswith(string_quote):
             return state
@@ -802,18 +824,49 @@ class CmdInterpreter:
             force = None if unknown and force_switch not in switches else force_switch in switches
             statuses = set()
             expanded: list[Text] = []
+            possible: frozenset[Text] = frozenset()
+            if command == "rd":
+                # rd takes no wildcards: "The filename, directory name, or volume label syntax is incorrect."
+                refused = [t for t in operands if any(c in _without_long_prefix(t.known or "") for c in "*?")]
+                for _ in refused:
+                    state = self.ctx.write_output(state, io.stderr, Value.literal(
+                        "The filename, directory name, or volume label syntax is incorrect.\n"),
+                        command=command, span=span, stream=Stream.STDERR)
+                if refused:
+                    statuses.add(Status.FAILURE)
+                operands = [t for t in operands if t not in refused]
             for text in operands:
+                if command == "del" and recursive:
+                    # del /s applies the pattern in every subfolder too: the files the evidence lists.
+                    files = self._del_tree(text, state)
+                    if files is not None:
+                        search, matches, hidden, every = files
+                        possible |= hidden
+                        state = self.ctx.emit(state, search, command=command, span=span)
+                        expanded.extend(matches)
+                        if every:
+                            expanded.append(text)   # every file of a tree: judged as the tree (C:\Windows)
+                        continue
+                if command == "del" and not text.has_glob and getattr(self._stat(
+                        self.ctx.file_target(text, state), state), "kind", None) is FileKind.DIRECTORY:
+                    # del DIR deletes the files in it ("DIR\*, Are you sure (Y/N)?"; /q does not ask).
+                    text = text + Text.literal("\\") + Text((Glob("*", None),))
                 if not text.has_glob or recursive is not False:
-                    # del /s applies the pattern in every subfolder too.
                     expanded.append(text)
                     continue
-                search, matches = self.ctx.search(text, state)
+                search, matches, hidden = self.ctx.search(text, state)
+                possible |= hidden
                 state = self.ctx.emit(state, search, command=command, span=span)
+                if matches is not None and command == "del":
+                    # del deletes files: a folder the wildcard matches stays.
+                    matches = [m for m in matches if getattr(self._stat(self.ctx.file_target(m, state), state),
+                                                             "kind", None) is not FileKind.DIRECTORY]
                 expanded.extend([text] if matches is None else matches)
             for text in expanded:
                 target = self.ctx.file_target(text, state)
                 info = self._stat(target, state)
-                state = self.ctx.emit(state, Effect(Action.DELETE, target, recursive=recursive, force=force),
+                state = self.ctx.emit(state, Effect(Action.DELETE, target, recursive=recursive, force=force,
+                                                    reach=Reach.POSSIBLE if text in possible else Reach.CERTAIN),
                                       command=command, span=span)
                 statuses.add(Status.UNKNOWN if info is None else
                              Status.FAILURE if info.kind is FileKind.MISSING else Status.SUCCESS)
@@ -828,6 +881,25 @@ class CmdInterpreter:
                 status = Status.SUCCESS
             return Outcome.of(state, status)
         return self._each_run(tail, state, io, span, command, pattern=pattern, body=body)
+
+    def _del_tree(self, text: Text, state: State):  # type: ignore[no-untyped-def]
+        """``del /s DIR\\NAME``: the files named NAME in DIR and below, and
+        whether that is every file of the tree; None when the evidence cannot
+        tell. A folder operand is every file in it."""
+        info = self._stat(self.ctx.file_target(text, state), state)
+        if info is not None and info.kind is FileKind.DIRECTORY:
+            folder, name = text, Text((Glob("*", None),))
+        else:
+            split = _split_last(text)
+            if split is None:
+                return None
+            folder, name = split
+        search, matches, hidden = self.ctx.search_tree(folder, name, state, dots=None)
+        if matches is None:
+            return None
+        files = [m for m in matches
+                 if getattr(self._stat(self.ctx.file_target(m, state), state), "kind", None) is not FileKind.DIRECTORY]
+        return search, files, hidden, bare_star(name.segments)
 
     def _rd(self, tail: str, state: State, io: Io, span: Span) -> Outcome:
         return self._delete(tail, state, io, span, "rd", pattern=False, recursive_switch="/s", force_switch="/q")
@@ -872,15 +944,17 @@ class CmdInterpreter:
             tags: frozenset = frozenset()
             for text in operands:
                 matches: list[Text] | None = [text]
+                hidden: frozenset[Text] = frozenset()
                 if text.has_glob:
                     # type *.txt prints every file the pattern matches.
-                    search, matches = self.ctx.search(text, state)
+                    search, matches, hidden = self.ctx.search(text, state)
                     state = self.ctx.emit(state, search, command="type", span=span)
                 for match in [text] if matches is None else matches:
                     target = self.ctx.file_target(match, state)
                     if isinstance(getattr(target, "path", None), FsPath):
                         tags |= self.ctx.file_tags(target.path, state)  # type: ignore[union-attr]
-                    state = self.ctx.emit(state, Effect(Action.READ, target), command="type", span=span)
+                    state = self.ctx.emit(state, Effect(Action.READ, target, reach=Reach.POSSIBLE if match in hidden
+                                                        else Reach.CERTAIN), command="type", span=span)
             # One file prints its content as it is; several print their names too.
             output: Value = Value.opaque(TextKind.ANY, "file content", tags=tags)
             if len(operands) == 1 and not operands[0].has_glob:
@@ -1056,10 +1130,28 @@ class CmdInterpreter:
             new = Value.literal(number) if re.fullmatch(r"-?\d+", number) else \
                 Value.opaque(TextKind.SAFE, f"set /a {name}")
         elif prompt:
+            # The first line of the input; an empty one leaves the variable as it was (unset: in a
+            # batch file %X% is then empty).
             old = state.var(key)
-            new = Value.opaque(TextKind.NONEMPTY, f"input for {name}")
-            if old is not None and old.is_set is not False:
-                new = new.join(old.value, self.ctx.limits)
+            content = io.stdin.content if io.stdin.source != 0 else None
+            lines = [o.known.replace("\r\n", "\n").split("\n", 1)[0] for o in content] \
+                if content is not None and all(o.known is not None for o in content) else None
+            given = [Text.literal(line) for line in lines if line] if lines is not None else \
+                [Text.opaque(TextKind.NONEMPTY, f"input for {name}")]
+            keeps = lines is None or "" in lines
+            if not keeps:
+                new = Value(given, self.ctx.limits, f"%{name}%")
+            elif old is not None and old.is_set is True:
+                new = Value(given, self.ctx.limits, f"%{name}%").join(old.value, self.ctx.limits) if given \
+                    else old.value
+            elif not given:
+                return Outcome.of(state, Status.FAILURE)
+            else:
+                state = state.assign(key, Value(given, self.ctx.limits, f"%{name}%"), exported=True)
+                var = state.vars[key]
+                if old is not None and old.is_set is None:
+                    var = replace(var, value=var.value.join(old.value, self.ctx.limits))
+                return Outcome.of(state._with_var(key, replace(var, is_set=None)), Status.SUCCESS)
         elif value == "":
             if _inherited(state, key, self.ctx.environment):
                 state = self.ctx.emit(state, Effect(Action.UNSET, VariableTarget(name, True)), command="set",
@@ -1211,9 +1303,11 @@ class CmdInterpreter:
             end = rest.find('"', 1)
             rest = rest[end + 1:].lstrip("".join(DELIMITERS)) if end > 0 else ""
         directory: str | None = None
+        wait = False
         while rest.startswith("/"):
             word = split_tail(rest)[0]
             rest = rest[len(word):].lstrip("".join(DELIMITERS))
+            wait = wait or word.lower() == "/wait"
             if word.lower() in ("/d", "/node", "/affinity"):
                 value = split_tail(rest)[0] if split_tail(rest) else ""
                 rest = rest[len(value):].lstrip("".join(DELIMITERS))
@@ -1225,16 +1319,26 @@ class CmdInterpreter:
             return Outcome.of(state, Status.SUCCESS)
         words = split_tail(rest)
         name, after = words[0], rest[len(words[0]):]
-        if directory is None:
-            return self.run_line(name, after, state, io, span)
-        # /D: the program starts in that folder; this cmd stays where it is.
-        target = self.ctx.file_target(Text.literal(_unquote(directory)), state)
-        path = getattr(target, "path", None)
-        where = Value.of(path.as_text()) if isinstance(path, FsPath) else \
-            Value.opaque(TextKind.NONEMPTY, "start /D folder")
-        cwd = state.cwd
-        outcome = self.run_line(name, after, replace(state, cwd=where), io, span)
-        return outcome.map(lambda s: replace(s, cwd=cwd))
+        start = state
+        if directory is not None:
+            # /D: the program starts in that folder.
+            target = self.ctx.file_target(Text.literal(_unquote(directory)), state)
+            path = getattr(target, "path", None)
+            start = replace(state, cwd=Value.of(path.as_text()) if isinstance(path, FsPath) else
+                            Value.opaque(TextKind.NONEMPTY, "start /D folder"))
+        outcome = self.run_line(name, after, start, io, span)
+        # A new process (a batch file runs in a new cmd window): its variables, folder and exit stay
+        # there. This cmd goes on at once (with /wait, after it ends, with its status).
+        ends = [s for s in (outcome.ok, outcome.fail) if s is not None] + [
+            j.state for j in outcome.jumps if j.kind in (JumpKind.EXIT, JumpKind.RETURN)]
+        joined = join_states_all(ends, self.ctx.limits) if ends else None
+        if joined is None:
+            return Outcome.of(state, Status.SUCCESS if not wait else Status.UNKNOWN)
+        back = replace(joined, vars=state.vars, cwd=state.cwd, dirstack=state.dirstack, reach=state.reach)
+        if not wait:
+            return Outcome.of(back, Status.SUCCESS)
+        statuses = {s.status for s in ends}
+        return Outcome.of(back, statuses.pop() if len(statuses) == 1 else Status.UNKNOWN)
 
     def run_line(self, name: str, tail: str, state: State, io: Io, span: Span,
                  expand: Callable[[str], str] | None = None) -> Outcome:
@@ -1402,7 +1506,9 @@ class CmdInterpreter:
                 state = self.ctx.emit(state, Effect(Action.EXECUTE, ProgramTarget(
                     base, batch_path, False, args, written=written, dynamic=dynamic, site_certain=site_certain)),
                     command=base, span=span)
-                return self.batch_file(base, batch_path, args, state, io, span)
+                # %1, %2...: split at cmd's delimiters with their quotes kept (%~1 removes them), not argv.
+                params = tuple(Arg(Text.literal(t)) for t in split_tail(line)) if line is not None else args
+                return self.batch_file(base, batch_path, params, state, io, span)
         shell = lowered in ("cmd", "powershell", "pwsh")
         model = self.registry.get(lowered, "windows") if self.registry is not None else None
         if model is not None and state.cwd.single is not None:
@@ -1545,3 +1651,24 @@ def _operate(text: Text, operation: str, origin: str) -> Text:
     if match and known is not None:
         return Text.literal(replaced(known, bool(match[1]), match[2], match[3]))
     return Text.opaque(TextKind.ANY, origin, tags=text.tags)
+
+
+def _without_long_prefix(path: str) -> str:
+    """``\\\\?\\C:\\x``: the ? of the long path prefix is no wildcard."""
+    return path[4:] if path[:4].replace("/", "\\") in ("\\\\?\\", "\\\\.\\") else path
+
+
+def _split_last(text: Text) -> tuple[Text, Text] | None:
+    """``DIR\\NAME`` as DIR and NAME (``NAME`` alone: the current folder)."""
+    segments = list(text.segments)
+    for index in range(len(segments) - 1, -1, -1):
+        segment = segments[index]
+        if isinstance(segment, str):
+            cut = max(segment.rfind("\\"), segment.rfind("/"))
+            if cut >= 0:
+                head = Text([*segments[:index], segment[:cut + 1]])
+                tail = Text([segment[cut + 1:], *segments[index + 1:]])
+                return (head, tail) if tail.segments else None
+        elif not isinstance(segment, Glob):
+            return None
+    return Text.literal("."), text

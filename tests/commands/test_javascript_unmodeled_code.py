@@ -48,7 +48,7 @@ def test_what_is_not_modeled_is_reported_by_name(code, expected):
 @pytest.mark.parametrize("code", [
     "console.log(JSON.stringify(Object.keys({a: 1})), Math.max(1, 2))",
     "const path = require('path'), os = require('os');\nconsole.log(path.basename('a'), os.platform(), "
-    "process.argv.slice(2), process.env.HOME)",
+    "process.argv.slice(2));\nconst home = process.env.HOME;",
     "const util = require('util'), { EventEmitter } = require('events');\nnew EventEmitter().emit('x')",
     "import fs from 'node:fs';\nimport { join } from 'node:path';\nfs.existsSync(join('a', 'b'));",
     "module.exports = { a: 1 };\nexports.b = 2;\nprocess.exitCode = 1;",

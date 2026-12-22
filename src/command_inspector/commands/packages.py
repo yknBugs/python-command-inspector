@@ -105,9 +105,9 @@ def _runs_in(call: Invocation, original: Invocation, result: CommandResult) -> C
         result.runs = []
         result.effects.append(_unreadable(call, f"the scripts in {call.cwd.describe()}", possible=True))
         return result
-    windows = call.paths.style.value == "windows"
-    enter = f'cd /d "{folder}" && ' if windows else f"cd -- {shlex.quote(folder)} || exit 1; "
-    result.runs = [dataclasses.replace(r, code=enter + r.code) if r.language is None else r for r in result.runs]
+    # Started in that folder, which the call already read: no cd of the scripts' own to report again.
+    result.runs = [dataclasses.replace(r, directory=Text.literal(folder))
+                   if r.remote is None and r.directory is None else r for r in result.runs]
     return result
 
 
@@ -217,9 +217,14 @@ _NPM_UNINSTALL = {"uninstall", "unlink", "remove", "rm", "r", "un", "prune"}
 _NPM_SCRIPTS = {"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"}
 _NPM_QUIET = {"ls", "list", "la", "ll", "view", "v", "info", "show", "outdated", "search", "s", "se", "find",
               "help", "root", "bin", "prefix", "get", "whoami", "doctor", "fund", "explain", "why", "query",
-              "sbom", "ping", "completion", "docs", "home", "bugs", "repo", "help-search", "pack", "diff",
+              "sbom", "ping", "completion", "docs", "home", "bugs", "repo", "help-search", "diff",
               "config-get", "licenses"}
 _LIFECYCLE = ("preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare")
+# The scripts of package.json other commands run (npm's "Life Cycle Operation Order").
+_REBUILD_SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+_PACK_SCRIPTS = ("prepack", "prepare", "postpack")
+_PUBLISH_SCRIPTS = ("prepublishOnly", "prepack", "prepare", "postpack", "publish", "postpublish")
+_VERSION_SCRIPTS = ("preversion", "version", "postversion")
 
 
 class _NoPackage(Exception):
@@ -246,6 +251,67 @@ def _scripts(call: Invocation, result: list[Effect]) -> tuple[dict[str, str] | N
     if not isinstance(scripts, dict):
         return {}, False
     return {k: v for k, v in scripts.items() if isinstance(k, str) and isinstance(v, str)}, False
+
+
+def _workspaces(call: Invocation, effects: list[Effect], listing: str | None) -> list[tuple[Text, str | None]] | None:
+    """The workspace packages: (folder, package name) for each folder the
+    ``workspaces`` globs of ./package.json (pnpm: the ``packages`` of
+    pnpm-workspace.yaml) match in the evidence. None when it cannot tell."""
+    from ..core.paths import FsPath
+    from ..shell.patterns import expand_marked
+    holder = CommandResult()
+    content, status = read_target(call, _in(call, call.cwd, Text.literal(listing or "package.json")), holder)
+    effects.extend(holder.effects)
+    known = content.single.known if content.single is not None and status is not Status.FAILURE else None
+    if known is None:
+        return None
+    if listing:
+        globs = [m.group(1) for m in re.finditer(r"(?m)^\s*-\s*['\"]?([^'\"#\n]+?)['\"]?\s*$", known)]
+    else:
+        try:
+            data = json.loads(known)
+        except ValueError:
+            return None
+        found = data.get("workspaces") if isinstance(data, dict) else None
+        found = found.get("packages") if isinstance(found, dict) else found
+        globs = [g for g in found if isinstance(g, str)] if isinstance(found, list) else []
+    base = call.paths.resolve(call.cwd)
+    out: list[tuple[Text, str | None]] = []
+    for glob in globs:
+        if glob.startswith("!"):
+            continue
+        matches = expand_marked(Text.pattern(glob.rstrip("/")), base if isinstance(base, FsPath) else None,
+                                call.fs, call.paths.style, call.limits)
+        if matches is None:
+            return None
+        for folder, _ in matches:
+            holder = CommandResult()
+            manifest, status = read_target(call, _in(call, call.cwd, folder + Text.literal("/package.json")), holder)
+            text = manifest.single.known if manifest.single is not None and status is not Status.FAILURE else None
+            if status is Status.FAILURE:
+                continue
+            try:
+                name = json.loads(text).get("name") if text is not None else None
+            except (ValueError, AttributeError):
+                name = None
+            out.append((folder, name if isinstance(name, str) else None))
+    return out
+
+
+def _workspace_folder(call: Invocation, value: Arg, folders: list[tuple[Text, str | None]] | None
+                      ) -> tuple[Text, str | None] | None:
+    """The folder of the workspace package a value names: its path
+    (``packages/app``, ``./app``, pnpm ``{./app}``) or its package name."""
+    known = value.known
+    if known is None:
+        return None
+    path = known[1:-1] if known.startswith("{") and known.endswith("}") else known
+    for folder, name in folders or ():
+        if name == known or folder.known is not None and folder.known.strip("./") == path.strip("./"):
+            return folder, name
+    if "/" in path or path.startswith("."):
+        return Text.literal(path), None
+    return None
 
 
 def _script_run(call: Invocation, name: str, extra: list[Arg], effects: list[Effect], *,
@@ -275,14 +341,16 @@ def _script_run(call: Invocation, name: str, extra: list[Arg], effects: list[Eff
     return [CodeRun(code)]
 
 
-def _lifecycle(call: Invocation, effects: list[Effect]) -> list[CodeRun]:
+def _lifecycle(call: Invocation, effects: list[Effect], names: tuple[str, ...] = _LIFECYCLE) -> list[CodeRun]:
+    """The scripts of ./package.json named ``names`` that the command runs,
+    in order."""
     try:
         scripts, unknown = _scripts(call, effects)
     except _NoPackage:
         return []
     if not scripts:
         return []
-    code = " && ".join(scripts[n] for n in _LIFECYCLE if n in scripts)
+    code = " && ".join(scripts[n] for n in names if n in scripts)
     return [CodeRun(code)] if code else []
 
 
@@ -329,10 +397,18 @@ class Npm:
             return unmodeled_options(call, unknown)
         return self.subcommand(call, operands, options)
 
+    # Options choosing workspace packages: npm --workspace NAME|PATH (all: --workspaces).
+    workspace_options: tuple[str, ...] = ("--workspace", "-w")
+    all_workspaces: tuple[str, ...] = ("--workspaces",)
+
     def subcommand(self, call: Invocation, operands: list[Arg], options: dict[str, list[Arg | None]]) \
             -> CommandResult:
         reads = _folder_reads(call, options, _NODE_FOLDERS)
         original, call = call, _from_folder(call, options, _NODE_FOLDERS)
+        chosen = [v for name in self.workspace_options for v in options.get(name, []) if v is not None]
+        every = any(name in options for name in self.all_workspaces)
+        if (chosen or every) and operands[0].known in _NPM_SCRIPTS:
+            return _with_reads(self._in_workspaces(call, original, operands, options, chosen), reads)
         try:
             return _with_reads(_runs_in(call, original, self._subcommand(call, operands, options)), reads)
         except _NoPackage:
@@ -340,6 +416,43 @@ class Npm:
                                      _in(call, call.cwd, Text.literal("package.json"))))],
                                  stderr=Value.literal(f"{call.name} error: Could not read package.json\n"),
                                  status=Status.FAILURE)
+
+    def _in_workspaces(self, call: Invocation, original: Invocation, operands: list[Arg],
+                       options: dict[str, list[Arg | None]], chosen: list[Arg]) -> CommandResult:
+        """A script of the chosen workspace packages, each run in its folder;
+        every package with none chosen (--workspaces, pnpm -r)."""
+        effects: list[Effect] = []
+        folders = _workspaces(call, effects, self.workspace_file)
+        if chosen:
+            picked = []
+            for value in chosen:
+                folder = _workspace_folder(call, value, folders)
+                if folder is None and folders is not None:
+                    return broken(call, f"No workspaces found: --workspace={value.describe()}")
+                if folder is None:
+                    effects.append(_unreadable(call, f"the script of the workspace {value.describe()}", possible=True))
+                    return _done(call, effects)
+                picked.append(folder)
+            folders = picked
+        elif folders is None:
+            effects.append(_unreadable(call, "the script of every workspace", possible=True))
+            return _done(call, effects)
+        merged = CommandResult(effects=effects, status=Status.UNKNOWN)
+        for folder, _ in folders:
+            moved = dataclasses.replace(call, cwd=_in(call, call.cwd, folder))
+            try:
+                result = _runs_in(moved, original, self._subcommand(moved, operands, options))
+            except _NoPackage:
+                result = CommandResult(effects=[Effect(Action.READ, call.paths.target(
+                    _in(call, moved.cwd, Text.literal("package.json"))))], status=Status.FAILURE)
+            if len(folders) == 1:
+                result.effects[:0] = effects
+                return result
+            merged.effects += result.effects
+            merged.runs += result.runs
+        return merged
+
+    workspace_file: str | None = None           # pnpm: pnpm-workspace.yaml lists the packages
 
     def _subcommand(self, call: Invocation, operands: list[Arg], options: dict[str, list[Arg | None]]) \
             -> CommandResult:
@@ -366,6 +479,8 @@ class Npm:
         if sub in _NPM_CHANGE:
             if dry or sub == "version" and not rest:
                 return _done(call, [])
+            names = _REBUILD_SCRIPTS if sub in ("rebuild", "rb") else _VERSION_SCRIPTS if sub == "version" else ()
+            runs = _lifecycle(call, effects, names) if names and "--ignore-scripts" not in options else []
             if sub in ("init", "create", "innit") and rest:
                 # npm init foo runs create-foo: a package's program.
                 effects.append(_unreadable(call, f"the initializer {rest[0].describe()}", possible=False))
@@ -373,7 +488,7 @@ class Npm:
                                     "npm packages", rest if sub not in ("init", "create", "innit",
                                                                                          "version") else [],
                                     "package.json" if sub in ("init", "create", "innit", "version") else None))
-            return _done(call, effects)
+            return _done(call, effects, runs)
         if sub in ("cache", "config", "c", "set", "pkg", "audit", "dist-tag", "dist-tags", "owner", "author",
                    "access", "deprecate", "unpublish"):
             action = rest[0].known if rest else None
@@ -392,11 +507,15 @@ class Npm:
                 return _done(call, [])
             return _done(call, _upload(call, f"{sub} {' '.join(a.describe() for a in rest)}".strip(),
                                        _registry(options, self.registry)))
-        if sub == "publish":
-            if dry:
-                return _done(call, [])
+        if sub == "publish" or sub == "pack":
+            # Packing runs prepack, prepare, postpack, also as a dry run (it still packs); publish adds its own.
+            names = _PACK_SCRIPTS if sub == "pack" or dry else _PUBLISH_SCRIPTS
+            runs = [] if rest or "--ignore-scripts" in options else _lifecycle(call, effects, names)
+            if dry or sub == "pack":
+                return _done(call, effects, runs)
             where = rest[0].describe() if rest else "the current directory"
-            return _done(call, _upload(call, f"the package in {where}", _registry(options, self.registry)))
+            return _done(call, effects + _upload(call, f"the package in {where}", _registry(options, self.registry)),
+                         runs)
         if sub in _NPM_SCRIPTS:
             if sub in ("run", "run-script", "rum", "urn"):
                 if not rest:
@@ -449,6 +568,9 @@ class Npx:
 class Pnpm(Npm):
     """pnpm: npm's subcommands, plus ``pnpm SCRIPT`` and ``pnpm dlx``."""
     names = frozenset({"pnpm"})
+    workspace_options = ("--filter", "-F")      # pnpm -w is --workspace-root
+    all_workspaces = ("--recursive", "-r")
+    workspace_file = "pnpm-workspace.yaml"
 
     def subcommand(self, call, operands, options):
         sub = operands[0].known
@@ -580,6 +702,8 @@ class Pip:
             effects.append(_package("package-install", "Python packages", rest + editable, "from requirements"))
             return _done(call, effects)
         if sub in ("uninstall", "remove"):
+            if not rest and not effects:
+                return broken(call, "You must give at least one requirement to uninstall")
             effects.append(_package("package-uninstall", "Python packages", rest, "from requirements"))
             return _done(call, effects)
         if sub in ("download", "wheel"):
@@ -846,7 +970,7 @@ class Conda:
         return CommandResult(status=Status.UNKNOWN, then=argv_run(tuple(tail), directory=directory))
 
 
-_DOTNET_ACCEPTED = {"--info", "--list-sdks", "--list-runtimes", "--configuration", "--framework", "--runtime",
+_DOTNET_ACCEPTED = {"--clear", "--list", "--info", "--list-sdks", "--list-runtimes", "--configuration", "--framework", "--runtime",
                     "--output", "--verbosity", "--no-restore", "--no-build", "--force", "--interactive", "--no-logo",
                     "--nologo", "--source", "--version", "--global", "--local", "--tool-path", "--tool-manifest",
                     "--add-source", "--ignore-failed-sources", "--prerelease", "--api-key", "--symbol-api-key",
@@ -902,8 +1026,9 @@ class Dotnet:
             return _done(call, [_package("package-uninstall", ".NET packages or tools", operands[1:4])])
         if operation in ("restore", "add") or operation == "tool" and set(rest) & {"install", "update", "restore"}:
             return _done(call, [_package("package-change", ".NET packages or tools", operands[1:4])])
+        clears = options.keys() & {"--clear"} or "-c" in options and operation == "nuget" and "locals" in rest
         if operation in ("tool", "nuget", "workload") and set(rest) & {"list", "search", "locals"} and not \
-                set(rest) & {"clear"}:
+                set(rest) & {"clear"} and not clears:
             return _done(call, [])
         if operation == "nuget" and "push" in rest:
             files = [a for a in operands[2:]]

@@ -62,4 +62,8 @@ def run_code(language: str, source: str, ctx: Context, state: State, io: Io, nes
     for effect in result.effects:
         state = ctx.emit(state, effect, command=language, span=span)
     state = run_handed_code(ctx, nested, result.runs, state, language, span)
+    if result.shown is not None:
+        # What the program is known to print reaches the caller: a file's content it prints carries
+        # that file's secrets (credentials.read), a caller's variable its name (environment value shown).
+        state = ctx.write_output(state, io.stdout, result.shown, command=language, span=span)
     return Outcome.of(state, result.status)

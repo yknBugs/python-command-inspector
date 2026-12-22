@@ -20,6 +20,8 @@ only on Windows (``ls rm cp mv cat ps sort kill``; InitialSessionState.cs,
 """
 from __future__ import annotations
 
+import fnmatch
+import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -260,8 +262,10 @@ class Call:
     target: Callable[[Text, bool], Target | None]     # (path text, literal) -> file target
     stat: Callable[[Target], Stat | None]
     path_text: Callable[[Text, bool], Text | None]
-    search: Callable[[Text], tuple[Effect, list[Text] | None]]
+    search: Callable[[Text], tuple[Effect, list[Text] | None, frozenset[Text]]]
     searches: list[Effect] = field(default_factory=list)     # wildcard expansions, emitted first
+    # Targets a wildcard may not reach: a name starting with a dot, skipped when hidden.
+    possible: list[Target] = field(default_factory=list)
     tools: object | None = None       # the policy questions of network models (see bash _PathTools)
     # A hashtable argument's (key, value) entries; None when the text is no hashtable.
     hashtable: Callable[[Text], tuple[tuple[Text, Text], ...] | None] = lambda text: None
@@ -313,14 +317,29 @@ def _status_of(call: Call, targets: list[Target], *, missing_fails: bool = True)
     return statuses.pop() if len(statuses) == 1 else Status.UNKNOWN
 
 
+def _dots(call: Call) -> bool | None:
+    """Whether a wildcard matches names starting with a dot. PowerShell skips
+    hidden items unless -Force: on Windows, whether a name is hidden is an
+    attribute (Git for Windows hides .git), so it may; elsewhere a name
+    starting with a dot is hidden."""
+    if call.bound.switch("Force") is True and call.bound.has("Force"):
+        return True
+    return None if call.style is PathStyle.WINDOWS else False
+
+
+def _with_dots(text: Text, dots: bool | None) -> Text:
+    from ..core.text import Glob
+    return Text(Glob(s.pattern, dots) if isinstance(s, Glob) else s for s in text.segments)
+
+
 def _children(call: Call, text: Text) -> Text:
     """``dir\\*``: the entries a filter or a pipeline of found items stands for."""
     from ..core.text import Glob
     known = text.known
     sep = call.separator
     if known is not None and known.endswith(("\\", "/")):
-        return text + Text((Glob("*"),))
-    return text + Text.literal(sep) + Text((Glob("*"),))
+        return text + Text((Glob("*", _dots(call)),))
+    return text + Text.literal(sep) + Text((Glob("*", _dots(call)),))
 
 
 def _targets(call: Call, paths: list[tuple[Text, bool]], *, children: bool = False) -> list[Target]:
@@ -334,11 +353,22 @@ def _targets(call: Call, paths: list[tuple[Text, bool]], *, children: bool = Fal
         converted = call.path_text(text, literal) if not literal else None
         if converted is not None and converted.has_glob:
             # -Path expands wildcards; a pattern that matches nothing names nothing.
-            search, matches = call.search(converted)
+            converted = _with_dots(converted, _dots(call))
+            search, matches, hidden = call.search(converted)
             call.searches.append(search)
             if matches is not None:
-                out.extend(t for t in (call.target(m, True) for m in matches) if t is not None)
+                for match in matches:
+                    target = call.target(match, True)
+                    if target is not None:
+                        out.append(target)
+                        if match in hidden:
+                            call.possible.append(target)
                 continue
+            # What the pattern may name (converted already: its wildcards say whether they match dots).
+            target = call.target(converted, True)
+            if target is not None:
+                out.append(target)
+            continue
         target = call.target(text, literal)
         if target is not None:
             out.append(target)
@@ -349,21 +379,68 @@ def remove_item(call: Call) -> Result:
     paths = call.paths("Path", "LiteralPath")
     if not paths:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Path.")
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Remove Item"))
     recursive, force = call.bound.switch("Recurse"), call.bound.switch("Force")
     filtered = any(call.bound.has(p) for p in ("Filter", "Include", "Exclude"))
     targets = _targets(call, paths, children=filtered)
+    if call.bound.has("Stream"):
+        # -Stream Zone.Identifier: an alternate data stream goes, the file stays (as Unblock-File).
+        return Result([Effect(Action.CHANGE_METADATA, t) for t in targets], status=_status_of(call, targets))
     effects = [Effect(Action.DELETE, t, recursive=recursive, force=force) for t in targets]
     effects += _unknown_options(call, "Recurse", "Force")
     return Result(effects, status=_status_of(call, targets))
+
+
+def _name_matches(call: Call, name: str, pattern: str | None) -> bool:
+    if pattern is None:
+        return True
+    if call.style is PathStyle.WINDOWS:
+        return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _child_items(call: Call, path: Text, pattern: str | None, *, depth: int = 0) -> list[Text] | None:
+    """What Get-ChildItem PATH [-Filter PATTERN] returns, from the evidence:
+    a folder's entries whose name matches, a file itself, nothing for a
+    missing path; a wildcard path, its matches (a folder among them, its
+    entries). None when the evidence cannot tell."""
+    dots = _dots(call)
+    if path.has_glob:
+        _, matches, _ = call.search(_with_dots(path, dots))
+        if matches is None or depth:
+            return None
+        out: list[Text] = []
+        for match in matches:
+            listed = _child_items(call, match, pattern, depth=depth + 1)
+            if listed is None:
+                return None
+            out.extend(listed)
+        return out
+    target = call.target(path, True)
+    info = call.stat(target) if target is not None else None
+    if info is None:
+        return None
+    if info.kind is FileKind.MISSING:
+        return []
+    if info.kind is not FileKind.DIRECTORY:
+        if path.known is None:
+            return None
+        return [path] if _name_matches(call, re.split(r"[\\/]", path.known)[-1], pattern) else []
+    known = path.known
+    separator = "" if known is not None and known.endswith(("\\", "/")) else call.separator
+    entries = path + Text.literal(separator) + Text.pattern(pattern or "*", dots=dots)
+    _, matches, _ = call.search(entries)
+    return matches
 
 
 def get_child_item(call: Call) -> Result:
     paths = call.paths("Path", "LiteralPath") or [(Text.literal("."), True)]
     recursive = call.bound.switch("Recurse") or call.bound.has("Depth")
     filtered = any(call.bound.has(p) for p in ("Filter", "Include", "Exclude"))
-    effects, found = [], []
+    pattern = call.bound.text("Filter")
+    # Only -Filter is followed in the evidence; -Include, -Exclude and -Recurse keep the pattern.
+    listable = not recursive and not call.bound.has("Include") and not call.bound.has("Exclude") and \
+        (pattern is None or pattern.known is not None)
+    effects, found, maybe_none = [], [], False
     for text, literal in paths:
         target = call.target(text, literal)
         if target is None:
@@ -371,10 +448,25 @@ def get_child_item(call: Call) -> Result:
         converted = call.path_text(text, literal)
         searched = recursive or filtered or (converted is not None and converted.has_glob)
         effects.append(Effect(Action.SEARCH if searched else Action.LIST, target, recursive=bool(recursive)))
-        if converted is not None:
+        if converted is None:
+            continue
+        listed = _child_items(call, converted, pattern.known if pattern is not None else None) if listable else None
+        if listed is not None:
+            found.extend(listed)
+            continue
+        # Not known: what the pattern may stand for, or nothing (an empty folder, nothing matches).
+        maybe_none = True
+        if converted.has_glob and pattern is None:
+            found.append(_with_dots(converted, _dots(call)))
+        elif pattern is not None and pattern.known is not None and not converted.has_glob:
+            found.append(converted + Text.literal(call.separator) + Text.pattern(pattern.known, dots=_dots(call)))
+        else:
             found.append(_children(call, converted))
+    if maybe_none:
+        found.append(EMPTY)
     output = Value(found, _LIMITS) if found else EMPTY_VALUE
-    return Result(effects, output=output, status=Status.UNKNOWN, items=True)
+    # -Name writes the names as strings: piped on, they bind no path (Set-Content -Value x fails for each).
+    return Result(effects, output=output, status=Status.UNKNOWN, items=not call.bound.switch("Name"))
 
 
 def get_content(call: Call) -> Result:
@@ -545,6 +637,8 @@ def join_path(call: Call) -> Result:
     sep = call.separator
     out = []
     for base in bases or [EMPTY]:
+        if not base.segments:
+            continue        # an empty -Path does not bind: an error, no output
         text = base
         for child in children:
             known_end = text.known
@@ -554,6 +648,8 @@ def join_path(call: Call) -> Result:
             else:
                 text = text + Text.literal(sep) + child_text
         out.append(text)
+    if not out:
+        return Result(output=EMPTY_VALUE, status=Status.FAILURE)
     return Result(output=Value(out, _LIMITS))
 
 
@@ -565,12 +661,48 @@ def _strip_leading_separators(text: Text) -> Text:
 
 
 def resolve_path(call: Call) -> Result:
+    """Resolve-Path, Convert-Path: the absolute paths of the items that exist
+    (a missing one is an error and no output, as Get-Item)."""
+    paths = call.paths("Path", "LiteralPath")
+    targets = _targets(call, paths)
     out = []
-    for text, literal in call.paths("Path", "LiteralPath"):
-        target = call.target(text, literal)
+    for text in _found_items(call, paths):
+        target = call.target(text, True) if text.segments else None
         path = getattr(target, "path", None)
-        out.append(path.as_text() if isinstance(path, FsPath) else Text.opaque(TextKind.NONEMPTY, "resolved path"))
-    return Result(output=Value(out, _LIMITS) if out else EMPTY_VALUE, status=Status.UNKNOWN)
+        out.append(EMPTY if not text.segments else path.as_text() if isinstance(path, FsPath) and path.as_text().known
+                   is not None else Text.opaque(TextKind.NONEMPTY, "resolved path"))
+    return Result(output=Value(out, _LIMITS) if out else EMPTY_VALUE,
+                  status=_status_of(call, targets) if targets else Status.UNKNOWN)
+
+
+def _found_items(call: Call, paths: list[tuple[Text, bool]]) -> list[Text]:
+    """The items of these paths, as Get-Item finds them: the path when the
+    evidence has it, nothing when it is missing, either (with EMPTY, $null)
+    when the evidence cannot tell; a wildcard's matches."""
+    found: list[Text] = []
+    maybe_none = False
+    for text, literal in paths:
+        converted = call.path_text(text, literal)
+        if converted is None:
+            continue
+        if not literal and converted.has_glob:
+            _, matches, _ = call.search(_with_dots(converted, _dots(call)))
+            if matches is None:
+                found.append(converted)
+                maybe_none = True
+            else:
+                found.extend(matches)
+            continue
+        target = call.target(converted, True)
+        info = call.stat(target) if target is not None else None
+        if info is None:
+            found.append(converted)
+            maybe_none = True
+        elif info.kind is not FileKind.MISSING:
+            found.append(converted)
+    if maybe_none or not found:
+        found.append(EMPTY)
+    return found
 
 
 def write_output(call: Call) -> Result:
@@ -606,8 +738,6 @@ def stop_process(call: Call) -> Result:
     """``Stop-Process -Id ID[,...] | -Name NAME[,...] | -InputObject`` (from
     the pipeline): ends the processes (TerminateProcess, like KILL). Names
     take wildcards and any case. ``-WhatIf`` stops nothing."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Stop-Process"))
     targets = [ProcessTarget(text, Selection.PID, "KILL") for text in call.bound.list("Id")]
     targets += [ProcessTarget(text, Selection.NAME, "KILL", wildcard=True, ignore_case=True)
                 for text in call.bound.list("Name")]
@@ -623,8 +753,6 @@ def change_power(call: Call) -> Result:
     """``Restart-Computer``, ``Stop-Computer`` [-ComputerName NAME[,...]]:
     reboot or power off this computer or the ones named. ``-WhatIf`` does
     nothing."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal(f"What if: {call.name}"))
     operation = "reboot" if call.name.casefold() == "restart-computer" else "poweroff"
     hosts = [text for text in call.bound.list("ComputerName")
              if text.known is None or text.known.casefold() not in ("localhost", ".", "127.0.0.1")]
@@ -703,8 +831,6 @@ def start_sleep(call: Call) -> Result:
 
 def set_date(call: Call) -> Result:
     """``Set-Date [-Date] DATE | -Adjust SPAN``: set the system clock."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Set-Date"))
     value = call.bound.text("Date") or call.bound.text("Adjust")
     if value is None:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: Date.")
@@ -715,8 +841,6 @@ def set_date(call: Call) -> Result:
 def set_time_zone(call: Call) -> Result:
     """``Set-TimeZone [-Name] NAME | -Id ID | -InputObject ZONE``: set the
     system time zone (timedatectl set-timezone, tzutil /s)."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Set-TimeZone"))
     value = call.bound.text("Name") or call.bound.text("Id") or call.bound.text("InputObject")
     if value is None and call.piped is not None:
         value = Text.literal("the piped time zone")
@@ -731,8 +855,6 @@ def new_psdrive(call: Call) -> Result:
     -Persist``: maps a Windows drive letter to ROOT (a share), as
     ``net use`` (system.mount); without ``-Persist`` the drive is only a
     name in this session."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: New-PSDrive"))
     name, root = call.bound.text("Name"), call.bound.text("Root")
     if name is None or root is None:
         return _missing(call, "Cannot process command because of one or more missing mandatory parameters: "
@@ -749,8 +871,6 @@ def new_psdrive(call: Call) -> Result:
 
 def clear_dns_cache(call: Call) -> Result:
     """``Clear-DnsClientCache``: empty the DNS cache (ipconfig /flushdns)."""
-    if call.bound.certain("WhatIf"):
-        return Result(output=Value.literal("What if: Clear-DnsClientCache"))
     return Result(effects=[Effect(Action.CONFIGURE, SystemTarget("network", Text.literal("DNS cache")))],
                   status=Status.UNKNOWN)
 
@@ -1080,6 +1200,7 @@ def _with_admin() -> tuple[Cmdlet, ...]:
     """The administration cmdlets, and the registry provider for the item cmdlets."""
     from dataclasses import replace as _replace
     from .admin_cmdlets import ADMIN_CMDLETS, registry_aware
+    from .disk_cmdlets import DISK_CMDLETS
     from .utility_cmdlets import UTILITY_CMDLETS
     changes = {"remove-item", "new-item", "copy-item", "move-item", "rename-item", "set-item", "clear-item",
                "set-content", "clear-content", "add-content"}
@@ -1090,7 +1211,7 @@ def _with_admin() -> tuple[Cmdlet, ...]:
         if lowered in changes or lowered in reads:
             cmdlet = _replace(cmdlet, run=registry_aware(cmdlet.run, change=lowered in changes))
         out.append(cmdlet)
-    return (*out, *ADMIN_CMDLETS, *UTILITY_CMDLETS)
+    return (*out, *ADMIN_CMDLETS, *UTILITY_CMDLETS, *DISK_CMDLETS)
 
 
 CMDLETS = _with_admin()

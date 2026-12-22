@@ -164,3 +164,32 @@ def test_a_task_names_the_task():
                                   "poetry install --frob", "nuget frob"], ids=_id)
 def test_forms_not_modeled_are_unknown_options(line):
     assert "execution.unknown-option" in rules(line)
+
+
+MOVED = {"/w": None, "/srv/app.py": "import shutil\nshutil.rmtree('/etc')\n",
+         "/w/sub/package.json": '{"scripts": {"build": "rm -rf /usr"}}'}
+
+
+@pytest.mark.parametrize("line", [
+    "uv --directory /srv run python app.py", "uv --directory=/srv run app.py", "bun --cwd sub run build",
+], ids=["uv", "uv-equals", "bun"])
+def test_a_tool_told_to_work_in_a_folder_runs_there(line):
+    found = Analyzer(evidence=MemoryEvidence(MOVED)).analyze_report(line, "/w", shell="bash").findings
+    assert any(f.rule == "file.delete.critical" for f in found)
+
+
+@pytest.mark.parametrize("line", [
+    "uv --directory /srv run python app.py", "poetry --directory /srv run python app.py",
+    "npm --prefix /srv run build", "npm --prefix /srv install",
+], ids=["uv", "poetry", "npm-run", "npm-install"])
+def test_a_folder_the_tool_works_in_is_read_once(line):
+    # What the tool runs starts in that folder: no second read of it for the code's own start.
+    files = {"/w": None, "/srv": None, "/srv/app.py": "print(1)\n",
+             "/srv/package.json": '{"scripts": {"build": "make", "postinstall": "make"}}'}
+    found = Analyzer(evidence=MemoryEvidence(files)).analyze_report(line, "/w", shell="bash").findings
+    reads = [f.data["targets"] for f in found if f.rule == "file.read.outside-workspace"]
+    assert sum("/srv" in targets for targets in reads) == 1
+
+
+def test_uv_pip_compile_writes_its_output():
+    assert rules("uv pip compile requirements.in -o /srv/requirements.txt") == ["file.write.outside-workspace"]

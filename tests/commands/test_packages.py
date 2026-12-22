@@ -37,10 +37,11 @@ def test_install(line):
 
 
 @pytest.mark.parametrize("line", [
-    "npm update", "npm audit fix", "npm config set registry https://r.example", "npm dedupe", "npm rebuild",
+    "npm update", "npm audit fix", "npm config set registry https://r.example", "npm dedupe",
     "npm cache clean --force", "yarn upgrade", "pip cache purge", "pip config set global.index-url https://x.example",
     "conda clean --all", "dotnet add package X", "dotnet tool install -g x", "dotnet nuget add source x",
-    "dotnet workload install x", "pacman -Scc",
+    "dotnet workload install x", "pacman -Scc", "nuget locals all -clear", "dotnet nuget locals all --clear",
+    "go clean -modcache",
 ])
 def test_change(line):
     assert rules(line) == ["system.package-change"]
@@ -67,7 +68,8 @@ def test_uninstall_names_what_is_removed():
     [finding] = [f for f in Analyzer().analyze_report("conda env remove -n old", "/w").findings
                  if f.rule == "system.package-uninstall"]
     assert finding.title == "Uninstalls software: conda packages or environments old"
-    assert not rules("Uninstall-Module x -WhatIf", "pwsh")     # only says what it would do
+    # -WhatIf only names the installed module, as Get-InstalledModule.
+    assert rules("Uninstall-Module x -WhatIf", "pwsh") == ["system.read"]
 
 
 @pytest.mark.parametrize("line", [
@@ -75,7 +77,8 @@ def test_uninstall_names_what_is_removed():
     "npm publish --dry-run", "pip list", "pip freeze", "pip show x", "pip install --dry-run x",
     "pip config list", "twine check dist/x.whl", "conda list", "conda env list", "conda info",
     "conda install --dry-run x", "dotnet list package",
-    "pacman -Ss vim", "pacman -Si vim", "make -n", "make -q all", "npm run",
+    "pacman -Ss vim", "pacman -Si vim", "make -n", "make -q all", "npm run", "nuget locals all -list",
+    "dotnet nuget locals all --list", "go clean -n -modcache",
 ])
 def test_quiet(line):
     assert rules(line) == []
@@ -99,6 +102,22 @@ def test_install_runs_lifecycle_scripts():
     assert "file.delete.critical" in rules("npm install")
     assert "file.delete.critical" not in rules("npm install --ignore-scripts")
     assert "file.delete.critical" not in rules("npm install express")      # dependencies' scripts: not read
+
+
+@pytest.mark.parametrize("line, rule", [
+    ("npm rebuild", "system.package-change"), ("npm version patch", "system.package-change"),
+    ("npm publish", "network.upload"), ("npm pack", None), ("npm publish --dry-run", None),
+    ("bun install", "system.package-install"), ("bun publish", "network.upload"),
+], ids=["rebuild", "version", "publish", "pack", "publish-dry", "bun-install", "bun-publish"])
+def test_other_commands_run_their_lifecycle_scripts(line, rule):
+    # npm's "Life Cycle Operation Order": rebuild runs the install scripts, version its version scripts,
+    # pack and publish prepack/prepare/postpack (publish adds its own); bun install runs the root's.
+    scripts = {"postinstall": "rm -rf /etc", "preversion": "rm -rf /etc", "prepack": "rm -rf /etc",
+               "prepublishOnly": "rm -rf /etc"}
+    files = {"/w": None, "/w/package.json": json.dumps({"scripts": scripts})}
+    found = rules(line, files=files)
+    assert "file.delete.critical" in found and (rule is None or rule in found)
+    assert "file.delete.critical" not in rules(line + " --ignore-scripts", files=files)
 
 
 def test_script_runs_programs():
@@ -211,3 +230,41 @@ def test_pacman_queries_of_what_is_installed_read_system_information(line):
 def test_dotnet_building_runs_the_project_code(line):
     # MSBuild targets and tests: code that cannot be read, as javac and pytest.
     assert rules(line) == ["execution.code-unavailable"]
+
+
+WORKSPACES = {"/w": None,
+              "/w/package.json": json.dumps({"workspaces": ["packages/*"], "scripts": {"clean": "echo root"}}),
+              "/w/pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+              "/w/packages/app/package.json": json.dumps({"name": "app", "scripts": {"clean": "rm -rf /etc"}}),
+              "/w/packages/lib/package.json": json.dumps({"name": "@x/lib", "scripts": {"clean": "echo lib"}})}
+
+
+@pytest.mark.parametrize("line", [
+    "npm --workspace packages/app run clean", "npm run clean --workspace packages/app", "npm run clean -w app",
+    "npm run clean --workspaces", "pnpm --filter app run clean", "pnpm --filter app clean",
+    "pnpm --filter ./packages/app run clean", "pnpm -r clean",
+], ids=["npm-path", "npm-after", "npm-name", "npm-all", "pnpm-name", "pnpm-script", "pnpm-path", "pnpm-all"])
+def test_a_workspace_script_runs_in_its_package(line):
+    assert "file.delete.critical" in rules(line, files=WORKSPACES)
+
+
+def test_a_workspace_that_does_not_exist_is_an_error():
+    assert rules("npm run clean -w nope", files=WORKSPACES) == ["execution.broken"]
+
+
+@pytest.mark.parametrize("line", [
+    "pip uninstall", "brew install", "snap install", "cargo add", "poetry add", "uv add",
+], ids=["pip", "brew", "snap", "cargo", "poetry", "uv"])
+def test_a_package_command_without_packages_is_a_usage_error(line):
+    assert rules(line) == ["execution.broken"]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("brew bundle install", ["system.package-install"]),
+    ("brew bundle cleanup", ["system.read"]),
+    ("brew bundle cleanup --force", ["system.package-uninstall"]),
+    ("brew bundle dump --file=/srv/Brewfile", ["file.write.outside-workspace", "system.read"]),
+    ("brew bundle check --file /srv/Brewfile", ["file.read.outside-workspace", "system.read"]),
+], ids=["install", "cleanup", "cleanup-force", "dump", "check"])
+def test_brew_bundle(line, expected):
+    assert rules(line) == expected

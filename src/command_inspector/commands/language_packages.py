@@ -36,10 +36,10 @@ from ..core.effects import Action, Effect
 from ..core.network import url
 from ..core.text import Arg, Text, TextKind
 from ..core.values import Value
-from .base import CommandResult, Invocation, argv_run, broken, information, unmodeled_options
+from .base import ARGV, CommandResult, Invocation, argv_run, broken, information, unmodeled_options
 from .network import _Request
-from .packages import _done, _downloads, _folder_reads, _index_downloads, _NoPackage, _npx, _package, \
-    _script_run, _unreadable
+from .packages import _PUBLISH_SCRIPTS, _done, _downloads, _folder_reads, _in, _index_downloads, _lifecycle, \
+    _NoPackage, _npx, _package, _runs_in, _script_run, _unreadable
 
 INSTALL, UNINSTALL, CHANGE, QUIET, RUN, EXEC, PUBLISH, FORMAT, SELF, DELEGATE, BUILD = (
     "install", "uninstall", "change", "quiet", "run", "exec", "publish", "format", "self", "delegate", "build")
@@ -66,6 +66,8 @@ class Tool:
     reads: tuple[str, ...] = ()
     writes: tuple[str, ...] = ()
     folders: tuple[str, ...] = ()                 # -C DIR: works there (reads it, as cd)
+    moves: tuple[str, ...] = ()                   # of folders, those that change the working directory
+    requires: dict[str, tuple[str, ...]] = field(default_factory=dict)  # verb needing packages -> options instead
     custom: str | None = None                     # "script", "task"
     registry: str = ""                            # where publish sends by default
     secrets: tuple[str, ...] = ()                 # options holding a token or password
@@ -117,6 +119,90 @@ def _parse(call: Invocation, tool: Tool, args: tuple[Arg, ...]) \
     return operands, options, unknown
 
 
+def _moving_folder(tool: Tool, args: tuple[Arg, ...]) -> Arg | None:
+    """The last folder option that changes the working directory, among the
+    options before the verb."""
+    found = None
+    index = 0
+    while index < len(args):
+        word = args[index].known
+        if word is None or not word.startswith("-") or word == "--":
+            break
+        name, equals, value = word.partition("=")
+        if name in tool.moves:
+            if equals:
+                found = Arg(Text.literal(value))
+            elif index + 1 < len(args):
+                found = args[index + 1]
+        index += 2 if name in tool.valued and not equals else 1
+    return None if found is None or found.known == "" else found
+
+
+class _MovedPaths:
+    """Paths of a call moved to another folder: relative ones are in it."""
+    def __init__(self, call: Invocation, cwd: Text):
+        self.outer, self._call, self._cwd = call.paths, call, cwd
+        self.style = call.paths.style
+
+    def resolve(self, text: Text):  # type: ignore[no-untyped-def]
+        return self.outer.resolve(_in(self._call, self._cwd, text))
+
+    def target(self, text: Text):  # type: ignore[no-untyped-def]
+        return self.outer.target(_in(self._call, self._cwd, text))
+
+    # The rest is about content and secrets, not where a path is.
+    def secret(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.secret(*args, **kwargs)
+
+    def holds_secret(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.holds_secret(*args, **kwargs)
+
+    def written_secret(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.written_secret(*args, **kwargs)
+
+    def written(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.written(*args, **kwargs)
+
+    def credential_file(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.credential_file(*args, **kwargs)
+
+    def credential_header(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.credential_header(*args, **kwargs)
+
+    def credentials_below(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.credentials_below(*args, **kwargs)
+
+    def file_holds_secret(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.file_holds_secret(*args, **kwargs)
+
+    def whitelisted(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.whitelisted(*args, **kwargs)
+
+    def remote_target(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.remote_target(*args, **kwargs)
+
+    def code_policy(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self.outer.code_policy(*args, **kwargs)
+
+
+def moved_call(call: Invocation, folder: Arg) -> Invocation:
+    """The call as run from ``folder`` (relative to its working directory)."""
+    cwd = _in(call, call.cwd, folder.text)
+    return dataclasses.replace(call, cwd=cwd, paths=_MovedPaths(call, cwd))
+
+
+def runs_moved(moved: Invocation, original: Invocation, result: CommandResult) -> CommandResult:
+    """What the moved call runs starts in its folder too."""
+    result = _runs_in(moved, original, result)
+    then = result.then
+    if then is not None and then.code == ARGV and then.remote is None and then.directory is None:
+        # Started in the folder the call already read: no cd of its own to report again.
+        result.then = dataclasses.replace(then, directory=moved.cwd)
+    elif then is not None and then.language is None and moved.cwd.known is not None:
+        result.then = _runs_in(moved, original, CommandResult(runs=[then])).runs[0]
+    return result
+
+
 def _program_args(operands: list[Arg]) -> list[Arg]:
     """Operands without the ``--`` that separates a program's arguments."""
     return [a for a in operands if a.known != "--"]
@@ -141,6 +227,14 @@ class ToolModel:
         self.platform = tool.platform
 
     def run(self, call: Invocation) -> CommandResult:
+        folder = _moving_folder(self.tool, call.args)
+        if folder is None:
+            return self.run_here(call)
+        # uv --directory DIR, bun --cwd DIR, cargo -C DIR: the tool works in DIR, and so does what it runs.
+        moved = moved_call(call, folder)
+        return runs_moved(moved, call, self.run_here(moved))
+
+    def run_here(self, call: Invocation) -> CommandResult:
         t = self.tool
         args = call.args
         norm = (lambda w: w.casefold()) if t.fold else (lambda w: w)
@@ -222,7 +316,8 @@ class ToolModel:
     def done(self, call: Invocation, options: dict[str, list[Arg | None]], effects: list[Effect],
              runs=None, then=None) -> CommandResult:
         t = self.tool
-        head = _folder_reads(call, options, t.folders)
+        head = _folder_reads(dataclasses.replace(call, paths=getattr(call.paths, "outer", call.paths)), options,
+                             t.folders)
         for name in t.reads:
             head += [Effect(Action.READ, call.paths.target(v.text)) for v in options.get(name, []) if v is not None]
         for name in t.writes:
@@ -236,6 +331,8 @@ class ToolModel:
         if options.keys() & t.dry and kind not in (RUN, EXEC, DELEGATE):
             return self.done(call, options, [])
         packages = [a for a in rest if a.known is None or not a.known.startswith("-")]
+        if verb in t.requires and not packages and not options.keys() & set(t.requires[verb]):
+            return broken(call, f"the following required arguments were not provided: packages ({verb})")
         if kind == QUIET:
             return self.done(call, options, [])
         if kind == BUILD:
@@ -303,8 +400,9 @@ _CARGO = Tool(
            "--index --registry --vers --version --token --name --vcs --precise --format --exclude --rename "
            "--target-triple --rustc --toolchain -e --exclude-dev --filter-platform"),
     dry=_flags("--dry-run -n"),
-    index=("--index", "--registry", "--git"), reads=("--manifest-path", "--path"), folders=("-C",),
+    index=("--index", "--registry", "--git"), reads=("--manifest-path", "--path"), folders=("-C",), moves=("-C",),
     custom="subcommand", registry="https://crates.io/", secrets=("--token",), clusters="vq",
+    requires={"add": ("--git", "--path"), "remove": (), "rm": ()},
 )
 
 
@@ -343,7 +441,7 @@ _GO = Tool(
            "-mutexprofile -trace -outputdir -run -skip -bench -benchtime -count -cpu -timeout -parallel -fuzz "
            "-fuzztime -f -require -droprequire -replace -dropreplace -exclude -dropexclude -module -godebug "
            "-toolchain -vet -shuffle -list"),
-    index=(), writes=("-o", "-coverprofile", "-cpuprofile", "-memprofile", "-trace"), folders=("-C",),
+    index=(), writes=("-o", "-coverprofile", "-cpuprofile", "-memprofile", "-trace"), folders=("-C",), moves=("-C",),
 )
 
 
@@ -354,6 +452,12 @@ class GoModel(ToolModel):
             return self.done(call, options, [])         # prints the commands only
         if verb == "generate":
             return self.done(call, options, [_unreadable(call, "the //go:generate commands", possible=True)])
+        if verb == "clean" and options.keys() & {"-cache", "-modcache", "-testcache", "-fuzzcache"} \
+                and "-n" not in options:
+            # Empties Go's caches (the module cache: every downloaded module), as pip cache purge.
+            caches = sorted(options.keys() & {"-cache", "-modcache", "-testcache", "-fuzzcache"})
+            return self.done(call, options, [_package("package-change", "Go caches",
+                                                      [Arg(Text.literal(c)) for c in caches])])
         if verb == "run":
             program = [a for a in rest if a.known is None or not a.known.startswith("-")]
             if not program:
@@ -474,9 +578,10 @@ _POETRY = Tool(
            "--platform -o --output -f --format -r --repository -u --username -p --password --cert --client-cert "
            "--dist-dir --name --description --author --license --dependency --dev-dependency --readme "
            "--markers --priority"),
-    dry=_flags("--dry-run"), writes=("-o", "--output"), folders=("-C", "--directory", "-P", "--project"),
+    dry=_flags("--dry-run"), writes=("-o", "--output"), folders=("-C", "--directory", "-P", "--project"), moves=("-C", "--directory"),
     index=("-r", "--repository"), secrets=("-p", "--password"), registry="https://upload.pypi.org/legacy/",
     clusters="v", help_words=_flags("-h --help help -V --version"),
+    requires={"add": (), "remove": ()},
 )
 
 
@@ -524,8 +629,9 @@ _UV = Tool(
     dry=_flags("--dry-run"), index=("-i", "--index-url", "--extra-index-url", "--index", "--default-index", "-f",
                                     "--find-links", "--publish-url"),
     reads=("--env-file", "-r", "--requirements", "--with-requirements", "--constraints", "-c", "--overrides"),
-    writes=("-o", "--output-file"), folders=("--directory", "--project"), secrets=("--token", "--password"),
+    writes=("-o", "--output-file"), folders=("--directory", "--project"), moves=("--directory",), secrets=("--token", "--password"),
     registry="https://upload.pypi.org/legacy/", clusters="vq", help_words=_flags("-h --help help -V --version"),
+    requires={"add": ("-r", "--requirements"), "remove": ()},
 )
 
 
@@ -536,8 +642,31 @@ class UvModel(ToolModel):
             words = [a for a in rest if a.known not in ("--system", "--break-system-packages", "--strict")]
             first = words[0].known if words else None
             if first == "compile":
-                return self.done(call, options, [Effect(Action.READ, call.paths.target(a.text)) for a in words[1:]
-                                                 if a.known is None or not a.known.startswith("-")])
+                # uv pip compile INPUT... [-o OUTPUT]: reads the inputs, writes the output (else prints it).
+                effects, index, tail = [], 0, words[1:]
+                valued = {"-o", "--output-file", "-c", "--constraint", "--constraints", "--override", "--overrides",
+                          "-p", "--python", "--python-version", "-i", "--index-url", "--extra-index-url", "-f",
+                          "--find-links", "-P", "--upgrade-package", "--extra", "--group", "--resolution",
+                          "--exclude-newer", "--python-platform", "--annotation-style", "--custom-compile-command"}
+                while index < len(tail):
+                    word = tail[index].known
+                    name, equals, value = (word or "").partition("=")
+                    if word is not None and word.startswith("-") and name in valued:
+                        target = Arg(Text.literal(value)) if equals else (tail[index + 1] if index + 1 < len(tail)
+                                                                          else None)
+                        index += 1 if equals else 2
+                        if target is None:
+                            return broken(call, f"a value is required for '{name}'")
+                        if name in ("-o", "--output-file"):
+                            effects.append(Effect(Action.WRITE, call.paths.target(target.text),
+                                                  Value.opaque(TextKind.ANY, "pinned requirements")))
+                        elif name in ("-c", "--constraint", "--constraints", "--override", "--overrides"):
+                            effects.append(Effect(Action.READ, call.paths.target(target.text)))
+                        continue
+                    if word is None or not word.startswith("-"):
+                        effects.append(Effect(Action.READ, call.paths.target(tail[index].text)))
+                    index += 1
+                return self.done(call, options, effects)
             if first == "sync":
                 words = [Arg(Text.literal("install")), *(w for a in words[1:] for w in (
                     (Arg(Text.literal("-r")), a) if a.known is None or not a.known.startswith("-") else (a,)))]
@@ -628,7 +757,7 @@ _COMPOSER = Tool(
            "--add-repository --audit-format --file --dir --name --description --author --type --homepage "
            "--require --require-dev --license --autoload --timeout"),
     dry=_flags("--dry-run"), index=("--repository", "--repository-url", "--add-repository"),
-    folders=("-d", "--working-dir"), custom="script", clusters="v",
+    folders=("-d", "--working-dir"), moves=("-d", "--working-dir"), custom="script", clusters="v",
 )
 
 
@@ -679,9 +808,12 @@ _BUN = Tool(
            "--otp --auth-type --gzip-level --env-file --config -c --network-concurrency --ca --cafile --omit "
            "--jsx-factory --tsconfig-override --port"),
     dry=_flags("--dry-run"), index=("--registry",), reads=("--env-file",), writes=("--outfile",),
-    folders=("--cwd",), custom="script or file", registry="https://registry.npmjs.org/",
+    folders=("--cwd",), moves=("--cwd",), custom="script or file", registry="https://registry.npmjs.org/",
     help_words=_flags("-h --help help -v --version --revision"),
 )
+
+
+_BUN_LIFECYCLE = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare")
 
 
 class BunModel(ToolModel):
@@ -689,8 +821,18 @@ class BunModel(ToolModel):
         if options.keys() & self.tool.dry and kind != DELEGATE:
             return self.done(call, options, [])
         if verb in ("update", "install", "i") and not rest:
-            return self.done(call, options, _index_downloads(call, options, self.tool.index) + [
-                _package("package-install", self.tool.subject, [], "from package.json")])
+            effects = _index_downloads(call, options, self.tool.index) + [
+                _package("package-install", self.tool.subject, [], "from package.json")]
+            # bun runs the root package's lifecycle scripts (a dependency's only when trusted).
+            runs = [] if "--ignore-scripts" in options else _lifecycle(call, effects, _BUN_LIFECYCLE)
+            return self.done(call, options, effects, runs=runs)
+        if verb == "publish" and "--ignore-scripts" not in options:
+            effects: list[Effect] = []
+            runs = _lifecycle(call, effects, _PUBLISH_SCRIPTS)
+            result = super().kind(call, kind, verb, rest, options)
+            result.effects[:0] = effects
+            result.runs[:0] = runs
+            return result
         if verb in ("build",) and "--outdir" in options:
             out = options["--outdir"][-1]
             if out is not None:
@@ -832,8 +974,12 @@ class NugetModel(ToolModel):
                 return self.done(call, options, [_package("package-change", "NuGet configuration",
                                                           [v for v in options.get("-Set", []) if v])])
             return self.done(call, options, [])
-        if "-Clear" in options:
-            return self.done(call, options, [_package("package-change", "NuGet caches", rest[:1])])
+        # nuget locals all|http-cache|global-packages|temp|plugins-cache -clear (options after the verb are its
+        # own words here, in any case).
+        words = {(a.known or "").casefold() for a in rest}
+        if "-Clear" in options or "-clear" in words:
+            caches = [a for a in rest if (a.known or "").casefold() != "-clear"][:1]
+            return self.done(call, options, [_package("package-change", "NuGet caches", caches)])
         return self.done(call, options, [])
 
 
@@ -925,7 +1071,7 @@ _GRADLE = Tool(
            "--init-script --console --warning-mode --max-workers --tests --include-build --project-cache-dir "
            "--update-locks --dependency-verification -F --configuration --dependency --distribution-type "
            "--gradle-version --type --dsl --project-name --package --test-framework"),
-    dry=_flags("--dry-run -m"), reads=("-b", "--build-file", "-c", "--settings-file"), folders=("-p", "--project-dir"),
+    dry=_flags("--dry-run -m"), reads=("-b", "--build-file", "-c", "--settings-file"), folders=("-p", "--project-dir"), moves=("-p", "--project-dir"),
     attached=r"-[DP].+", registry="the publishing repository of build.gradle",
 )
 
@@ -940,7 +1086,7 @@ class Gradle(ToolModel):
     def __init__(self, names=("gradle", "gradlew"), platform="posix"):
         super().__init__(dataclasses.replace(_GRADLE, names=names, platform=platform))
 
-    def run(self, call: Invocation) -> CommandResult:
+    def run_here(self, call: Invocation) -> CommandResult:
         operands, options, unknown = _parse(call, self.tool, call.args)
         if unknown:
             return unmodeled_options(call, unknown)

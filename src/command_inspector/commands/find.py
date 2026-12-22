@@ -82,6 +82,7 @@ class Find:
         deletes = False
         combined = False                       # -o, !, ","...: tests are not one conjunction
         mindepth = 0
+        others = False                         # a test other than -name / -type
         start_tests: list[tuple[str, str | None]] = []
         runs: list[tuple[str, list[Arg]]] = []
         while words:
@@ -99,6 +100,9 @@ class Find:
                     combined = True
                 if word in ("-name", "-iname", "-type"):
                     start_tests.append((word, values[0].known))
+                elif word in _TESTS and word != "-maxdepth" or word in _FILE_TESTS or _newer(word) \
+                        or word == "-prune":
+                    others = True
                 if word == "-mindepth":
                     mindepth = parse_int(values[0].known) if (values[0].known or "").isdigit() else 0
                 if word in _TESTS and word not in ("-maxdepth",) or word == "-mindepth" or word in _FILE_TESTS \
@@ -141,6 +145,13 @@ class Find:
                 if not selective and mindepth == 0:
                     # Nothing narrows the selection: the starting point and everything under it.
                     result.effects.append(Effect(Action.DELETE, call.paths.target(start.text), recursive=True))
+                elif (found := _named_in_tree(call, start, start_tests, combined or mindepth > 0)) is not None:
+                    # find DIR -name PATTERN -delete: the paths the evidence lists below DIR with that name;
+                    # possible when other tests (-mtime...) choose among them. A folder goes only once empty.
+                    for path, kind in found:
+                        certain = kind is not FileKind.DIRECTORY and not others
+                        result.effects.append(Effect(Action.DELETE, call.paths.target(path),
+                                                     reach=Reach.CERTAIN if certain else Reach.POSSIBLE))
                 else:
                     result.effects.append(Effect(Action.DELETE, call.paths.target(selected), reach=Reach.POSSIBLE))
                     if itself is not False:
@@ -163,6 +174,39 @@ class Find:
                     result.runs.append(type(run)(run.code, run.stdin, certain, run.language, run.positional,
                                                  run.env))
         return result
+
+
+def _named_in_tree(call: Invocation, start: Arg, tests: list[tuple[str, str | None]], other: bool
+                   ) -> list[tuple[Text, FileKind | None]] | None:
+    """The paths below ``start`` that one ``-name`` or ``-iname`` (and
+    ``-type f``/``d``) selects, as the evidence lists them; None when it
+    cannot tell or the expression is not one conjunction."""
+    from ..shell.patterns import expand_tree
+    names = [value for test, value in tests if test in ("-name", "-iname")]
+    types = [value for test, value in tests if test == "-type"]
+    if other or len(names) != 1 or names[0] is None or len(names) + len(types) != len(tests) or \
+            any(t not in ("f", "d") for t in types) or start.known is None:
+        return None
+    cwd = call.paths.resolve(Text.literal("."))
+    nocase = ("-iname", names[0]) in tests
+    pattern = names[0]
+    if nocase:
+        # Each letter either case: -iname HOSTS finds hosts (a glob, so case-blind matching applies to it).
+        pattern = "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in pattern) \
+            if "[" not in pattern else pattern
+    found = expand_tree(start.text, Text.pattern(pattern, dots=True), cwd if isinstance(cwd, FsPath) else None,
+                        call.fs, call.paths.style, call.limits, dots=True, nocase=nocase)
+    if found is None:
+        return None
+    out = []
+    for path, _ in found:
+        resolved = call.paths.resolve(path)
+        info = call.fs.stat(resolved) if isinstance(resolved, FsPath) else None
+        kind = info.kind if isinstance(info, Stat) else None
+        wanted = {"f": FileKind.FILE, "d": FileKind.DIRECTORY}
+        if all(kind is None or kind is wanted[t] for t in types):
+            out.append((path, kind))
+    return out
 
 
 def _excluded(call: Invocation, start: Arg, tests: list[tuple[str, str | None]]) -> bool:

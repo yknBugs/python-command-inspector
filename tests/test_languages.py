@@ -44,6 +44,14 @@ def test_no_interpreter_runs():
     assert [e.action for e in effects] == [Action.DELETE]
 
 
+@pytest.mark.parametrize("source, language", [
+    ("import os\nprint(os.environ['DB_PASSWORD'])\n", "python"),
+    pytest.param("console.log(process.env.DB_PASSWORD)", "javascript", marks=needs_js),
+], ids=["python", "javascript"])
+def test_what_code_prints_is_its_output(source, language):
+    assert rules(source, language) == {"credentials.environment-value-output"}
+
+
 def test_a_secret_in_code_is_not_a_command_line_exposure():
     # python -c 'token = "..."' puts the secret on a command line; code analyzed alone does not.
     assert rules('token = "ghp_' + "a" * 36 + '"\n', "python") == set()
@@ -176,3 +184,58 @@ def test_a_trace_is_json_ready():
     trace = analyzer().trace("psql -c 'DROP TABLE x'", "/w")
     data = json.loads(json.dumps(trace.to_dict()))
     assert data["effects"]
+
+
+def root_deletes(source, language):
+    """Whether a critical delete (/, /* with the folders the evidence lists) is reported, and whether it
+    is only possible."""
+    found = analyzer().analyze_report(source, "/w", language=language).findings
+    return {f.data["possible"] for f in found if f.rule == "file.delete.critical"}
+
+
+@pytest.mark.parametrize("value", [
+    'os.environ["FOO"]', 'os.getenv("FOO", "")', 'os.getenv("FOO") or ""', 'input()', 'sys.argv[1]',
+    'subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()',
+    'open("input.txt").read().strip()', 'os.path.dirname(os.environ["FOO"])', 'os.environ["FOO"].split(";")[0]',
+    'os.environ["FOO"][1:]', 're.sub("a", "", os.environ["FOO"])',
+], ids=["environ", "getenv-default", "getenv-or", "input", "argv", "output", "file", "dirname", "split", "slice",
+        "re-sub"])
+def test_python_text_not_known_may_be_empty(value):
+    # X + "/" is "/" when X is empty: a possible root delete.
+    source = f'import os, sys, re, shutil, subprocess\nX = {value}\nshutil.rmtree(X + "/")\n'
+    assert root_deletes(source, "python") == {True}
+
+
+def test_python_a_whole_unknown_path_stays_unresolved():
+    found = rules('import os, shutil\nshutil.rmtree(os.environ["FOO"])\n', "python")
+    assert "file.delete.unresolved" in found and "file.delete.critical" not in found
+
+
+@pytest.mark.parametrize("source", [
+    'import os\nX = os.environ["FOO"]\nos.system(f"rm -rf {X}/*")\n',
+    'import os\nX = os.environ["FOO"]\nos.system(f"rm -rf \'{X}\'/")\n',
+    'import subprocess\nX = subprocess.check_output(["pwd"], text=True).strip()\nsubprocess.run(["rm", "-rf", X + "/"])\n',
+], ids=["system", "single-quoted", "argument-list"])
+def test_python_a_shell_command_with_unknown_pieces_is_analyzed(source):
+    assert root_deletes(source, "python") == {True}
+
+
+@pytest.mark.parametrize("source", [
+    'import sys, shutil\nX = "/" if len(sys.argv) > 2 else "build"\nshutil.rmtree(X)\n',
+    'import sys, os\nX = "/" if len(sys.argv) > 2 else "build"\nos.system(f"rm -rf {X}")\n',
+    'import sys, subprocess\nX = "/" if len(sys.argv) > 2 else "build"\nsubprocess.run(["rm", "-rf", X])\n',
+], ids=["path", "f-string", "argument-list"])
+def test_python_a_few_alternatives_are_each_judged(source):
+    assert root_deletes(source, "python") == {True}
+
+
+@needs_js
+@pytest.mark.parametrize("source", [
+    'const X = process.env.FOO || "";\nrequire("fs").rmSync(X + "/", {recursive: true});\n',
+    'const X = require("child_process").execSync("git x").toString().trim();\nrequire("fs").rmSync(X + "/", {recursive: true});\n',
+    'const X = process.env.FOO;\nrequire("child_process").execSync(`rm -rf ${X}/*`);\n',
+    'const X = process.argv[2] ? "/" : "build";\nrequire("child_process").execSync(`rm -rf ${X}`);\n',
+    'const X = process.argv[2] ? "/" : "build";\nrequire("fs").rmSync(X, {recursive: true});\n',
+], ids=["or-empty", "output", "template", "ternary-template", "ternary"])
+def test_javascript_text_not_known_may_be_empty(source):
+    assert root_deletes(source, "javascript") == {True}

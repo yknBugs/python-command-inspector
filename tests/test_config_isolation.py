@@ -21,7 +21,7 @@ def test_two_analyzers_with_different_policies_from_mappings():
                       evidence=MemoryEvidence({}))
     plain = Analyzer(evidence=MemoryEvidence({}))
     for _ in range(2):              # interleaved, in both orders
-        assert deletes(strict) == []            # read-only there: Bash exits before rm
+        assert deletes(strict) == ["delete /work/x (recursive)"]     # read-only there: the old value stays
         assert deletes(plain) == ["delete /x (recursive)"]
     assert not DEFAULT_POLICY.variables["bash"].is_readonly("PROJECT_ROOT")
 
@@ -32,7 +32,7 @@ def test_two_analyzers_from_toml_files(tmp_path):
     (tmp_path / "inline.toml").write_text('[policy.devices.posix]\nextend_null = ["/dev/zero"]\n')
     strict, inline = load_config(tmp_path / "strict.toml"), load_config(tmp_path / "inline.toml")
     assert strict.limits.possible_values == 4 and inline.limits.possible_values != 4
-    assert deletes(Analyzer(strict, evidence=MemoryEvidence({}))) == []
+    assert deletes(Analyzer(strict, evidence=MemoryEvidence({}))) == ["delete /work/x (recursive)"]
     assert deletes(Analyzer(inline, evidence=MemoryEvidence({}))) == ["delete /x (recursive)"]
     assert "/dev/zero" in inline.policy.devices[next(iter(inline.policy.devices))].null
     assert "/dev/zero" not in DEFAULT_POLICY.devices[next(iter(DEFAULT_POLICY.devices))].null

@@ -11,7 +11,7 @@ from ..core.effects import Action, Effect
 from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath
 from ..core.state import Status
-from ..core.targets import FileTarget
+from ..core.targets import FileTarget, UsageTarget
 from ..core.text import Text, TextKind
 from ..core.values import Value
 from .base import Arg, CommandResult, Invocation, broken, decide, information, unresolved_options, unmodeled_options
@@ -61,6 +61,19 @@ def _flag_status(flag: bool | None) -> Status:
     return Status.SUCCESS if flag else Status.UNKNOWN if flag is None else Status.FAILURE
 
 
+def _dot_operand(text: Text) -> bool:
+    """Whether an rm operand's last component is ``.`` or ``..``: ``.``,
+    ``./``, ``a/..``, ``"$X"/.`` (with X empty too: ``/.``)."""
+    segments = text.segments
+    if not segments or not isinstance(segments[-1], str):
+        return False
+    tail = segments[-1].rstrip("/")
+    if not tail:
+        return False                   # "$X/" or "/": the last component is before it
+    last = tail.rsplit("/", 1)[-1]
+    return last in (".", "..") and ("/" in tail or len(segments) == 1)
+
+
 class Rm:
     names = frozenset({"rm"})
 
@@ -83,6 +96,12 @@ class Rm:
             result.effects.append(unresolved_options(call, parsed.ambiguous, *undecided))
         statuses: list[Status] = []
         for operand in parsed.operands:
+            if not operand.spread and _dot_operand(operand.text):
+                # Every rm refuses . and .. (POSIX), GNU rm on Windows (Git Bash) too: nothing is removed.
+                result.effects.append(Effect(Action.REJECT, UsageTarget(
+                    "rm", f"refusing to remove '.' or '..' directory: skipping {operand.describe()}")))
+                statuses.append(Status.FAILURE)
+                continue
             target = call.paths.target(operand.text)
             result.effects.append(Effect(Action.DELETE, target, recursive=recursive, force=force))
             info = _stat(call, target)

@@ -102,11 +102,22 @@ class Opaque:
 
 @dataclass(frozen=True, slots=True)
 class Glob:
-    """Unquoted pattern characters: ``*``, ``?`` or a bracket expression."""
+    """Unquoted pattern characters: ``*``, ``?`` or a bracket expression.
+    ``dots``: whether a wildcard matches a name starting with a dot. Bash:
+    never (False, without ``dotglob``). PowerShell and cmd match one, but
+    skip hidden items: True when they are not skipped (``-Force``), None
+    when they are and whether a name is hidden is not known (a Windows
+    attribute; Git for Windows hides ``.git``)."""
     pattern: str
+    dots: bool | None = False
 
 
 Segment = str | Opaque | Glob
+
+
+def bare_star(segments: tuple[Segment, ...]) -> bool:
+    """A path part that is only ``*`` (every entry of a folder), in any shell."""
+    return len(segments) == 1 and isinstance(segments[0], Glob) and segments[0].pattern == "*"
 
 _SPACE = re.compile(r"\s")
 _GLOB_PIECE = re.compile(r"\*|\?|\[(?:!|\^)?\]?[^\]]*\]")
@@ -161,13 +172,13 @@ class Text:
         return Text((Opaque(kind, origin, source, variable=variable, tags=tags),))
 
     @staticmethod
-    def pattern(text: str) -> Text:
+    def pattern(text: str, *, dots: bool | None = False) -> Text:
         """Split unquoted text into literal and :class:`Glob` segments."""
         segments: list[Segment] = []
         position = 0
         for match in _GLOB_PIECE.finditer(text):
             segments.append(text[position:match.start()])
-            segments.append(Glob(match.group()))
+            segments.append(Glob(match.group(), dots))
             position = match.end()
         segments.append(text[position:])
         return Text(segments)

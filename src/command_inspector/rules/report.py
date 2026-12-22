@@ -7,7 +7,7 @@ from typing import Any
 from .catalog import CATALOG_VERSION, Level
 
 SCHEMA_VERSION = "2.0"
-ANALYZER_VERSION = "2.7.0"
+ANALYZER_VERSION = "2.8.0"
 
 
 @dataclass(frozen=True, slots=True)

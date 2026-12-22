@@ -75,15 +75,15 @@ Three properties keep the report useful rather than noisy:
 | Area | Examples |
 | --- | --- |
 | File reach | reads, listings and searches outside the workspace; unresolved targets |
-| Destructive file operations | `rm -rf /`, `Remove-Item -Recurse -Force C:\`, `shutil.rmtree`, `rd /s /q` |
+| Destructive file operations | `rm -rf /`, `Remove-Item -Recurse -Force C:\`, `shutil.rmtree`, `rd /s /q`, `Clear-Disk`, `Format-Volume`, `diskpart /s` |
 | Writes and redirections | `Set-Content`, `> file`, `sed -i`, `chmod`, `chown`, `setfacl`, `attrib` |
 | Execution and privilege | `sudo`, `su`, `Start-Process -Verb RunAs`, interpreter and script invocation |
-| Remote execution | `ssh HOST CMD`, `docker exec C CMD`, `adb shell CMD`, `rish`; downloaded code run by `curl … \| bash` |
+| Remote execution | `ssh HOST CMD`, `docker exec C CMD`, `adb shell CMD`, `wsl -d NAME CMD`, `rish`; downloaded code run by `curl … \| bash` |
 | Android | `pm` install/uninstall/clear, `settings put/delete`, `appops set`, permissions and security settings |
 | Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones, uploads |
 | Credentials | `--password`, `Authorization:` headers, URL userinfo, secret-shaped literals |
 | Git and GitHub | force-push, history rewrites, sensitive config keys, `gh` remote and auth operations |
-| Packages, services, disks, power | installs and uninstalls across language and system package managers, `systemctl`/`systemd`, mounts, registry, raw devices, shutdown/reboot |
+| Packages, services, disks, power | installs and uninstalls across language and system package managers, `systemctl`/`systemd`, mounts, registry, raw devices, Windows storage cmdlets, shutdown/reboot, and PowerShell `-WhatIf` previews |
 | Cloud and infrastructure | AWS/GCP/Azure CLI reads, changes and credential operations; Terraform and Pulumi plans, applies and destroys |
 | SQL | DDL and DML blast radius without connecting to a database |
 | Content | prompt-injection text read from files, obfuscated payloads, written scripts |
@@ -139,18 +139,31 @@ finding, not an assumption that it is harmless.
 
 ### Remote machines and Android
 
-`ssh HOST CMD`, `adb shell CMD` and `docker exec CONTAINER CMD` run code somewhere else. That
-code is analysed as a fresh process on that machine, with no workspace and no filesystem
-evidence: paths are therefore outside the workspace, and a missing file cannot be claimed. Its
-findings carry `remote_run: true`, `remote_kind` (`ssh`, `container`, `android`) and
-`remote_target` (the host, container, image or device serial), so a report never suggests the
-effect happened locally.
+`ssh HOST CMD`, `adb shell CMD`, `docker exec CONTAINER CMD` and `wsl -d NAME CMD` run code
+somewhere else. That code is analysed as a fresh process on that machine, with no workspace and
+no filesystem evidence: paths are therefore outside the workspace, and a missing file cannot be
+claimed. Its findings carry `remote_run: true`, `remote_kind` (`ssh`, `container`, `android`,
+`wsl`) and `remote_target` (the host, container, image, device serial or WSL distribution), so a
+report never suggests the effect happened locally.
 
 Android's `pm`, `settings` and `appops` services are modelled directly. Installing, uninstalling,
 clearing or disabling an app, granting or revoking a permission, and changing a setting are
 `android.*` findings; whether a changed setting is an ordinary setting, a security protection or a
 permission comes from the policy's Android lists. `adb shell` runs them on the device and adds the
 remote markers above.
+
+DiskPart scripts whose content is known (from `/s FILE` or piped input) are read as programs:
+`select disk`/`select volume` decides the target of `clean`, `format`, `assign` and the other
+partition operations, while an unknown DiskPart statement is `execution.code-unavailable`.
+PowerShell storage cmdlets such as `Clear-Disk`, `Format-Volume` and `Optimize-Volume` are judged
+by the same device rules as their Linux counterparts. npm/pnpm workspace scripts are read from the
+selected package's `package.json` and analysed in that package's folder.
+
+PowerShell's `-WhatIf` is a preview, not the change itself. The report keeps what the preview
+names: removing or changing a file lists it, stopping a process or service, changing a registry
+value or clearing a disk reports `system.read` for that area, and installing a module asks the
+PowerShell Gallery. A cmdlet that only repeats the command (for example `Set-Date -WhatIf`) reports
+nothing.
 
 ### Bounded working directories
 
@@ -228,7 +241,7 @@ A clean analysis still returns a complete report, with `num_findings` 0 and an e
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.7.0', 'rule_catalog_version': '2.39.0',
+{'schema_version': '2.0', 'analyzer_version': '2.8.0', 'rule_catalog_version': '2.40.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -286,8 +299,8 @@ report = analyzer.analyze_report("ssh prod rm -rf /srv", "/work", shell="bash")
 print([(f.rule, f.data.get("remote_target")) for f in report.findings])
 ```
 
-Code after `ssh`, `adb shell` and `docker exec` is judged as what runs on that machine, not here;
-the report marks it with `remote_run` and the machine it applies to.
+Code after `ssh`, `adb shell`, `docker exec` and `wsl` is judged as what runs on that machine,
+not here; the report marks it with `remote_run` and the machine it applies to.
 
 ### Turn filesystem inspection down
 
@@ -305,8 +318,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.7.0",
-  "rule_catalog_version": "2.39.0",
+  "analyzer_version": "2.8.0",
+  "rule_catalog_version": "2.40.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [
@@ -454,10 +467,11 @@ and keys are rejected, so a typo cannot silently do nothing.
 
 All budgets live in one `Limits` record: source bytes and syntax-tree nodes, nesting, control
 flow steps, loop iterations, possible values per variable, effects per analysis, file bytes and
-total bytes read, directory entries, glob matches and distinct evidence paths. `findings_per_rule`
-caps how many findings one rule reports; the rest are counted in `Report.omitted` and appear as
-`omitted_findings` in the JSON. Limits can be changed in the `[limits]` table; invalid values
-raise an error. A budget that is hit becomes a coverage finding, never a silent truncation.
+total bytes read, directory entries, glob matches, distinct evidence paths and the folder depth a
+recursive tree search walks. `findings_per_rule` caps how many findings one rule reports; the rest
+are counted in `Report.omitted` and appear as `omitted_findings` in the JSON. Limits can be changed
+in the `[limits]` table; invalid values raise an error. A budget that is hit becomes a coverage
+finding, never a silent truncation.
 
 ## Evidence and effort
 

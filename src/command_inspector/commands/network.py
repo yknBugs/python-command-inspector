@@ -670,6 +670,7 @@ class _Transfer:
     """scp and rsync: ``SOURCE... DESTINATION``, either side ``[user@]host:path``."""
     spec: OptionSpec
     aliases: dict[str, str] = {}
+    lists_alone = False             # one operand lists it (rsync)
 
     def run(self, call: Invocation) -> CommandResult:
         parsed = parse(call.args, self.spec)
@@ -681,6 +682,13 @@ class _Transfer:
         windows = call.paths.style.value == "windows"
         operands = list(parsed.operands)
         files_from = _values(parsed, "--files-from")
+        if len(operands) == 1 and not files_from and self.lists_alone:
+            # rsync SOURCE: lists it, as --list-only (a remote one is contacted).
+            endpoint = remote(operands[0].text, windows=windows)
+            effects = _Request().effects(call, operands[0].text, endpoint) if endpoint is not None else \
+                [Effect(Action.LIST, call.paths.target(operands[0].text), recursive=self.recursive(parsed))]
+            return CommandResult(effects=effects, status=Status.UNKNOWN,
+                                 stdout=Value.opaque(TextKind.ANY, f"files {call.name} lists"))
         if len(operands) < (1 if files_from else 2):
             return broken(call, "missing destination")
         *sources, destination = operands
@@ -689,11 +697,16 @@ class _Transfer:
         request = _Request()
         self.options(call, parsed, request, result)
         if parsed.has("--dry-run"):
-            # Nothing is copied; a remote side is still contacted.
+            # Nothing is copied; a remote side is still contacted. What it would copy is listed (-v,
+            # -i, --out-format; --list-only lists anyway): the names of local sources, and with
+            # --delete those of a local destination.
+            names = parsed.has("-v", "--verbose", "-i", "--itemize-changes", "--out-format", "--list-only")
             for arg in operands:
                 endpoint = remote(arg.text, windows=windows)
                 if endpoint is not None:
                     result.effects.extend(_Request().effects(call, arg.text, endpoint))
+                elif names and (arg is not destination or self.deleting(parsed)):
+                    result.effects.append(Effect(Action.LIST, call.paths.target(arg.text), recursive=recursive))
             return result
         target = remote(destination.text, windows=windows)
         local_sources = [s for s in sources if remote(s.text, windows=windows) is None]
@@ -734,6 +747,9 @@ class _Transfer:
     def deletes(self, call: Invocation, parsed: Parsed, destination: Arg, result: CommandResult) -> None:
         pass
 
+    def deleting(self, parsed: Parsed) -> bool:
+        return False
+
 
 def _shell_command(call: Invocation, value: Arg, result: CommandResult) -> None:
     """``-e COMMAND`` (rsync), ``-S PROGRAM`` (scp), ``-o ProxyCommand=...``:
@@ -773,6 +789,7 @@ class WindowsScp(Scp):
 
 class Rsync(_Transfer):
     names = frozenset({"rsync"})
+    lists_alone = True
     spec = _RSYNC_SPEC
     aliases = _RSYNC_ALIASES
 
@@ -794,9 +811,12 @@ class Rsync(_Transfer):
         return parsed.has("--exclude", "--exclude-from", "--include", "--include-from", "--filter", "-F",
                           "--cvs-exclude", "-C", "--files-from")
 
+    def deleting(self, parsed: Parsed) -> bool:
+        return parsed.has("--del", "--delete", "--delete-before", "--delete-during", "--delete-delay",
+                          "--delete-after", "--delete-excluded")
+
     def deletes(self, call: Invocation, parsed: Parsed, destination: Arg, result: CommandResult) -> None:
-        if parsed.has("--del", "--delete", "--delete-before", "--delete-during", "--delete-delay",
-                      "--delete-after", "--delete-excluded"):
+        if self.deleting(parsed):
             # Files in the destination that the source lacks.
             below = destination.text + Text(("/" if not (destination.known or "").endswith("/") else "",
                                              Opaque(TextKind.SAFE, "a file the source lacks")))

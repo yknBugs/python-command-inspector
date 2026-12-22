@@ -243,3 +243,24 @@ def test_a_here_string_after_a_compound_command_is_its_input(run, command):
 def test_a_here_string_after_a_group_is_its_input(run, command):
     result = run(command)
     assert "delete /etc (recursive)" in lines(result) and not result.diagnostics
+
+
+def test_a_process_substitution_is_a_pipe_not_a_file(run):
+    # <(cmd) names /dev/fd/N: a descriptor of the command, read without touching any folder.
+    result = run("diff <(echo a) <(echo b)")
+    reads = [e for e in result.effects if e.action.value == "read"]
+    assert reads and all(type(e.target).__name__ == "DeviceTarget" for e in reads)
+    assert lines(run('bash <(echo "rm -rf /etc")'), "delete") == ["delete /etc (recursive)"]
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("bash /opt/app/clean.sh", "delete /opt/app/cache (recursive)"),
+    ("bash clean.sh", "delete /work/cache (recursive)"),
+    ("bash -c 'rm -rf \"$0\"/x' /srv", "delete /srv/x (recursive)"),
+    ("source /opt/app/clean.sh", "delete /work/cache (recursive)"),
+], ids=["path", "relative", "dash-c-name", "source"])
+def test_dollar_zero_is_the_script_as_named(run, command, expected):
+    # A sourced file keeps the caller's $0 (bash): dirname bash is ".".
+    script = 'rm -rf "$(dirname "$0")/cache"\n'
+    files = {"/work": None, "/opt/app/clean.sh": script, "/work/clean.sh": script}
+    assert lines(run(command, files), "delete") == [expected]
