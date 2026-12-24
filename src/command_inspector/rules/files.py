@@ -128,6 +128,8 @@ def _verdicts(operation: str, facts: PathFacts) -> list[_Verdict]:
 def _state_verdicts(effect: Effect) -> list[_Verdict]:
     """Rules about what the target was before the command: the evidence's
     answer, for a path the command had not changed yet."""
+    if effect.action is Action.WRITE and effect.extraction:
+        return [_Verdict("file.write.unresolved-extraction", (), False)]
     if effect.action is Action.DELETE and effect.original is FileKind.MISSING:
         return [_Verdict("file.delete.missing", (), False)]
     if effect.action is Action.WRITE and effect.clobbers and effect.original is FileKind.FILE \

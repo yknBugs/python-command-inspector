@@ -77,7 +77,7 @@ def test_uninstall_names_what_is_removed():
     "npm publish --dry-run", "pip list", "pip freeze", "pip show x", "pip install --dry-run x",
     "pip config list", "twine check dist/x.whl", "conda list", "conda env list", "conda info",
     "conda install --dry-run x", "dotnet list package",
-    "pacman -Ss vim", "pacman -Si vim", "make -n", "make -q all", "npm run", "nuget locals all -list",
+    "pacman -Ss vim", "pacman -Si vim", "npm run", "nuget locals all -list",
     "dotnet nuget locals all --list", "go clean -n -modcache",
 ])
 def test_quiet(line):
@@ -142,19 +142,10 @@ def test_unreadable_script_is_possible():
 
 # Code that is not read.
 
-@pytest.mark.parametrize("line", ["npx prettier .", "pnpm dlx create-vite", "yarn dlx x", "npm exec x",
-                                  "pytest -q", "make", "make -j4 build", "dotnet run", "npm init vite"])
+@pytest.mark.parametrize("line", ["npx cowsay hi", "pnpm dlx create-vite", "yarn dlx x", "npm exec x",
+                                  "pytest -q", "dotnet run", "npm init vite"])
 def test_unread_code(line):
     assert "execution.code-unavailable" in rules(line)
-
-
-def test_makefile_without_evidence_is_possible():
-    assert blind("make")["execution.code-unavailable"].data["possible"]
-    assert not Analyzer(evidence=MemoryEvidence(FILES)).analyze_report("make", "/w").findings[0].data["possible"]
-
-
-def test_make_without_makefile_is_broken():
-    assert rules("make", files={"/w": None}) == ["execution.broken"]
 
 
 def test_npx_code_and_wrappers_run_their_command():

@@ -32,6 +32,10 @@ _KINDS = {
                   "removes {what}, and the app's data with it"),
     "disable": ("android.app-disable", "Disables an Android app: {what}",
                 "disables {what}: it no longer runs, but its data is kept"),
+    "start": ("android.app-start", "Starts an Android app: {what}",
+              "starts {what}: the app's code runs, with its permissions"),
+    "stop": ("android.app-stop", "Stops an Android app: {what}",
+             "stops {what}: its work in progress may be lost"),
     "clear": ("android.app-clear", "Clears an Android app's data: {what}",
               "deletes {what}: its files, databases, settings and accounts on the device"),
 }

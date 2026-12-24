@@ -186,5 +186,37 @@ def test_a_budget_stop_reports_only_the_budget(monkeypatch):
 
 
 def test_recognized_syntax_that_is_not_modeled_is_unknown_syntax_medium():
-    found = [f for f in report("echo ${!prefix*}").findings if f.rule == "execution.unknown-syntax"]
+    found = [f for f in report("echo ${x@Q}").findings if f.rule == "execution.unknown-syntax"]
     assert [f.level.name for f in found] == ["MEDIUM"]
+
+
+@pytest.mark.parametrize("shell, code", [
+    ("bash", 'echo "${v@Q}"'), ("bash", "echo ${v@A}"), ("bash", 'echo "${v@P}"'), ("bash", "echo ${v@U}"),
+    ("bash", "coproc cat"), ("bash", "coproc NAME { cat; }"), ("bash", "coproc { cat; }"),
+    ("bash", "shopt -s extglob\nrm -rf !(keep)"), ("bash", "ls +(a|b) @(c) *(d) ?(e)"),
+    ("bash", "case a in @(a|b)) echo;; esac"),
+    ("pwsh", "class A { [void] F() { } }"), ("pwsh", "enum Color { Red; Green }"),
+    ("pwsh", "using namespace System.IO"), ("pwsh", 'data { "a" }'),
+], ids=["quote", "assignment", "prompt", "upper", "coproc", "coproc-named", "coproc-group", "extglob",
+        "extglob-kinds", "extglob-case", "class", "enum", "using", "data"])
+def test_syntax_that_is_not_modeled_is_unknown_not_an_error(shell, code):
+    rules = {f.rule for f in report(code, shell=shell).findings}
+    assert "execution.unknown-syntax" in rules
+    assert not rules & {"execution.syntax-error", UNRESOLVED_SYNTAX}
+
+
+@pytest.mark.parametrize("body", ["goto end\r\n:end\r\n", "call :sub\r\ngoto :eof\r\n:sub\r\necho\r\n"],
+                         ids=["goto-label", "call-label"])
+def test_batch_labels_are_unknown_not_an_error(body):
+    evidence = MemoryEvidence({"C:\\w": None, "C:\\w\\s.bat": body}, style=PathStyle.WINDOWS)
+    rules = {f.rule for f in Analyzer(evidence=evidence).analyze_report("s.bat", "C:\\w", shell="cmd").findings}
+    assert "execution.unknown-syntax" in rules
+    assert not rules & {"execution.syntax-error", UNRESOLVED_SYNTAX}
+
+
+def test_what_a_coproc_or_an_extended_glob_does_is_still_seen():
+    # coproc's command runs; an extended glob is judged as "*": it may name any entry, never fewer.
+    found = {(f.rule, tuple(f.data.get("targets") or ())) for f in report("coproc { rm -rf /etc; }").findings}
+    assert ("file.delete.critical", ("/etc",)) in found
+    assert "file.delete.sensitive" in {f.rule for f in report("rm -rf /etc/!(keep)").findings}
+    assert "file.delete.critical" in {f.rule for f in report("case a in @(a|b)) rm -rf /etc;; esac").findings}

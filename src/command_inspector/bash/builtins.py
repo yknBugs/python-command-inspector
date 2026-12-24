@@ -18,7 +18,7 @@ from ..commands.base import Arg
 from ..core.effects import Action, Effect, Span
 from ..core.evidence import FileKind, Stat
 from ..core.paths import FsPath
-from ..core.state import EXPORTED_FUNCTIONS, ShellOption, State, Status
+from ..core.state import EXPORTED_FUNCTIONS, UNKNOWN_REFERENCE, ShellOption, State, Status
 from ..core.targets import FileTarget, Stream, UnknownReason, UsageTarget, VariableTarget
 from .ifs import ifs_of, read_fields
 from ..core.text import EMPTY, Opaque, Text, TextKind, tags_of
@@ -626,10 +626,13 @@ def _shift(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
 
 @builtin("unset")
 def _unset(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
-    functions = False
+    functions = reference = False
     for arg in args:
         text = arg.known
-        if text in {"-v", "-n"}:
+        if text == "-v":
+            continue
+        if text == "-n":
+            reference = True                # unset -n r: the reference itself, not what it stands for
             continue
         if text == "-f":
             functions = True
@@ -645,7 +648,7 @@ def _unset(interp, name, args, state, io, span):  # type: ignore[no-untyped-def]
             return Outcome.of(state, Status.FAILURE)
         if var is None or var.exported:
             state = interp.ctx.emit(state, Effect(Action.UNSET, VariableTarget(text, True)), span=span)
-        state = state.unset(text)
+        state = state.unset(text, reference=reference)
     return Outcome.of(state, Status.SUCCESS)
 
 
@@ -667,16 +670,17 @@ def declare(interp: BashInterpreter, node: ast.Declaration, state: State, io: Io
             (node.keyword == "export" or flags_on & {"x"} or flags_off & {"x"}):
         return _export_functions(interp, node, operands, export=not ("n" in flags_on or "x" in flags_off),
                                  state=state, io=io)
-    if "n" in flags_on:
-        # The words still expand ($(...) in them runs); what the reference stands for is not followed.
+    if "n" in flags_on and node.keyword != "export":
+        return _name_references(interp, node, operands, readonly=True if "r" in flags_on else None,
+                                state=state, io=io)
+    if "n" in flags_off:
+        # declare +n r: r is an ordinary variable again, holding the name it referenced.
         for operand in operands:
-            if isinstance(operand, ast.Assignment):
-                _, _, state, _ = interp.assignment_value(operand, state, io)
-                state = state.assign(operand.name, Value.opaque(TextKind.ANY, f"name reference {operand.name}"))
-            else:
-                _, state, _ = interp.expander.single(operand, state, io)
-        state = interp.ctx.unknown(state, UnknownReason.UNSUPPORTED_SYNTAX, "name reference", node.span)
-        return Outcome.of(state, Status.UNKNOWN)
+            name = operand.name if isinstance(operand, ast.Assignment) else operand.literal
+            var = state.vars.get(name) if name else None
+            if var is not None and var.ref is not None:
+                state = replace(state, vars={**state.vars, name: replace(var, ref=None)})
+        flags_off.discard("n")
     if not operands or flags_on & {"p", "f", "F"}:
         return Outcome.of(_output(interp, state, io, opaque_output(node.keyword), node.keyword, node.span), Status.SUCCESS)
     exported = True if node.keyword == "export" and "n" not in flags_on or "x" in flags_on else (False if "x" in flags_off else None)
@@ -705,6 +709,57 @@ def declare(interp: BashInterpreter, node: ast.Declaration, state: State, io: Io
                 var = state.var(variable)
                 if exported and var is not None:
                     state = interp.ctx.emit(state, Effect(Action.SET, VariableTarget(variable, True), var.value), span=node.span)
+    return Outcome.of(state, Status.FAILURE if failed else Status.SUCCESS)
+
+
+_REFERENCE_TARGET = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _name_references(interp: BashInterpreter, node: ast.Declaration, operands: list, *, readonly: bool | None,
+                     state: State, io: Io) -> Outcome:
+    """``declare -n r=t`` (``local -n``, ``typeset -n``): r stands for the
+    variable t. Bash refuses a target that is not a variable name
+    (``local -n r=/etc``: r is not made, so "$r" is empty) and r itself."""
+    failed = False
+    for operand in operands:
+        if isinstance(operand, ast.Assignment):
+            name = operand.name
+            value, _, state, _ = interp.assignment_value(operand, state, io)
+        else:
+            values, state, _ = interp.expander.single(operand, state, io)
+            text = values.single.known if values.single is not None else None
+            if text is None:
+                interp.ctx.diagnostics.append(_diagnostic(f"{node.keyword} -n of an unknown name", node.span))
+                continue
+            name, equals, rest = text.partition("=")
+            if not equals:
+                # declare -n r: a reference to the variable whose name r holds, or to none yet.
+                old = state.vars.get(name)
+                held = old.value.single.known if old is not None and old.value.single is not None else None
+                state = state.reference(name, held if held and _REFERENCE_TARGET.fullmatch(held) and held != name
+                                        else "", readonly=readonly)
+                continue
+            value = Value.literal(rest)
+        targets = {t.known for t in value}
+        if len(targets) != 1 or None in targets:
+            state = state.reference(name, UNKNOWN_REFERENCE, readonly=readonly)
+            continue
+        target = targets.pop()
+        assert target is not None
+        if target == name:
+            problem = f"{name}: nameref variable self references not allowed"
+        elif not _REFERENCE_TARGET.fullmatch(target):
+            # arr[1] is a valid target too: what it stands for is not followed.
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\[.+\]", target):
+                state = state.reference(name, UNKNOWN_REFERENCE, readonly=readonly)
+                continue
+            problem = f"`{target}': invalid variable name for name reference"
+        else:
+            state = state.reference(name, target, readonly=readonly)
+            continue
+        failed = True
+        state = interp.ctx.write_output(state, io.stderr, Value.literal(f"bash: {node.keyword}: {problem}\n"),
+                                        command=node.keyword, span=node.span, stream=Stream.STDERR)
     return Outcome.of(state, Status.FAILURE if failed else Status.SUCCESS)
 
 

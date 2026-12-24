@@ -1,4 +1,5 @@
-"""sql.*: what SQL a client runs changes (v1 ``sql-*`` rules).
+"""sql.*: what SQL a client runs changes (v1 ``sql-*`` rules), and what
+redis-cli's commands change (keys instead of rows: ``SqlTarget.kind`` "key").
 
 v1's sql-row-change had two levels; it is two rules here: sql.row-change
 (LOW: a plain INSERT, or an UPDATE/DELETE of one table with WHERE) and
@@ -30,6 +31,8 @@ _REASONS = {
 
 
 def _targeted(flags: frozenset[str]) -> bool:
+    if "keyed" in flags:
+        return True                  # Redis: named keys
     return "insert" in flags and "overwrite" not in flags or {"has_where", "single_target"} <= flags
 
 
@@ -64,6 +67,9 @@ def sql_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -> l
         where = f" ({target.database.describe()})" if target.database is not None else ""
         data = {"client": target.client, "objects": list(target.objects), "kind": target.kind,
                 "flags": sorted(target.flags), "database": target.database.describe() if target.database else None}
+        if target.kind == "key":
+            _redis(found, effect, target, command, objects, where, data)
+            continue
         if target.operation == "sql-row-change":
             action = next((v for v in ("insert", "update", "delete", "merge") if v in target.flags), "change")
             targeted = _targeted(target.flags)
@@ -85,3 +91,43 @@ def sql_findings(effects: Iterable[Effect], enabled: Callable[[str], bool]) -> l
         found.add(rule, effect, command, f"{title}: {objects}" if objects else title,
                   f"{command} runs SQL that {title[0].lower() + title[1:]}: {objects or target.kind}{where}.", data)
     return found.findings()
+
+
+_REDIS = {
+    "sql-truncate": ("sql.truncate", "Deletes every key of a Redis database"),
+    "sql-drop-object": ("sql.drop-object", "Deletes Redis data or users"),
+    "sql-privilege-change": ("sql.privilege-change", "Changes Redis access control"),
+}
+_REDIS_REASONS = {
+    "lua_script": "a Lua script runs on the server",
+    "server_command": "a server administration command (configuration, modules, replication, shutdown)",
+    "unknown_command": "a command that is not known",
+    "raw_protocol": "commands in the Redis protocol (--pipe)",
+    "unparsed_command": "a command line that cannot be split",
+    "unresolved_source": "the commands are not known",
+}
+
+
+def _redis(found: _Found, effect: Effect, target: SqlTarget, command: str, objects: str, where: str,
+           data: dict) -> None:
+    """A Redis command (redis-cli): keys instead of rows."""
+    if target.operation == "sql-row-change":
+        action = next((f.split(":", 1)[1] for f in target.flags if f.startswith("action:")), "change")
+        targeted = _targeted(target.flags)
+        data.update(action=action, has_where=False, single_target=targeted)
+        rule = "sql.row-change" if targeted else "sql.row-bulk-change"
+        title = f"Changes Redis keys ({action}): {objects}" if targeted else \
+            f"Changes Redis keys that are not known ({action}): {objects}"
+        detail = f"{command} runs the Redis command {action.upper()} on {objects or 'keys'}{where}" + (
+            "." if targeted else ": the keys are not known, so any may change.")
+        found.add(rule, effect, command, title, detail, data)
+        return
+    if target.operation == "sql-unresolved":
+        reason = target.reason or "unknown_command"
+        data["reason"] = reason
+        found.add("sql.unresolved", effect, command, "Redis command could not be inspected",
+                  f"{command}: {_REDIS_REASONS.get(reason, reason.replace('_', ' '))}{where}.", data)
+        return
+    rule, title = _REDIS.get(target.operation, ("sql.unresolved", "Redis command could not be inspected"))
+    found.add(rule, effect, command, f"{title}: {objects}" if objects else title,
+              f"{command} {title[0].lower() + title[1:]}: {objects or 'keys'}{where}.", data)

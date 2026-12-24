@@ -349,6 +349,9 @@ class Context:
     # Secrets read from files, as written there (never in the command's own text) -> the file.
     secrets: dict = field(default_factory=dict)
     needles: Needles = field(default_factory=Needles)    # the secrets' keys, searched in one pass
+    # Content already scanned (keyed by the text itself: a hash could collide and hide a secret).
+    scanned_secrets: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    scanned_injection: dict[str, bool] = field(default_factory=dict)
     coverage: Coverage = field(default_factory=Coverage)  # syntax processed (shell/coverage.py)
     environment: dict = field(default_factory=dict)    # the variables the caller gave (``env``), by name
     # Files whose content is known by its path only: path text -> FsPath (for Opaque.source).
@@ -534,14 +537,28 @@ class Context:
         if content is None:
             return
         self.remember_secrets(content, path)
-        if self.classifier.policy.content.injection_in(content):
+        if self.injection_in(content):
             self.effects.append(replace(effect, target=ContentTarget(effect.target.describe(), "prompt-injection"),
                                         content=None))
 
     # What values may hold ----------------------------------------------------------
+    def secrets_in(self, text: str) -> tuple[str, ...]:
+        """The policy's secrets in ``text``, scanned once per analysis (a loop
+        reads the same files again and again)."""
+        found = self.scanned_secrets.get(text)
+        if found is None:
+            found = self.scanned_secrets[text] = tuple(self.classifier.policy.credentials.secrets_in(text))
+        return found
+
+    def injection_in(self, text: str) -> bool:
+        found = self.scanned_injection.get(text)
+        if found is None:
+            found = self.scanned_injection[text] = self.classifier.policy.content.injection_in(text)
+        return found
+
     def remember_secrets(self, content: str, path: FsPath) -> None:
         origin = None
-        for secret in self.classifier.policy.credentials.secrets_in(content):
+        for secret in self.secrets_in(content):
             if secret not in self.source and secret not in self.secrets:
                 # (a secret written in the command is credentials.exposed, not read)
                 origin = origin or path.describe()
@@ -580,7 +597,7 @@ class Context:
                 tags |= self.taint(content, state)
                 for option in content:
                     known = "".join(s for s in option.segments if isinstance(s, str))
-                    tags.update(Tag(SECRET, path.describe()) for s in self.classifier.policy.credentials.secrets_in(known)
+                    tags.update(Tag(SECRET, path.describe()) for s in self.secrets_in(known)
                                 if s not in self.source)
         return frozenset(tags)
 
@@ -896,6 +913,8 @@ def apply_effect(context: Context, state: State, effect: Effect) -> State:
         if action in {Action.WRITE, Action.APPEND, Action.CREATE, Action.DELETE, Action.CHANGE_METADATA}:
             return replace(state, files=state.files.anything_changed())
         return state
+    if action is Action.WRITE and effect.keeps_meaning:
+        return state       # formatted: the code is the same
     if action is Action.WRITE and effect.recursive is not False and effect.recursive is not None:
         # A tree written (git clone, cp -r): the path and everything below it changed.
         tags = effect.content.tags if effect.content is not None else frozenset()

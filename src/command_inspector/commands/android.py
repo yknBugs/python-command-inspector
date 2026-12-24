@@ -1,7 +1,7 @@
 """Android's package, settings and app-ops services, as the device shell runs
 them: ``pm``, ``settings`` and ``appops``; and the programs that report on
 the device or change its state: ``dumpsys``, ``getprop``, ``setprop`` and
-``logcat``; and ``cmd SERVICE COMMAND``, which reaches the same services
+``logcat``; ``am`` and ``monkey``, which start and stop apps; and ``cmd SERVICE COMMAND``, which reaches the same services
 (``cmd package`` is ``pm``). Windows has a program of that name too: the
 cmd shell; this model is the POSIX (Android) one.
 
@@ -607,6 +607,170 @@ _WIFI_CHANGES = {"set-wifi-enabled": "wifi", "connect-network": "wifi network", 
 _BLUETOOTH = {"enable": "bluetooth", "disable": "bluetooth"}
 
 
+# am, monkey -------------------------------------------------------------------------------------
+
+# Intent options: those with one value, and the extras with a key and a value.
+_INTENT_ONE = {"-a", "-d", "-t", "-c", "-n", "-f", "-p", "-i", "--esn", "--user", "-P", "-R", "--start-profiler",
+               "--sampling", "--attach-agent", "--attach-agent-bind", "--receiver-permission", "--display",
+               "--windowingMode", "--activityType", "--task", "--selector", "--abi"}
+_INTENT_TWO = {"-e", "--es", "--ez", "--ei", "--el", "--ef", "--ed", "--eu", "--ecn", "--eia", "--eial", "--ela",
+               "--elal", "--efa", "--efal", "--eda", "--edal", "--esa", "--esal", "--ezl"}
+_INTENT_FLAGS = {"-W", "-S", "-D", "-N", "-r", "-w", "-m", "--streaming", "--track-allocation", "--no-window-animation",
+                 "--no-hidden-api-checks", "--no-test-api-access", "--no-isolated-storage", "--no-restart",
+                 "--grant-read-uri-permission", "--grant-write-uri-permission", "--grant-persistable-uri-permission",
+                 "--grant-prefix-uri-permission", "--debug-log-resolution", "--exclude-stopped-packages",
+                 "--include-stopped-packages", "--activity-brought-to-front", "--activity-clear-top",
+                 "--activity-clear-when-task-reset", "--activity-exclude-from-recents", "--activity-launched-from-history",
+                 "--activity-multiple-task", "--activity-no-animation", "--activity-no-history",
+                 "--activity-no-user-action", "--activity-previous-is-top", "--activity-reorder-to-front",
+                 "--activity-reset-task-if-needed", "--activity-single-top", "--activity-clear-task",
+                 "--activity-task-on-home", "--activity-match-external", "--receiver-registered-only",
+                 "--receiver-replace-pending", "--receiver-foreground", "--receiver-no-abort",
+                 "--receiver-include-background", "--async", "--allow-background-activity-starts", "--wait",
+                 "--suspend", "--dismiss-keyguard", "--lock-task"}
+_AM_START = {"start": "app", "start-activity": "app", "startservice": "service of", "start-service": "service of",
+             "start-foreground-service": "service of", "startforegroundservice": "service of",
+             "broadcast": "broadcast to", "instrument": "instrumentation of"}
+_AM_STOP = {"force-stop": "app", "stop-app": "app", "kill": "background processes of", "stopservice": "service of",
+            "stop-service": "service of", "crash": "app (crash)"}
+_AM_READS = {"get-config", "get-current-user", "get-standby-bucket", "get-inactive", "get-uid-state", "stack", "task",
+             "monitor", "to-uri", "to-intent-uri", "to-app-uri", "package-importance", "get-isolated-pids",
+             "get-started-user-state", "dumpheap", "profile", "help", "get-bg-restriction-level",
+             "list-bg-exemptions-config", "wait-for-broadcast-idle", "wait-for-broadcast-barrier"}
+_AM_CHANGES = {"set-debug-app", "clear-debug-app", "set-watch-heap", "clear-watch-heap", "set-inactive",
+               "set-standby-bucket", "make-uid-idle", "switch-user", "start-user", "stop-user", "unlock-user",
+               "send-trim-memory", "idle-maintenance", "screen-compat", "compat", "set-stop-user-on-switch",
+               "set-bg-restriction-level", "set-foreground-service-delegate", "suppress-resize-config-changes",
+               "restart", "kill-all", "hang", "trace-ipc", "set-agent-app", "memory-factor", "fgs-notification-rate-limit",
+               "service-restart-backoff", "set-deterministic-uid-idle", "reset-dropbox-rate-limiter"}
+
+
+def _intent(args: tuple[Arg, ...]) -> tuple[dict[str, Arg], list[Arg], list[str], set[str]]:
+    """(one-valued options, operands, unknown options, flags) of an intent."""
+    values: dict[str, Arg] = {}
+    operands: list[Arg] = []
+    unknown: list[str] = []
+    flags: set[str] = set()
+    index = 0
+    while index < len(args):
+        word = args[index].known
+        index += 1
+        if word is None or not word.startswith("-"):
+            operands.append(args[index - 1])
+        elif word in _INTENT_TWO:
+            index += 2
+        elif word in _INTENT_ONE:
+            if index < len(args):
+                values[word] = args[index]
+            index += 1
+        elif word in _INTENT_FLAGS:
+            flags.add(word)
+        else:
+            unknown.append(word)
+    return values, operands, unknown, flags
+
+
+def _package_of(arg: Arg | None) -> Text | None:
+    """The package of a component (``com.x/.Main``: com.x) or a package."""
+    if arg is None:
+        return None
+    known = arg.known
+    if known is None:
+        return arg.text
+    if "/" in known:
+        return Text.literal(known.split("/", 1)[0])
+    if ":" in known:          # a URI: the app that handles it is chosen on the device
+        return None
+    return arg.text
+
+
+class Am:
+    """Android ``am`` (and ``cmd activity``): ``start``, ``startservice``,
+    ``broadcast`` and ``instrument`` start an app's code (android.app-start;
+    ``-S`` force-stops it first); ``force-stop``, ``kill``, ``stopservice``
+    and ``crash`` stop it (android.app-stop); ``get-*``, ``stack``,
+    ``monitor`` and ``to-uri`` report; debug, standby and user switches
+    change settings."""
+    names = frozenset({"am"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        if not call.args or call.args[0].known in _HELP:
+            return information(call)
+        verb, rest = call.args[0].known, call.args[1:]
+        if verb is None:
+            return _result(call, _change("change", "activity manager state", call.args[0], reach=Reach.POSSIBLE))
+        if verb in _AM_START or verb in _AM_STOP:
+            values, operands, unknown, flags = _intent(rest)
+            if unknown:
+                return unmodeled_options(call, unknown)
+            user = values.get("--user")
+            if verb in _AM_STOP:
+                if not operands:
+                    return broken(call, f"Error: no package specified for am {verb}")
+                return _result(call, *[_change("stop", _AM_STOP[verb], _package_of(a) or a.text, user=user)
+                                       for a in operands])
+            component = values.get("-n") or (operands[-1] if verb == "instrument" and operands else None)
+            app = _package_of(component) or (values["-p"].text if "-p" in values else None)
+            if app is None and operands and verb != "instrument":
+                app = _package_of(operands[-1])
+            if verb == "instrument" and app is None:
+                return broken(call, "Error: no instrumentation component specified")
+            effects = []
+            if "-S" in flags:
+                effects.append(_change("stop", "app", app or Text.literal("the app for the intent"), user=user))
+            if app is None:
+                effects.append(_change("start", "an app for the intent", values.get("-a") or values.get("-d"),
+                                       user=user))
+            else:
+                effects.append(_change("start", _AM_START[verb], app, user=user))
+            return _result(call, *effects)
+        if verb in _AM_READS:
+            if verb == "help":
+                return information(call)
+            return _result(call, _read("activity manager state", Arg(Text.literal(verb))))
+        if verb in _AM_CHANGES:
+            target = rest[-1] if rest else None
+            return _result(call, _change("change", f"activity manager ({verb})", target))
+        return unmodeled_options(call, [f"am {verb}"])
+
+
+_MONKEY_ONE = {"-p", "-c", "-s", "--throttle", "--pct-touch", "--pct-motion", "--pct-trackball", "--pct-nav",
+               "--pct-majornav", "--pct-syskeys", "--pct-appswitch", "--pct-flip", "--pct-anyevent", "--pct-pinchzoom",
+               "--pct-permission", "--pct-rotation", "-f", "--port", "--pkg-blacklist-file", "--pkg-whitelist-file",
+               "--profile-wait", "--device-sleep-time"}
+_MONKEY_FLAGS = {"-v", "--hprof", "--ignore-crashes", "--ignore-timeouts", "--ignore-security-exceptions",
+                 "--kill-process-after-error", "--monitor-native-crashes", "--wait-dbg", "--dbg-no-events",
+                 "--randomize-throttle", "--ignore-native-crashes", "--randomize-script", "--script-log",
+                 "--bugreport", "--periodic-bugreport", "--permission-target-system"}
+
+
+class Monkey:
+    """Android ``monkey [-p PKG...] COUNT``: starts the apps (every app
+    without ``-p``) and sends them COUNT random events: taps, keys,
+    switches (android.app-start)."""
+    names = frozenset({"monkey"})
+
+    def run(self, call: Invocation) -> CommandResult:
+        packages: list[Arg] = []
+        unknown: list[str] = []
+        args = call.args
+        index = 0
+        while index < len(args):
+            word = args[index].known
+            index += 1
+            if word in _MONKEY_ONE:
+                if word == "-p" and index < len(args):
+                    packages.append(args[index])
+                index += 1
+            elif word is not None and word.startswith("-") and word not in _MONKEY_FLAGS:
+                unknown.append(word)
+        if unknown:
+            return unmodeled_options(call, unknown)
+        if not packages:
+            return _result(call, _change("start", "every app (random events)"))
+        return _result(call, *[_change("start", "app (random events)", p) for p in packages])
+
+
 def _as(call: Invocation, name: str, args: tuple[Arg, ...]) -> Invocation:
     """``call`` as ``name ARGS``: ``cmd package list`` is ``pm list``."""
     return replace(call, name=name, args=args)
@@ -641,6 +805,8 @@ class Cmd:
             return Settings().run(_as(call, "settings", args))
         if service == "appops":
             return Appops().run(_as(call, "appops", args))
+        if service == "activity":
+            return Am().run(_as(call, "am", args))
         if not args:
             return information(call)          # a service's usage text
         if service in ("battery", "deviceidle"):
@@ -665,4 +831,4 @@ class Cmd:
         return unmodeled_options(call, [f"cmd {service} {verb}"])
 
 
-MODELS = [Pm(), Settings(), Appops(), Dumpsys(), Getprop(), Setprop(), Logcat(), Cmd()]
+MODELS = [Pm(), Settings(), Appops(), Dumpsys(), Getprop(), Setprop(), Logcat(), Cmd(), Am(), Monkey()]

@@ -124,6 +124,12 @@ class Effect:
     # CREATE of a link (ln -s, mklink /J, New-Item -ItemType SymbolicLink): what it points to.
     # Paths under the link then name paths under it (State.links).
     link: Any = None
+    # WRITE of an archive's entries by a command that does not refuse entries leaving the
+    # target (tar -P, unzip -:, cpio -i): they may land anywhere (file.write.unresolved-extraction).
+    extraction: bool = False
+    # WRITE by a formatter (black, gofmt, prettier --write): the files change, the code does
+    # the same: what is known of their content still holds.
+    keeps_meaning: bool = False
 
     def describe(self) -> str:
         text = f"{self.action.value} {self.target.describe()}"
@@ -141,4 +147,8 @@ class Effect:
             text += f" [script {self.script_path}]" if self.script_path else " [script]"
         if self.remote is not None:
             text += f" [remote: {self.remote.describe()}]"
+        if self.extraction:
+            text += " [entries may leave it]"
+        if self.keeps_meaning:
+            text += " [formatted]"
         return text

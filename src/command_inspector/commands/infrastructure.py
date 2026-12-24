@@ -267,7 +267,7 @@ class Terraform:
             where = rest[0].text if rest else Text.literal(".")
             return _result(call, effects + [Effect(Action.WRITE, call.paths.target(where),
                                                    Value.opaque(TextKind.ANY, "formatted files"),
-                                                   recursive=True, clobbers=False)])
+                                                   recursive=True, clobbers=False, keeps_meaning=True)])
         if verb in ("init", "get"):
             return _result(call, effects + [_package("package-install", "Terraform providers and modules", [],
                                                      "from the configuration")])

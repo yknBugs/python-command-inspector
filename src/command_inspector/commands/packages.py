@@ -359,6 +359,23 @@ def _registry(options: dict[str, list[Arg | None]], default: str) -> Text:
     return value.text if value is not None else Text.literal(default)
 
 
+_LINTER_PACKAGES = {"@biomejs/biome": "biome", "@taplo/cli": "taplo", "markdownlint-cli": "markdownlint",
+                    "@stylistic/eslint-plugin": None, "@dprint/cli": "dprint",
+                    "vite": "vite"}   # not a linter, but a modeled program too
+
+
+def linter_program(package: str | None) -> str | None:
+    """The program of a linter or formatter package (``prettier@3``: prettier), or
+    of another package whose program is modeled (vite)."""
+    from .linters import NAMES
+    if package is None:
+        return None
+    name = package.rsplit("@", 1)[0] if package.count("@") > (1 if package.startswith("@") else 0) else package
+    if name in _LINTER_PACKAGES:
+        return _LINTER_PACKAGES[name]
+    return name if name in NAMES else None
+
+
 def _npx(call: Invocation, operands: list[Arg], options: dict[str, list[Arg | None]]) -> CommandResult:
     """npx / npm exec / pnpm dlx / yarn dlx: run a package's program,
     downloading it if needed; ``-c CODE`` runs shell code with the package's
@@ -374,6 +391,10 @@ def _npx(call: Invocation, operands: list[Arg], options: dict[str, list[Arg | No
         return _done(call, effects, [CodeRun(code.known)])
     if not operands and not packages:
         return broken(call, "could not determine executable to run")
+    program = linter_program(operands[0].known) if operands else None
+    if program is not None and not effects:
+        # A linter or formatter a model knows (npx prettier --write .).
+        return _done(call, effects, then=argv_run((Arg(Text.literal(program)), *operands[1:])))
     if not any(e.action is Action.UNKNOWN for e in effects):
         effects.append(_unreadable(call, "the program of the package "
                                    + (operands[0].describe() if operands else packages[0].describe()),
@@ -386,8 +407,39 @@ class Npm:
     names = frozenset({"npm"})
     registry = "https://registry.npmjs.org/"
 
+    # Subcommands whose next operand is a program or script that gets the
+    # rest of the words as they are (pnpm, yarn; npm needs "--").
+    program_verbs: frozenset[str] = frozenset()
+    verbs: frozenset[str] = frozenset()          # pnpm/yarn NAME for any other NAME runs it too
+
+    def program_tail(self, args: tuple[Arg, ...]) -> int | None:
+        """Where the words of the program run start (``pnpm dlx prettier
+        --write .``: after prettier), or None."""
+        if not self.program_verbs:
+            return None
+        index, wanted = 0, 2
+        while index < len(args):
+            word = args[index].known
+            if word is None:
+                return None
+            if word == "--":
+                return None
+            if word.startswith("-") and word != "-":
+                index += 2 if "=" not in word and word in _NODE_VALUED else 1
+                continue
+            wanted -= 1
+            if wanted == 1 and word not in self.program_verbs:
+                return index + 1 if word not in self.verbs else None
+            if wanted == 0:
+                return index + 1
+            index += 1
+        return None
+
     def run(self, call: Invocation) -> CommandResult:
-        operands, options, order = _words_options(call.args, _NODE_VALUED)
+        cut = self.program_tail(call.args)
+        head, tail = (call.args, ()) if cut is None else (call.args[:cut], call.args[cut:])
+        operands, options, order = _words_options(head, _NODE_VALUED)
+        operands += list(tail)
         unknown = [o for o in order if o not in _NODE_FLAGS and o not in _NODE_VALUED]
         if not operands:
             if options.keys() & {"--help", "-h", "--version", "-v", "--usage"}:
@@ -571,6 +623,14 @@ class Pnpm(Npm):
     workspace_options = ("--filter", "-F")      # pnpm -w is --workspace-root
     all_workspaces = ("--recursive", "-r")
     workspace_file = "pnpm-workspace.yaml"
+    program_verbs = frozenset({"dlx", "exec", "run", "run-script"})
+
+    @property
+    def verbs(self) -> frozenset[str]:      # type: ignore[override]
+        return frozenset(_NPM_INSTALL | _NPM_CHANGE | _NPM_SCRIPTS | _NPM_QUIET | {
+            "exec", "x", "publish", "cache", "config", "c", "set", "pkg", "audit", "dist-tag", "owner", "access",
+            "deprecate", "unpublish", "dlx", "store", "env", "setup", "server", "patch", "patch-commit", "import",
+            "fetch", "deploy", "help", "init", "create"})
 
     def subcommand(self, call, operands, options):
         sub = operands[0].known
@@ -588,7 +648,7 @@ class Pnpm(Npm):
                 "access", "deprecate", "unpublish"} or sub is None:
             return super().subcommand(call, operands, options)
         # pnpm NAME: the script NAME, or a program of a dependency.
-        return Npm.subcommand(self, call, [Arg(Text.literal("run")), *operands], options)
+        return _script_or_linter(self, call, operands, options)
 
 
 class Yarn(Npm):
@@ -596,6 +656,14 @@ class Yarn(Npm):
     a script; ``yarn global add``, ``yarn workspace NAME COMMAND``."""
     names = frozenset({"yarn"})
     registry = "https://registry.yarnpkg.com/"
+    program_verbs = frozenset({"dlx", "exec", "run"})
+
+    @property
+    def verbs(self) -> frozenset[str]:      # type: ignore[override]
+        return frozenset(_NPM_CHANGE | _NPM_QUIET | {
+            "add", "install", "global", "workspace", "workspaces", "dlx", "npm", "upgrade-interactive", "publish",
+            "cache", "config", "set", "audit", "dist-tag", "owner", "access", "unpublish", "exec", "run", "test",
+            "start", "stop", "restart", "x", "help", "init", "create", "plugin", "constraints", "version"})
 
     def run(self, call):
         operands, options, order = _words_options(call.args, _NODE_VALUED)
@@ -630,7 +698,22 @@ class Yarn(Npm):
             if sub == "add" and len(operands) == 1:
                 return broken(call, "Missing list of packages to add to your project")
             return super().subcommand(call, operands, options)
-        return Npm.subcommand(self, call, [Arg(Text.literal("run")), *operands], options)
+        return _script_or_linter(self, call, operands, options)
+
+
+def _script_or_linter(tool: Npm, call: Invocation, operands: list[Arg], options: dict[str, list[Arg | None]]
+                      ) -> CommandResult:
+    """``pnpm NAME`` / ``yarn NAME``: the script NAME of package.json, else
+    the program NAME of the dependencies; a linter or formatter is modeled."""
+    program = linter_program(operands[0].known)
+    if program is not None:
+        try:
+            scripts, unknown = _scripts(call, [])
+        except _NoPackage:
+            scripts, unknown = {}, False
+        if not unknown and scripts is not None and operands[0].known not in scripts:
+            return _done(call, [], then=argv_run((Arg(Text.literal(program)), *operands[1:])))
+    return Npm.subcommand(tool, call, [Arg(Text.literal("run")), *operands], options)
 
 
 # pip, twine --------------------------------------------------------------------------------------
@@ -818,11 +901,14 @@ _MAKE_FLAGS = {"-k", "--keep-going", "-s", "--silent", "--quiet", "-n", "--dry-r
                "--touch", "-h", "--help", "-v", "--version", "-j", "--jobs"}
 
 
-class Make:
-    """``make [TARGET...]``: runs the recipes of the Makefile, shell code
-    that is not analyzed (execution.code-unavailable: possible when the
-    Makefile's content is not known). ``-n`` and ``-q`` only print or test."""
+class WindowsMake:
+    """``make [TARGET...]`` on Windows: runs the recipes of the Makefile with
+    sh.exe when one is on PATH, else cmd: which is not known, so the recipes
+    are code that is not analyzed (execution.code-unavailable: possible when
+    the Makefile's content is not known). ``-n`` and ``-q`` only print or
+    test. On POSIX systems make is :mod:`.make`."""
     names = frozenset({"make", "gmake", "mingw32-make"})
+    platform = "windows"
 
     def run(self, call: Invocation) -> CommandResult:
         args = []
@@ -1162,10 +1248,6 @@ class WindowsPytest(Pytest):
     platform = "windows"
 
 
-class WindowsMake(Make):
-    platform = "windows"
-
-
 class WindowsConda(Conda):
     platform = "windows"
 
@@ -1176,4 +1258,4 @@ class WindowsDotnet(Dotnet):
 
 WINDOWS = (WindowsNpm(), WindowsNpx(), WindowsPnpm(), WindowsYarn(), WindowsPip(), WindowsTwine(), WindowsPytest(),
            WindowsMake(), WindowsConda(), WindowsDotnet())
-POSIX = (Npm(), Npx(), Pnpm(), Yarn(), Pip(), Twine(), Pytest(), Make(), Conda(), Dotnet(), Pacman())
+POSIX = (Npm(), Npx(), Pnpm(), Yarn(), Pip(), Twine(), Pytest(), Conda(), Dotnet(), Pacman())

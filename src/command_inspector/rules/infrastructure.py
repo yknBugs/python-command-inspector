@@ -1,5 +1,5 @@
 """infrastructure.*: what infrastructure tools (aws, gcloud, gsutil, az,
-terraform, tofu, pulumi) do to cloud resources and to their own settings,
+terraform, tofu, pulumi, kubectl, helm, Slurm) do to cloud and cluster resources and to their own settings,
 from ``InfraTarget`` effects (``commands/infrastructure.py``), as github.*
 for gh. A read or a change is sensitive when the policy's infrastructure
 lists match it, and so is a destroy (aws iam delete-role,
@@ -16,16 +16,17 @@ from .execution import _Found
 from .report import Finding
 
 _TEXTS = {
-    "resource.read": ("Reads cloud resources: {what}", "It reads the state of cloud resources or infrastructure "
-                      "(a list, a description, a plan or a dry run) and changes nothing."),
-    "resource.sensitive-read": ("Reads sensitive cloud data: {what}", "It reads what grants access: a secret, a "
+    "resource.read": ("Reads cloud or cluster resources: {what}", "It reads the state of cloud or cluster resources or "
+                      "infrastructure (a list, a description, a plan, a job queue or a dry run) and changes nothing."),
+    "resource.sensitive-read": ("Reads sensitive cloud or cluster data: {what}", "It reads what grants access: a secret, a "
                                 "key, credentials or a token a service hands out, or who may do what."),
-    "resource.change": ("Changes cloud resources: {what}", "It creates or changes real resources in the cloud "
-                        "account: they may cost money, and others see the change."),
-    "resource.sensitive-change": ("Changes access to cloud resources: {what}", "It changes who or what may "
+    "resource.change": ("Changes cloud or cluster resources: {what}", "It creates or changes real resources in the cloud "
+                        "account or cluster (a deployment, a release, a job): they may cost money or compute time, "
+                        "and others see the change."),
+    "resource.sensitive-change": ("Changes access to cloud or cluster resources: {what}", "It changes who or what may "
                                   "reach the account's resources: identities, permissions, policies, secrets, "
                                   "keys or network exposure."),
-    "resource.destroy": ("Destroys cloud resources: {what}", "It deletes real resources and, often, their data; "
+    "resource.destroy": ("Destroys cloud or cluster resources: {what}", "It deletes real resources (or cancels jobs) and, often, their data; "
                          "what it deletes may not be recoverable."),
     "config.read": ("Reads an infrastructure tool's setting: {what}", "It reads the tool's own settings."),
     "config.sensitive-read": ("Reads infrastructure credentials: {what}", "It shows a credential or token the "

@@ -274,7 +274,7 @@ def test_cmd_is_the_android_program_on_posix_and_the_shell_on_windows():
 
 
 @pytest.mark.parametrize("line", ["dumpsys vendor.custom frob", "dumpsys batterystats --frob", "dumpsys --frob",
-                                  "logcat --frob", "getprop --frob", "cmd activity start-activity x",
+                                  "logcat --frob", "getprop --frob", "cmd activity frob", "am start --frob x",
                                   "cmd wifi frob"])
 def test_forms_of_device_programs_not_modeled_are_unknown_options(line):
     assert "execution.unknown-option" in rules(line)
@@ -296,3 +296,44 @@ def test_on_windows_adb_shell_cmd_is_the_device_program(line, expected, shell):
     windows = Analyzer(evidence=MemoryEvidence({"C:\\w": None}, style=PathStyle.WINDOWS))
     findings = windows.analyze_report(line, "C:\\w", shell=shell).findings
     assert [(f.rule, f.data["labels"]) for f in findings] == [(expected, ["remote"])]
+
+
+@pytest.mark.parametrize("line, rule, what", [
+    ("am start -n com.x/.Main", "android.app-start", "app com.x"),
+    ("am start-activity -W -n com.x/.Main --es key val", "android.app-start", "app com.x"),
+    ("am startservice -n com.x/.Sync", "android.app-start", "service of com.x"),
+    ("am broadcast -a com.x.PING -p com.x", "android.app-start", "broadcast to com.x"),
+    ("am instrument -w com.x.test/androidx.test.runner.AndroidJUnitRunner", "android.app-start",
+     "instrumentation of com.x.test"),
+    ("am start -a android.intent.action.VIEW -d https://example.com", "android.app-start",
+     "an app for the intent android.intent.action.VIEW"),
+    ("monkey -p com.x -v 500", "android.app-start", "app (random events) com.x"),
+    ("monkey 100", "android.app-start", "every app (random events)"),
+    ("am force-stop com.x", "android.app-stop", "app com.x"),
+    ("am kill com.x", "android.app-stop", "background processes of com.x"),
+    ("cmd activity force-stop com.x", "android.app-stop", "app com.x"),
+    ("am get-current-user", "android.settings-read", "activity manager state get-current-user"),
+    ("am set-debug-app -w com.x", "android.settings-change", "activity manager (set-debug-app) com.x"),
+], ids=lambda value: value.replace(" ", "_")[:28] if isinstance(value, str) and " " in value else None)
+def test_am_starts_and_stops_apps(line, rule, what):
+    assert [(f.rule, f.data["values"]) for f in findings(line)] == [(rule, [what])]
+
+
+def test_am_start_s_stops_the_app_first():
+    assert rules("am start -S -n com.x/.Main") == ["android.app-start", "android.app-stop"]
+
+
+@pytest.mark.parametrize("line, rule", [
+    ("adb shell am start -n com.x/.Main", "android.app-start"),
+    ("adb -s emulator-5554 shell am force-stop com.x", "android.app-stop"),
+    ("adb shell monkey -p com.x 10", "android.app-start"),
+    ("adb shell cmd activity start-activity -n com.x/.Main", "android.app-start"),
+], ids=["am-start", "am-force-stop", "monkey", "cmd-activity"])
+def test_adb_starts_and_stops_apps_on_the_device(line, rule):
+    [finding] = findings(line)
+    assert finding.rule == rule and finding.data["remote_kind"] == "android"
+
+
+@pytest.mark.parametrize("line", ["am force-stop", "am instrument -w"], ids=["force-stop", "instrument"])
+def test_am_without_a_package_is_broken(line):
+    assert rules(line) == ["execution.broken"]

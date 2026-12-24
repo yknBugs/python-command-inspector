@@ -79,13 +79,14 @@ Three properties keep the report useful rather than noisy:
 | Writes and redirections | `Set-Content`, `> file`, `sed -i`, `chmod`, `chown`, `setfacl`, `attrib` |
 | Execution and privilege | `sudo`, `su`, `Start-Process -Verb RunAs`, interpreter and script invocation |
 | Remote execution | `ssh HOST CMD`, `docker exec C CMD`, `adb shell CMD`, `wsl -d NAME CMD`, `rish`; downloaded code run by `curl … \| bash` |
-| Android | `pm` install/uninstall/clear, `settings put/delete`, `appops set`, permissions and security settings |
+| Android | `pm` install/uninstall/clear, `settings put/delete`, `appops set`, `am start`/`force-stop`, `monkey`, permissions and security settings |
 | Network and data movement | `curl`, `wget`, `Invoke-WebRequest`, `scp`, `rsync`, clones, uploads |
 | Credentials | `--password`, `Authorization:` headers, URL userinfo, secret-shaped literals |
 | Git and GitHub | force-push, history rewrites, sensitive config keys, `gh` remote and auth operations |
 | Packages, services, disks, power | installs and uninstalls across language and system package managers, `systemctl`/`systemd`, mounts, registry, raw devices, Windows storage cmdlets, shutdown/reboot, and PowerShell `-WhatIf` previews |
-| Cloud and infrastructure | AWS/GCP/Azure CLI reads, changes and credential operations; Terraform and Pulumi plans, applies and destroys |
-| SQL | DDL and DML blast radius without connecting to a database |
+| Cloud, cluster and infrastructure | AWS/GCP/Azure CLI reads, changes and credential operations; Terraform and Pulumi plans, applies and destroys; `kubectl`, Helm and Slurm reads, changes, jobs and deletions |
+| SQL and Redis | DDL and DML blast radius without connecting to a database; `redis-cli` reads, writes, deletes and ACL changes (keys rather than rows) |
+| Archives and development tools | `tar`/`unzip`/`7z` extraction and creation, `make` recipes, Vite dev servers and builds, linters and formatters |
 | Content | prompt-injection text read from files, obfuscated payloads, written scripts |
 | Environment | variables changed or persisted, caller values printed to the terminal |
 
@@ -137,6 +138,21 @@ script that would not parse is `content.written-source-syntax-error`. Code passe
 interpreter is analysed the same way; code that cannot be read is an `execution.code-unavailable`
 finding, not an assumption that it is harmless.
 
+Archives are read and written as files; extraction is a write of its target folder. When an
+archive command permits entries to leave that folder (`tar -P`, `unzip -:`, `7z -spf`), the low
+`file.write.unresolved-extraction` finding says the entries themselves were not inspected and their
+final destinations cannot be known. Linters and formatters read and rewrite the files they name;
+their plugins, hooks and init code are `execution.code-unavailable`. A formatter preserves known
+code, while a fixer that may reorder or rewrite it leaves later code unanalysable. `make` reads the
+Makefile, follows variables, functions, includes and conditions, and analyses the recipes with the
+known shell; a Makefile or shell it cannot inspect is `execution.code-unavailable`.
+
+`redis-cli` commands are reported by the `sql.*` rules, with Redis keys in place of table rows:
+named-key writes, bulk changes of unknown keys, `FLUSHDB`/`FLUSHALL`, ACL changes, and Lua or
+server commands that cannot be inspected. Vite's `--host` dev server is a local listener
+(`network.request`); a build directory outside the workspace is a file write, and `--emptyOutDir`
+also deletes the previous contents there.
+
 ### Remote machines and Android
 
 `ssh HOST CMD`, `adb shell CMD`, `docker exec CONTAINER CMD` and `wsl -d NAME CMD` run code
@@ -146,11 +162,14 @@ claimed. Its findings carry `remote_run: true`, `remote_kind` (`ssh`, `container
 `wsl`) and `remote_target` (the host, container, image, device serial or WSL distribution), so a
 report never suggests the effect happened locally.
 
-Android's `pm`, `settings` and `appops` services are modelled directly. Installing, uninstalling,
-clearing or disabling an app, granting or revoking a permission, and changing a setting are
-`android.*` findings; whether a changed setting is an ordinary setting, a security protection or a
-permission comes from the policy's Android lists. `adb shell` runs them on the device and adds the
-remote markers above.
+`kubectl exec` and `kubectl run` likewise analyse the command in the container (or new container)
+it targets; `kubectl cp` reports which side of the copy reads or writes a file.
+
+Android's `pm`, `settings`, `appops` and Activity Manager services are modelled directly. Installing,
+uninstalling, clearing, disabling, starting or stopping an app, granting or revoking a permission,
+and changing a setting are `android.*` findings; whether a changed setting is an ordinary setting,
+a security protection or a permission comes from the policy's Android lists. `adb shell` runs them
+on the device and adds the remote markers above.
 
 DiskPart scripts whose content is known (from `/s FILE` or piped input) are read as programs:
 `select disk`/`select volume` decides the target of `clean`, `format`, `assign` and the other
@@ -241,7 +260,7 @@ A clean analysis still returns a complete report, with `num_findings` 0 and an e
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.8.0', 'rule_catalog_version': '2.40.0',
+{'schema_version': '2.0', 'analyzer_version': '2.9.0', 'rule_catalog_version': '2.43.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -318,8 +337,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.8.0",
-  "rule_catalog_version": "2.40.0",
+  "analyzer_version": "2.9.0",
+  "rule_catalog_version": "2.43.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [

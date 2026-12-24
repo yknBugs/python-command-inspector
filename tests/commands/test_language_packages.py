@@ -83,7 +83,7 @@ DELETE = "file.delete.outside-workspace"
     ("uv sync", [INSTALL]), ("uv add requests", [INSTALL]), ("uv remove requests", [UNINSTALL]), ("uv lock", [CHANGE]),
     ("uv tree", []), ("uv pip install torch", [INSTALL]), ("uv pip list", []), ("uv tool install ruff", [INSTALL]),
     ("uv run -- rm -rf /etc/x", [DELETE]),
-    ("uv run --with rich true", [INSTALL]), ("uvx ruff check --fix", [CODE]), ("uv tool run ruff check", [CODE]),
+    ("uv run --with rich true", [INSTALL]), ("uvx cowsay hi", [CODE]), ("uv tool run cowsay", [CODE]),
     # composer
     ("composer install", [INSTALL]), ("composer require monolog/monolog", [INSTALL]),
     ("composer remove monolog/monolog", [UNINSTALL]), ("composer show", []), ("composer dump-autoload", [CHANGE]),
@@ -152,7 +152,7 @@ def test_powershell_finds_a_path_command_with_its_extension():
 def test_a_script_of_package_json_is_analyzed():
     assert "file.delete.critical" in rules("bun run clean")             # rm -rf /etc
     assert rules("bun clean") == rules("bun run clean")
-    assert rules("bun run dev") == ["execution.unknown-name"]       # vite
+    assert rules("bun run dev") == []       # vite: a server on localhost
 
 
 def test_a_task_names_the_task():

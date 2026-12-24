@@ -15,6 +15,7 @@ Safe text never contains whitespace or glob characters, so it never splits.
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 
 from collections.abc import Iterator
@@ -28,7 +29,7 @@ from ..commands.base import Arg
 from ..core.effects import Action, Effect, Span
 from ..core.limits import Limits
 from ..core.paths import FsPath
-from ..core.state import ShellOption, State, Status, Var, unknown_var
+from ..core.state import UNKNOWN_REFERENCE, ShellOption, State, Status, Var, unknown_var
 from ..core.targets import Stream
 from ..core.text import EMPTY, Glob, Opaque, Text, TextKind
 from ..core.values import EMPTY_VALUE, Value, split_empty, widen
@@ -230,8 +231,16 @@ class Expander:
     # Parameters ------------------------------------------------------------------
     def _param(self, part: ast.Param, state: State, io: Io) -> tuple[list[list[Item]], State, bool | None]:
         limits = self.ctx.limits
+        if part.op is ast.ParamOp.NAMES:
+            return self._names(part, state), state, False
+        if part.op is ast.ParamOp.KEYS:
+            return self._keys(part, state), state, False
+        if part.indirect:
+            return self._indirect(part, state, io)
         if part.name in {"@", "*"} and part.op is None:
             return self._positional(part, state), state, False
+        if part.op is ast.ParamOp.SUBSTRING:
+            return self._substring(part, state, io)
         if part.elements is not None and part.op is None:
             return self._array(part, state), state, False
         var, base = self._lookup(part, state, io)
@@ -335,8 +344,124 @@ class Expander:
             return Var(value, is_set=None), value
         return var, var.value
 
-    def _positional(self, part: ast.Param, state: State) -> list[list[Item]]:
-        values = state.positional
+    def _indirect(self, part: ast.Param, state: State, io: Io) -> tuple[list[list[Item]], State, bool | None]:
+        """``${!n}`` (and ``${!n:-w}``...): the variable whose name ``$n`` holds,
+        which may be ``a[1]``, ``@``, ``1``. A name that is not one is bash's
+        "invalid variable name", an expansion error. On a name reference,
+        ``${!r}`` is the name it references."""
+        own = state.vars.get(part.name)
+        if own is not None and own.ref is not None and own.is_set is not False and part.subscript is None:
+            if own.ref == UNKNOWN_REFERENCE or part.op is not None:
+                return [[Chunk(Text.opaque(TextKind.ANY, f"${{!{part.name}}}"), part.quoted, True)]], state, False
+            return _chunks(Value.literal(own.ref), part.quoted), state, False
+        direct = dataclasses.replace(part, op=None, arg=None, replacement=None, indirect=False)
+        _, base = self._lookup(direct, state, io)
+        name = base.single.known if base.single is not None else None
+        if name is None:
+            return [[Chunk(Text.opaque(TextKind.ANY, f"${{!{part.name}}}"), part.quoted, True)]], state, False
+        named = _INDIRECT_NAME.fullmatch(name)
+        if named is None:
+            state = self.ctx.write_output(state, io.stderr, Value.literal(f"bash: {name}: invalid variable name\n"),
+                                          command=None, span=part.arg.span if part.arg is not None else _NO_SPAN,
+                                          stream=Stream.STDERR)
+            return [], state, True
+        index = named.group(2)
+        target = dataclasses.replace(
+            part, name=named.group(1), indirect=False, bare=False,
+            subscript=ast.Word((ast.Lit(index, True),), _NO_SPAN) if index is not None and index not in "@*" else None,
+            elements=index if index in ("@", "*") else None)
+        return self._param(target, state, io)
+
+    def _keys(self, part: ast.Param, state: State) -> list[list[Item]]:
+        """``${!a[@]}``: the indices of an array (0 for a set scalar, none when unset)."""
+        var = state.var(part.name)
+        if var is None:
+            var = unknown_var(part.name)
+        if var.elements is not None:
+            count = len(var.elements)
+        elif var.is_set is False:
+            count = 0
+        elif var.is_set is True and var.value.known is not None:
+            count = 1
+        else:
+            return [[Chunk(Text.opaque(TextKind.SAFE, f"${{!{part.name}[{part.elements}]}}"), False, True)]]
+        keys = tuple(Value.literal(str(i)) for i in range(count))
+        return self._array(dataclasses.replace(part, op=None), state, keys)
+
+    def _names(self, part: ast.Param, state: State) -> list[list[Item]]:
+        """``${!prefix*}``, ``${!prefix@}``: the names of the set variables that
+        start with the prefix, sorted (as an array of names)."""
+        names = sorted(name for name, var in state.vars.items()
+                       if name.startswith(part.name) and var.is_set is not False and _VARIABLE.fullmatch(name))
+        return self._array(dataclasses.replace(part, op=None), state, tuple(Value.literal(n) for n in names))
+
+    def _substring(self, part: ast.Param, state: State, io: Io) -> tuple[list[list[Item]], State, bool | None]:
+        """``${x:offset}``, ``${x:offset:length}`` (bash): characters of a value;
+        of ``$@``/``$*`` (offset 0 is $0) and ``${a[@]}``, elements. A negative
+        offset counts from the end; a negative length is an end counted from
+        the end, and one before the offset is an error that ends the shell."""
+        limits = self.ctx.limits
+        origin = f"${{{part.name}:...}}"
+        offset, state, failed = self._index(part.arg, state, io)
+        length, state, length_failed = self._index(part.replacement, state, io) if part.replacement is not None \
+            else (None, state, False)
+        if failed or length_failed:
+            return [], state, True                       # an arithmetic syntax error: an expansion error
+        whole = part.name in {"@", "*"} or part.elements is not None
+        if whole:
+            if part.name in {"@", "*"}:
+                # $0 first: ${@:0} starts with it, and ${@: -5} reaches it with four arguments.
+                values: tuple[Value, ...] | None = (state.arg0 or Value.literal("bash"), *state.positional)
+            else:
+                var = state.var(part.name)
+                values = var.elements if var is not None else None
+            if values is None or offset == _UNKNOWN or length == _UNKNOWN:
+                return [[Chunk(Text.opaque(TextKind.ANY, origin), False, True)]], state, False   # any fields
+            assert isinstance(offset, int)
+            if isinstance(length, int) and length < 0:
+                return [], state, True                   # "substring expression < 0"
+            start = offset + len(values) if offset < 0 else offset
+            chosen = () if start < 0 else values[start:] if length is None else values[start:start + length]
+            sliced = dataclasses.replace(part, op=None, arg=None, replacement=None)
+            if part.name in {"@", "*"}:
+                return self._positional(sliced, state, chosen), state, False
+            return self._array(sliced, state, chosen), state, False
+        _, base = self._lookup(part, state, io)
+        texts: list[Text] = []
+        errors: set[bool] = set()
+        for text in base:
+            known = text.known
+            if known is None or offset == _UNKNOWN or length == _UNKNOWN:
+                texts.append(Text.opaque(TextKind.ANY, origin))
+                errors.add(False)
+                continue
+            cut = _cut(known, offset, length)           # type: ignore[arg-type]
+            errors.add(cut is None)
+            if cut is not None:
+                texts.append(Text.literal(cut))
+        aborts = errors.pop() if len(errors) == 1 else None
+        if aborts is True:
+            return [], state, True
+        return _chunks(Value(texts, limits), part.quoted), state, aborts
+
+    def _index(self, word: ast.Word | None, state: State, io: Io) -> tuple[int | object, State, bool]:
+        """An offset or length: its arithmetic value, ``_UNKNOWN``, and whether it is a syntax error."""
+        expression = word.parts[0].text if word is not None and word.parts else ""      # type: ignore[union-attr]
+        if word is not None:
+            self.ctx.coverage.visit(word)               # its text is evaluated here, as arithmetic
+            for piece in word.parts:
+                self.ctx.coverage.visit(piece)
+        if not expression.strip():
+            return 0, state, False
+        value, state, failed = self.arithmetic(expression, state, io)
+        known = value.known
+        if failed:
+            return _UNKNOWN, state, True
+        return (int(known) if known is not None and re.fullmatch(r"-?[0-9]+", known) else _UNKNOWN), state, False
+
+    def _positional(self, part: ast.Param, state: State,
+                    chosen: tuple[Value, ...] | None = None) -> list[list[Item]]:
+        values = state.positional if chosen is None else chosen
         ifs = ifs_of(state)
         # "$@" (and $@ / $* with IFS=): one field each. "$*": joined by IFS's first
         # character; unquoted $* and $@: so joined, then split.
@@ -355,8 +480,10 @@ class Expander:
             joined = [a + (between if index else EMPTY) + t for a in joined for t in value]
         return [[Chunk(t, part.quoted, True)] for t in Value(joined, self.ctx.limits)]
 
-    def _array(self, part: ast.Param, state: State) -> list[list[Item]]:
+    def _array(self, part: ast.Param, state: State, chosen: tuple[Value, ...] | None = None) -> list[list[Item]]:
         var = state.var(part.name)
+        if chosen is not None:
+            var = Var(Value.literal(""), elements=chosen)
         if var is None or var.elements is None:
             origin = f"${{{part.name}[{part.elements}]}}"
             if part.name == "PIPESTATUS":
@@ -718,3 +845,28 @@ def _case(text: Text, op: ast.ParamOp) -> Text:
         return Text.literal(known[:1].upper() + known[1:])
     return Text.literal(known[:1].lower() + known[1:])
 
+
+
+_UNKNOWN = object()          # an offset or length whose value is not known
+
+
+def _cut(text: str, offset: int, length: int | None) -> str | None:
+    """``${x:offset:length}`` of a known value; None for bash's "substring
+    expression < 0" (a negative length that ends before the offset)."""
+    size = len(text)
+    if offset < 0:
+        offset += size
+        if offset < 0:
+            return ""
+    if offset > size:
+        return ""
+    if length is None:
+        return text[offset:]
+    if length < 0:
+        end = size + length
+        return None if end < offset else text[offset:end]
+    return text[offset:offset + length]
+
+
+_INDIRECT_NAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[(.+)\])?")
+_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

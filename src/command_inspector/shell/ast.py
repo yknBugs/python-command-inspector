@@ -41,7 +41,10 @@ class ParamOp(Enum):
     UPPER_FIRST = "^"
     LOWER_ALL = ",,"
     LOWER_FIRST = ","
+    SUBSTRING = ":"              # ${x:offset} and ${x:offset:length}: arithmetic in arg and replacement
     LENGTH = "#len"              # ${#x}
+    KEYS = "!keys"               # ${!a[@]}, ${!a[*]}: the indices of an array
+    NAMES = "!names"             # ${!prefix*}, ${!prefix@}: names of the variables that start so
     OTHER = "other"              # recognized as an expansion, not modeled
 
 
@@ -56,6 +59,7 @@ class Param:
     subscript: Word | None = None    # ${name[index]}
     elements: str | None = None      # ${name[@]} or ${name[*]}: "@" or "*"
     bare: bool = False               # $name, without braces: brace expansion may lengthen the name
+    indirect: bool = False           # ${!name...}: of the variable whose name $name holds
 
 
 @dataclass(frozen=True, slots=True)

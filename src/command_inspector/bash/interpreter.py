@@ -43,6 +43,8 @@ class BashInterpreter:
         self.parser = parser
         self.nested = nested          # (shell, source, state, io, span, ...): bash -c, scripts
         self.expander = Expander(self)
+        # $(< f) bodies, which write the file's content; kept so that an id is never reused for another node.
+        self._copied: dict[int, ast.Node] = {}
         self.frames: list = []        # running function calls (shell/recursion.py)
         # The prefix assignments of the running builtin: in effect while it runs,
         # so the command that time or command starts gets them ("X=1 command cmd").
@@ -256,6 +258,8 @@ class BashInterpreter:
             state = self.ctx.unknown(state, UnknownReason.BUDGET_EXCEEDED, "nesting depth", None)
             return Value.opaque(TextKind.ANY, "command substitution"), state
         buffer = self.ctx.new_id()
+        if _copies_a_file(body):
+            self._copied[id(body)] = body
         self.ctx.depth += 1
         try:
             outcome = self.subshell(body, state, io.with_fd(1, BufferSink(buffer)))
@@ -667,6 +671,12 @@ class BashInterpreter:
             outcome = outcome.map(lambda s: self._exec_redirects(s, io, opened.io, opened.files))
             return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
         state, io = opened.state, opened.io
+        if self._copied.get(id(node)) is node:
+            # $(< f): bash writes the file's content instead of running a command (bash's cat_file).
+            state = self.ctx.write_output(state, io.stdout, io.stdin.content, command=None, span=node.span,
+                                          stream=Stream.STDOUT)
+            outcome = self.close_redirects(Outcome.of(state, Status.SUCCESS), opened.files)
+            return Outcome(outcome.ok, outcome.fail, (*jumps, *outcome.jumps))
         protected = [a.name for a, _, _ in assignments if (var := state.var(a.name)) is not None and var.readonly]
         if protected and any(vectors):
             # "UID=0 cmd": the assignment fails and the command does not run.
@@ -1696,3 +1706,11 @@ def _bare_exec(vector) -> bool:  # type: ignore[no-untyped-def]
     while len(words) > 1 and words[0] in ("command", "builtin"):
         words = words[1:]
     return words == ["exec"]
+
+
+def _copies_a_file(body: ast.Node) -> bool:
+    """``$(< f)``, ``$(0< f)``: one command of nothing but one input
+    redirection. Anything more (``$(< f 2>/dev/null)``, ``$(< f; echo)``)
+    is an ordinary command with no name, which outputs nothing."""
+    return isinstance(body, ast.SimpleCommand) and not body.assignments and not body.words and \
+        len(body.redirects) == 1 and body.redirects[0].op is ast.RedirectOp.READ and body.redirects[0].fd in (None, 0)

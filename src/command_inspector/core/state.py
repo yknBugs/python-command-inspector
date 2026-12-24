@@ -15,6 +15,7 @@ import itertools
 import operator
 
 import fnmatch
+import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,14 @@ class Var:
     readonly: bool | None = False   # None: read-only on some paths only
     is_set: bool | None = True    # None: set on some paths only
     elements: tuple[Value, ...] | None = None
+    # A name reference (declare -n): the variable it stands for, "" before one is given
+    # (declare -n r), UNKNOWN_REFERENCE when not known; None: an ordinary variable.
+    ref: str | None = None
+
+
+UNKNOWN_REFERENCE = "\x00unknown"
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_REFERENCE_HOPS = 8          # bash follows a chain of name references this far
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,7 +321,39 @@ class State:
     taint: Any = field(default=None, compare=False)
 
     # Variables ------------------------------------------------------------
+    def target(self, name: str) -> str:
+        """The variable ``name`` stands for: itself, or what its name
+        references lead to (``UNKNOWN_REFERENCE`` when one is not known)."""
+        for _ in range(_REFERENCE_HOPS):
+            var = self.vars.get(name)
+            if var is None or not var.ref or var.is_set is False:
+                return name
+            name = var.ref
+            if name == UNKNOWN_REFERENCE:
+                return name
+        return name
+
+    def _last_reference(self, name: str) -> Var | None:
+        """The last name reference on the way from ``name`` to an unknown target."""
+        last = None
+        for _ in range(_REFERENCE_HOPS):
+            var = self.vars.get(name)
+            if var is None or not var.ref or var.is_set is False:
+                return None
+            last, name = var, var.ref
+            if name == UNKNOWN_REFERENCE:
+                return last
+        return None
+
     def var(self, name: str) -> Var | None:
+        """The variable ``name`` stands for, through name references. With an
+        unknown target, what was last assigned through the reference (kept
+        on it), else any value."""
+        last = self._last_reference(name)
+        name = self.target(name)
+        if name == UNKNOWN_REFERENCE:
+            return Var(last.value if last is not None else Value.opaque(TextKind.ANY, "a referenced variable"),
+                       is_set=None, elements=last.elements if last is not None else None)
         found = self.vars.get(name)
         if found is not None and self.recency is not None:
             self.recency.touch(name)
@@ -341,7 +382,22 @@ class State:
     def assign(self, name: str, value: Value, *, exported: bool | None = None, readonly: bool | None = None,
                elements: tuple[Value, ...] | None = None, force: bool = False) -> State:
         """``force``: the caller has already applied its shell's rules
-        (PowerShell's Set-Variable -Force overrides ReadOnly)."""
+        (PowerShell's Set-Variable -Force overrides ReadOnly). Through a name
+        reference the variable it stands for changes; with an unknown one,
+        which is not known: nothing tracked changes."""
+        own = self.vars.get(name)
+        if own is not None and own.ref == "" and own.is_set is not False:
+            # declare -n r; r=t: the first assignment gives the reference its variable.
+            known = value.single.known if value.single is not None else None
+            return self._with_var(name, replace(own, value=value, ref=known if known and _NAME.fullmatch(known)
+                                                else UNKNOWN_REFERENCE))
+        last = self._last_reference(name)
+        name = self.target(name)
+        if name == UNKNOWN_REFERENCE:
+            # Some variable changes (which, not known); reading through the reference gives the value.
+            assert last is not None
+            holder = next(n for n, v in self.vars.items() if v is last)
+            return self._with_var(holder, replace(last, value=value, elements=elements))
         old = self.vars.get(name)
         if force:
             pass
@@ -362,6 +418,9 @@ class State:
         """The same state on the run where variable ``name`` held ``text``
         (one of its alternatives): attributes are kept, only the value is
         narrowed. Used after a command ran once per alternative."""
+        name = self.target(name)
+        if name == UNKNOWN_REFERENCE:
+            return self
         old = self.vars.get(name) or unknown_var(name)
         if old.value.single == text:
             return self
@@ -370,10 +429,14 @@ class State:
     def maybe_readonly(self, name: str) -> State:
         """Variable ``name`` became read-only on some paths only (an option
         that is not known): a later assignment may or may not change it."""
+        name = self.target(name)
         old = self.vars.get(name)
         return self if old is None or old.readonly is True else self._with_var(name, replace(old, readonly=None))
 
     def set_attributes(self, name: str, *, exported: bool | None = None, readonly: bool | None = None) -> State:
+        name = self.target(name)
+        if name == UNKNOWN_REFERENCE:
+            return self
         old = self.vars.get(name)
         if old is None:
             # Declared without a value: it holds whatever it held before.
@@ -382,8 +445,23 @@ class State:
                       readonly=old.readonly if readonly is None else readonly)
         return self._with_var(name, var)
 
-    def unset(self, name: str) -> State:
+    def unset(self, name: str, *, reference: bool = False) -> State:
+        """``unset NAME`` unsets what a name reference stands for; ``unset -n``
+        (``reference``) the reference itself."""
+        if not reference:
+            name = self.target(name)
+            if name == UNKNOWN_REFERENCE:
+                return self
         return self._with_var(name, Var(EMPTY_VALUE, is_set=False))
+
+    def reference(self, name: str, target: str, *, readonly: bool | None = None) -> State:
+        """``declare -n NAME=TARGET``: NAME stands for TARGET from now on."""
+        old = self.vars.get(name)
+        return self._with_var(name, Var(Value.literal(target) if target != UNKNOWN_REFERENCE else
+                                        Value.opaque(TextKind.ANY, f"name reference {name}"),
+                                        old.exported if old else False,
+                                        readonly if readonly is not None else (old.readonly if old else False),
+                                        True, None, target))
 
     def environment(self) -> dict[str, Value]:
         """Exported variables, as a child process would inherit them."""
@@ -494,8 +572,9 @@ def join_states(a: State | None, b: State | None, limits: Limits) -> State | Non
         elements = None
         if left.elements is not None and right.elements is not None and len(left.elements) == len(right.elements):
             elements = tuple(x.join(y, limits) for x, y in zip(left.elements, right.elements))
+        ref = left.ref if left.ref == right.ref else (UNKNOWN_REFERENCE if left.ref or right.ref else None)
         vars[name] = Var(left.value.join(right.value, limits), left.exported or right.exported,
-                         left.readonly if left.readonly == right.readonly else None, is_set, elements)
+                         left.readonly if left.readonly == right.readonly else None, is_set, elements, ref)
     functions = {name: body for name, body in a.functions.items() if b.functions.get(name, body) == body}
     functions.update({name: body for name, body in b.functions.items() if name not in a.functions})
     buffers = {}

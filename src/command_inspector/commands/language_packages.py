@@ -352,9 +352,10 @@ class ToolModel:
             return self.done(call, options, effects + [_package("package-change", t.subject, packages[:3],
                                                                   verb or t.manifest)])
         if kind == FORMAT:
+            # fmt keeps what the code does; fix (cargo fix, go fix) changes it.
             return self.done(call, options, [Effect(Action.WRITE, call.paths.target(Text.literal(".")),
                                                     Value.opaque(TextKind.ANY, "formatted files"), recursive=True,
-                                                    clobbers=False)])
+                                                    clobbers=False, keeps_meaning=verb == "fmt")])
         if kind == PUBLISH:
             where = packages[0].describe() if packages else "the current directory"
             return self.done(call, options, _publish(call, t, options, f"the package in {where}"))
@@ -694,6 +695,11 @@ def _uvx(call: Invocation, rest: list[Arg], options) -> CommandResult:
     effects = _downloads(call, [source] if source is not None else program[:1], runs_code=True)
     effects += _index_downloads(call, options, ("-i", "--index-url", "--extra-index-url", "--index",
                                                 "--default-index", "-f", "--find-links"))
+    from .packages import linter_program
+    linter = linter_program(program[0].known.split("==")[0]) if program and program[0].known else None
+    if linter is not None and source is None and not effects:
+        # A linter or formatter a model knows (uvx ruff check).
+        return _done(call, effects, then=argv_run((Arg(Text.literal(linter)), *program[1:])))
     if not any(e.action is Action.UNKNOWN for e in effects):
         effects.append(_unreadable(call, "the program of the package " + (
             source.describe() if source is not None else program[0].describe()), possible=False))

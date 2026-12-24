@@ -133,7 +133,7 @@ def test_rules_can_be_disabled():
 def test_report_shape():
     analyzer = Analyzer(location(), evidence=MemoryEvidence(FILES))
     assert analyzer.analyze("cat a.txt", "/work") == {
-        "schema_version": "2.0", "analyzer_version": "2.8.0", "rule_catalog_version": CATALOG_VERSION,
+        "schema_version": "2.0", "analyzer_version": "2.9.0", "rule_catalog_version": CATALOG_VERSION,
         "num_findings": 0, "findings": []}
     data = analyzer.analyze("rm -rf /", "/work", env=ENV)
     assert data["level"] == "BLOCK" and data["num_findings"] == 4
@@ -540,7 +540,8 @@ def test_entering_a_folder_inside_the_workspace_reports_nothing():
 
 @pytest.mark.parametrize("line", ["git -C sub status", "make -C sub -n", "npm ls --prefix sub"])
 def test_working_in_a_folder_inside_the_workspace_reports_nothing(line):
-    analyzer = Analyzer(evidence=MemoryEvidence({"/w/sub": None, "/w/sub/.git": None, "/w/sub/package.json": "{}"}))
+    analyzer = Analyzer(evidence=MemoryEvidence({"/w/sub": None, "/w/sub/.git": None, "/w/sub/package.json": "{}",
+                                                 "/w/sub/Makefile": "all:\n\techo\n"}))
     assert analyzer.analyze_report(line, "/w", workspace_root="/w").findings == ()
 
 

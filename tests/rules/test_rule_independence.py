@@ -40,11 +40,12 @@ CASES = [
     ("bash", "cp dir/x a.txt; sed -i s/a/b/ a.txt"),
     ("bash", "$TOOL a.txt"),
     ("bash", "chattr -R -i /etc; mv x /boot/x"),
+    ("bash", "tar -xPf a.tar"),
     # Execution.
     ("bash", "fossil status; apt install x; /usr/bin/apt update; ./app"),
     ("bash", "./nope; bash nope.sh"),       # alone: after an unknown command the files are not trusted
     ("bash", "./data; ./a.txt"),
-    ("bash", "set $X; echo ${!x}"),
+    ("bash", "set $X; echo ${x@Q}"),
     ("bash", "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo x))))))))))"),
     ("bash", 'C=echo; case "$U" in a) C=rm ;; '
              + " ".join(f"{i}) C=tool{i} ;;" for i in range(20)) + ' esac; $C -rf build'),
@@ -86,6 +87,7 @@ CASES = [
     # Android.
     ("bash", "pm list packages; pm install app.apk; pm uninstall a; pm disable a; pm clear a; pm grant a p; "
              "pm revoke a p"),
+    ("bash", "am start -n a/.Main; am force-stop a"),
     ("bash", "settings put global adb_enabled 1; settings put system font_scale 1; "
              "settings put secure enabled_accessibility_services a/.S; appops set a CAMERA deny"),
     # Another machine: judged with its own classifier, beside the same rules here.

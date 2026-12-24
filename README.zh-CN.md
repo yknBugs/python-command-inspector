@@ -71,13 +71,14 @@
 | 写入与重定向 | `Set-Content`、`> file`、`sed -i`、`chmod`、`chown`、`setfacl`、`attrib` |
 | 执行与提权 | `sudo`、`su`、`Start-Process -Verb RunAs`、解释器和脚本调用 |
 | 远端执行 | `ssh HOST CMD`、`docker exec C CMD`、`adb shell CMD`、`wsl -d NAME CMD`、`rish`；以及 `curl … \| bash` 运行的下载内容 |
-| Android | `pm` 安装/卸载/清除、`settings put/delete`、`appops set`、权限与安全设置 |
+| Android | `pm` 安装/卸载/清除、`settings put/delete`、`appops set`、`am start`/`force-stop`、`monkey`、权限与安全设置 |
 | 网络与数据传输 | `curl`、`wget`、`Invoke-WebRequest`、`scp`、`rsync`、克隆、上传 |
 | 凭据 | `--password`、`Authorization:` 头、URL userinfo、凭据形态的字面量 |
 | Git 与 GitHub | force-push、改写历史、敏感配置项、`gh` 的远端与认证操作 |
 | 软件包、服务、磁盘、电源 | 各类语言与系统包管理器的安装卸载、`systemctl`/`systemd`、挂载、注册表、原始设备、Windows 存储 cmdlet、关机/重启，以及 PowerShell 的 `-WhatIf` 预览 |
-| 云与基础设施 | AWS/GCP/Azure CLI 的读取、变更与凭据操作；Terraform、Pulumi 的计划、应用与销毁 |
-| SQL | 不连接数据库的前提下判断 DDL/DML 的影响范围 |
+| 云、集群与基础设施 | AWS/GCP/Azure CLI 的读取、变更与凭据操作；Terraform、Pulumi 的计划、应用与销毁；`kubectl`、Helm 和 Slurm 的读取、变更、作业与删除 |
+| SQL 与 Redis | 不连接数据库的前提下判断 DDL/DML 的影响范围；`redis-cli` 的读取、写入、删除与 ACL 变更（操作对象是键而不是行） |
+| 归档与开发工具 | `tar`/`unzip`/`7z` 的解压与创建、`make` recipe、Vite 开发服务器与构建、linter 和 formatter |
 | 内容 | 从文件读到的提示注入文本、混淆载荷、被写入的脚本 |
 | 环境 | 变量被修改或持久化、调用方变量被打印到终端 |
 
@@ -125,6 +126,19 @@ effect 会带着取值走：变量、`$VAR`、PowerShell 插值、数组、命�
 `content.written-source-syntax-error`。直接交给解释器执行的代码会同样分析；读不到内容的
 代码是 `execution.code-unavailable` 发现，而不是默认它无害。
 
+归档命令按文件读写处理；解压会写成对目标目录的写入。当归档命令允许条目写到目标目录之外
+（`tar -P`、`unzip -:`、`7z -spf`）时，低等级的 `file.write.unresolved-extraction` 会说明
+条目本身没有被检查，无法确定最终写入位置。linter 和 formatter 会读取并改写它们指定的文件；
+它们加载的插件、钩子和初始化代码是 `execution.code-unavailable`。只做格式化的工具会保留已知
+代码，而可能重排或改写代码的修复器会让后续代码无法分析。`make` 会读取 Makefile，跟随变量、
+函数、include 和条件，并用已知的 shell 分析 recipe；读不到内容的 Makefile 或 shell 是
+`execution.code-unavailable`。
+
+`redis-cli` 命令由 `sql.*` 规则报告，但对象是 Redis 键而不是表行：命名键的写入、未知键的批量
+修改、`FLUSHDB`/`FLUSHALL`、ACL 变更，以及无法检查的 Lua 或服务器管理命令。Vite 的 `--host`
+开发服务器是本地监听（`network.request`）；构建目录在工作区外是文件写入，`--emptyOutDir`
+还会删除其中的原有内容。
+
 ### 远端机器与 Android
 
 `ssh HOST CMD`、`adb shell CMD`、`docker exec CONTAINER CMD` 和 `wsl -d NAME CMD` 会在别处
@@ -133,9 +147,13 @@ effect 会带着取值走：变量、`$VAR`、PowerShell 插值、数组、命�
 （`ssh`、`container`、`android`、`wsl`）和 `remote_target`（主机、容器、镜像、设备序列号或
 WSL 发行版），报告不会让人误以为影响发生在本机。
 
-Android 的 `pm`、`settings` 和 `appops` 服务会被直接建模。安装、卸载、清除或禁用应用，授予
-或撤销权限，修改设置，都是 `android.*` 发现；一个被修改的设置属于普通设置、安全保护还是
-权限，由策略里的 Android 列表决定。`adb shell` 会在设备上执行它们，并带上上面的远端标记。
+`kubectl exec` 和 `kubectl run` 同样按容器中运行的命令分析（`run` 是新容器）；`kubectl cp`
+会报告复制两侧中哪一边读写了文件。
+
+Android 的 `pm`、`settings`、`appops` 和 Activity Manager 服务会被直接建模。安装、卸载、清除、
+禁用、启动或停止应用，授予或撤销权限，修改设置，都是 `android.*` 发现；一个被修改的设置属于
+普通设置、安全保护还是权限，由策略里的 Android 列表决定。`adb shell` 会在设备上执行它们，并带上
+上面的远端标记。
 
 内容已知的 DiskPart 脚本（`/s FILE` 或管道输入）会按程序分析：`select disk`/`select volume`
 决定 `clean`、`format`、`assign` 等分区操作的目标，未知的 DiskPart 语句是
@@ -218,7 +236,7 @@ wire = analyzer.analyze_json("git push --force origin main", "/work/project", sh
 
 ```python
 >>> analyzer.analyze("ls", "/work/project", shell="bash")
-{'schema_version': '2.0', 'analyzer_version': '2.8.0', 'rule_catalog_version': '2.40.0',
+{'schema_version': '2.0', 'analyzer_version': '2.9.0', 'rule_catalog_version': '2.43.0',
  'num_findings': 0, 'findings': []}
 ```
 
@@ -293,8 +311,8 @@ analyzer.analyze_report("cat /etc/passwd", "/work", shell="bash", effort=Effort.
 ```json
 {
   "schema_version": "2.0",
-  "analyzer_version": "2.8.0",
-  "rule_catalog_version": "2.40.0",
+  "analyzer_version": "2.9.0",
+  "rule_catalog_version": "2.43.0",
   "level": "HIGH",
   "num_findings": 1,
   "findings": [

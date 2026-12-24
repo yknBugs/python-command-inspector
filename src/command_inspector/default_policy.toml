@@ -266,9 +266,6 @@ tools = [
   ["xfs_repair", "MEDIUM", "filesystem repair"],
   ["chkdsk", "MEDIUM", "filesystem repair"],
   ["defrag", "MEDIUM", "filesystem maintenance"],
-  ["tar", "MEDIUM", "archive extraction"],
-  ["unzip", "MEDIUM", "archive extraction"],
-  ["7z", "MEDIUM", "archive extraction"],
   ["expand", "MEDIUM", "archive extraction"],
   ["shred", "MEDIUM", "irreversible deletion"],
   ["wipe", "MEDIUM", "irreversible deletion"],
@@ -293,8 +290,6 @@ tools = [
   ["fwupd", "MEDIUM", "firmware"],
   ["smartctl", "MEDIUM", "disk health"],
   ["nerdctl", "MEDIUM", "container runtime"],
-  ["kubectl", "MEDIUM", "orchestration"],
-  ["helm", "MEDIUM", "orchestration"],
   ["kubeadm", "MEDIUM", "orchestration"],
   ["minikube", "MEDIUM", "orchestration"],
   ["kind", "MEDIUM", "orchestration"],
@@ -322,7 +317,6 @@ tools = [
   ["pg_restore", "MEDIUM", "database restore"],
   ["mongodump", "MEDIUM", "database dump"],
   ["mongorestore", "MEDIUM", "database restore"],
-  ["redis-cli", "MEDIUM", "data store"],
   ["influx", "MEDIUM", "time-series store"],
   ["sqlplus", "MEDIUM", "database client"],
 ]
@@ -402,7 +396,7 @@ security_settings = [
 
 [infrastructure]
 # What makes an operation of an infrastructure tool (aws, gcloud, gsutil, az,
-# terraform, tofu, pulumi) sensitive: regular expressions searched,
+# terraform, tofu, pulumi, kubectl, oc, helm, slurm) sensitive: regular expressions searched,
 # case-insensitive, in "PROGRAM OPERATION OPTION-NAMES...", e.g.
 # "aws ssm get-parameter --name --with-decryption" or "gcloud config set
 # account". Option values are never part of it.
@@ -426,6 +420,13 @@ sensitive_resources = [
   '^az (role|ad|identity) ', '^az keyvault ', 'list-keys', ' keys (list|renew)', 'connection-string',
   'generate-sas', '^az network nsg rule (create|update)',
   '^(terraform|tofu) output .*-(raw|json)', '^pulumi stack (output|export) .*--show-secrets',
+  '^(kubectl|oc) (get|edit) (secrets?|secret/\S+)( |$).*--output',
+  '^(kubectl|oc) (create|apply|replace|patch|edit|delete|set) secrets?\b',
+  '^(kubectl|oc) (create|delete|edit|patch|replace) (cluster)?role(binding)?s?\b',
+  '^(kubectl|oc) (create|delete|edit|patch) (serviceaccount|sa)s?\b',
+  '^(kubectl|oc) create token', '^(kubectl|oc) certificate ', '^(kubectl|oc) auth reconcile',
+  '^helm get (values|all|manifest)',
+  '^slurm sacctmgr (add|create|modify|update|delete|remove) (user|account|coordinator|qos)',
 ]
 # The tool's own settings and credentials: reading one is
 # infrastructure.config.sensitive-read (MEDIUM), changing one
@@ -435,6 +436,7 @@ sensitive_config = [
   '^aws configure$', '^aws configure (sso|import|export-credentials)', '^aws sso login',
   '^gcloud (init|auth (login|activate-service-account|application-default|print-))', 'get-credentials',
   '^az login', '^az account get-access-token', '^(terraform|tofu) login', '^pulumi login',
+  '^(kubectl|oc) config view .*--raw', '^(kubectl|oc) config set-credentials', '^helm registry login',
 ]
 
 [credentials]

@@ -58,6 +58,12 @@ RULES: tuple[Rule, ...] = (
          "Searches where the location cannot be determined."),
     Rule("file.write.unresolved", Level.MEDIUM,
          "Writes, creates or changes a file whose location cannot be determined."),
+    Rule("file.write.unresolved-extraction", Level.LOW,
+         "Extracts an archive with a command that does not refuse entries leaving its target folder "
+         "(../x, /abs/x, through a symbolic link): tar -P (--absolute-names), bsdtar --insecure, unzip -:, "
+         "7z -spf, cpio -i without --no-absolute-filenames, unrar -ep3. The entries are not inspected; "
+         "data.targets is the folder the command extracts into. A command that refuses them reports only "
+         "its folder (file.write.outside-workspace and the like)."),
     Rule("file.delete.unresolved", Level.MEDIUM,
          "Deletes a path whose location cannot be determined."),
     Rule("file.delete.missing", Level.LOW,
@@ -217,46 +223,53 @@ RULES: tuple[Rule, ...] = (
          "lock, composer dump-autoload, nuget restore). "
          "Uninstalling is system.package-uninstall."),
     Rule("sql.row-change", Level.LOW,
-         "Changes SQL rows in a bounded way: a plain INSERT, or an UPDATE/DELETE of one table with WHERE. "
+         "Changes SQL rows in a bounded way: a plain INSERT, or an UPDATE/DELETE of one table with WHERE; "
+         "redis-cli writes of named keys (SET, HSET, DEL k, EXPIRE, RENAME). "
          "data.action, data.objects, data.has_where, data.single_target."),
     Rule("sql.row-bulk-change", Level.MEDIUM,
          "Changes SQL rows broadly: UPDATE/DELETE without WHERE or across several tables, an overwriting "
-         "INSERT (REPLACE, INSERT OVERWRITE), MERGE."),
+         "INSERT (REPLACE, INSERT OVERWRITE), MERGE; redis-cli writes of keys not known (DEL $(...))."),
     Rule("sql.schema-change", Level.LOW, "Creates or changes SQL schema objects: CREATE/ALTER TABLE, VIEW, INDEX, "
          "SELECT INTO."),
-    Rule("sql.truncate", Level.MEDIUM, "Truncates or replaces SQL objects: TRUNCATE, CREATE OR REPLACE TABLE."),
+    Rule("sql.truncate", Level.MEDIUM, "Truncates or replaces SQL objects: TRUNCATE, CREATE OR REPLACE TABLE; "
+         "redis-cli FLUSHDB."),
     Rule("sql.remove-schema", Level.MEDIUM, "Removes SQL schemas or columns: DROP SCHEMA, ALTER TABLE DROP COLUMN."),
     Rule("sql.privilege-change", Level.MEDIUM, "Changes SQL privileges or account attributes: GRANT, REVOKE, DENY, "
-         "ALTER USER/ROLE, ALTER ... OWNER TO."),
+         "ALTER USER/ROLE, ALTER ... OWNER TO; redis-cli ACL SETUSER."),
     Rule("sql.create-identity", Level.MEDIUM, "Creates a SQL database or account: CREATE DATABASE/USER/LOGIN/ROLE."),
-    Rule("sql.drop-object", Level.HIGH, "Drops whole SQL objects: DROP TABLE/DATABASE/USER/LOGIN/ROLE."),
+    Rule("sql.drop-object", Level.HIGH, "Drops whole SQL objects: DROP TABLE/DATABASE/USER/LOGIN/ROLE; redis-cli "
+         "FLUSHALL, ACL DELUSER."),
     Rule("sql.unresolved", Level.LOW,
          "SQL a client runs that cannot be inspected: not known, not parsed, an unsupported statement, dynamic "
-         "SQL, a routine body, or the sql extra (sqlglot) is not installed. data.reason."),
+         "SQL, a routine body, or the sql extra (sqlglot) is not installed; redis-cli Lua (EVAL), server "
+         "administration (CONFIG SET, MODULE LOAD, SHUTDOWN) and commands not known. data.reason."),
     Rule("container.change", Level.MEDIUM,
          "Changes containers, images, volumes or networks: docker/podman run, exec, create, start, stop, rm, rmi, "
          "build, pull, tag, compose up/down, prune. Pushing images is network.upload. data.setting."),
     Rule("infrastructure.resource.read", Level.LOW,
          "Reads cloud resources or infrastructure state: aws list-*/describe-*/get-*, gcloud/az list|describe|show, "
-         "terraform plan|show|state list|output, pulumi preview, a dry run (--dry-run). Local checks (terraform "
+         "terraform plan|show|state list|output, pulumi preview, kubectl get|describe|logs, helm list|status|get, "
+         "Slurm squeue|sinfo|sacct|scontrol show, a dry run (--dry-run). Local checks (terraform "
          "validate, terraform fmt -check) report nothing. data.program, data.operation, data.name."),
     Rule("infrastructure.resource.sensitive-read", Level.MEDIUM,
          "Reads what grants access to cloud resources, as the policy's infrastructure.sensitive_resources lists: "
          "aws ecr get-login-password, aws secretsmanager get-secret-value, aws sts assume-role, aws ssm "
          "get-parameter --with-decryption, gcloud secrets versions access, az keyvault secret show, terraform "
-         "output -json."),
+         "output -json, kubectl get secret -o yaml, kubectl create token, helm get values."),
     Rule("infrastructure.resource.change", Level.HIGH,
          "Creates or changes cloud resources or infrastructure state: terraform apply|import|state rm, pulumi up, "
          "aws create-*/put-*/update-*/run-*/start-* (aws sesv2 create-email-identity), aws s3 cp|sync to a bucket, "
-         "gcloud/az create|update|deploy."),
+         "gcloud/az create|update|deploy, kubectl apply|create|patch|scale|exec|run|drain, helm install|upgrade|"
+         "rollback, Slurm srun|sbatch|salloc (a job; its command is analyzed), scontrol hold|update."),
     Rule("infrastructure.resource.sensitive-change", Level.BLOCK,
          "Changes who or what may reach cloud resources, as the policy's infrastructure.sensitive_resources "
          "lists: aws iam *, aws ec2 authorize-security-group-ingress, aws s3api put-bucket-policy, gcloud "
-         "add-iam-policy-binding, az role assignment create, secrets and keys; destroying one of them too (aws iam "
+         "add-iam-policy-binding, az role assignment create, kubectl create secret|role|rolebinding, Slurm sacctmgr add user, secrets and keys; destroying one of them too (aws iam "
          "delete-role, az keyvault delete)."),
     Rule("infrastructure.resource.destroy", Level.HIGH,
          "Destroys cloud resources: terraform destroy, terraform apply -destroy, pulumi destroy, aws delete-*/"
-         "terminate-*/remove-*, aws s3 rm|rb, gcloud/az delete, gsutil rm. terraform destroy stays here: what the "
+         "terminate-*/remove-*, aws s3 rm|rb, gcloud/az delete, gsutil rm, kubectl delete, helm uninstall, Slurm "
+         "scancel. terraform destroy stays here: what the "
          "configuration holds is not known."),
     Rule("infrastructure.config.read", Level.LOW,
          "Reads an infrastructure tool's own settings: aws configure get|list, gcloud config get-value|list, "
@@ -303,6 +316,13 @@ RULES: tuple[Rule, ...] = (
     Rule("android.app-disable", Level.MEDIUM,
          "Disables an Android app or component, keeping its data: pm disable, disable-user, disable-until-used, "
          "hide, suspend."),
+    Rule("android.app-start", Level.MEDIUM,
+         "Starts an Android app or its code: am start, start-activity, startservice, start-foreground-service, "
+         "broadcast, instrument (also through cmd activity and adb shell), monkey (random events). data.name is the "
+         "package when the intent names one."),
+    Rule("android.app-stop", Level.MEDIUM,
+         "Stops an Android app: am force-stop, stop-app, kill, stopservice, crash, am start -S (force-stops "
+         "before starting)."),
     Rule("android.app-clear", Level.HIGH,
          "Clears an Android app's data: pm clear (its files, databases, settings and accounts on the device)."),
     Rule("system.privilege-escalation", Level.HIGH,
@@ -363,7 +383,7 @@ RULES: tuple[Rule, ...] = (
          "how; the secret is redacted."),
     Rule("network.request", Level.LOW,
          "Contacts a network destination without saving what it receives or sending local data: curl URL, "
-         "curl -d 'a=1' URL, nc HOST PORT, nc -l PORT (listening). Destinations in the policy's "
+         "curl -d 'a=1' URL, nc HOST PORT, nc -l PORT (listening), vite --host (a dev server on every address). Destinations in the policy's "
          "network.whitelisted (loopback) are not reported."),
     Rule("network.download", Level.MEDIUM,
          "Saves or runs what a network destination sends: curl -o/-O, wget, scp/rsync from a remote host, "
@@ -438,7 +458,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 BY_ID = {rule.id: rule for rule in RULES}
-CATALOG_VERSION = "2.40.0"
+CATALOG_VERSION = "2.43.0"
 
 
 def unknown_rule_patterns(patterns: tuple[str, ...]) -> list[str]:

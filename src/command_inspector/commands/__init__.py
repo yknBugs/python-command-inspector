@@ -24,7 +24,7 @@ from .admin import (Certutil, Cipher, Diskpart, Fdisk, Format, Javap, Journalctl
                     WindowsNvidiaSmi)
 from .find import Find
 from .network import Curl, Netcat, Rsync, Scp, Socat, WindowsCurl, WindowsNcat, WindowsScp, Wget
-from . import android, attributes, disks, infrastructure, language_packages, remote, system_packages, systemd
+from . import android, archives, clusters, linters, make, redis, vite, attributes, disks, infrastructure, language_packages, remote, system_packages, systemd
 from .git import Git, WindowsGit
 from .github import GitHub, WindowsGitHub
 from .sed import Sed
@@ -50,7 +50,8 @@ def default_models() -> list[CommandModel]:
             *packages.POSIX, *packages.WINDOWS, Python(), WindowsPython(),
             Node(), WindowsNode(), Java(), WindowsJava(), Compiler(), WindowsCompiler(), SqlClient(), WindowsSqlClient(), Docker(), WindowsDocker(), *filters.MODELS, *tools.MODELS, *windows_tools.MODELS,
             *attributes.MODELS, *android.MODELS, *remote.MODELS, *systemd.MODELS,
-            *system_packages.MODELS, *language_packages.MODELS, *disks.MODELS, *infrastructure.MODELS]
+            *system_packages.MODELS, *language_packages.MODELS, *disks.MODELS, *infrastructure.MODELS,
+            *archives.MODELS, *make.MODELS, *linters.MODELS, *clusters.MODELS, *redis.MODELS, *vite.MODELS]
 
 
 def default_registry() -> CommandRegistry:

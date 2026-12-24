@@ -50,9 +50,14 @@ class ParseResult:
     unprocessed: list[tuple[str, int, Span]] = field(default_factory=list)
 
 
+_NAME_WORD = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+_COPROC_BODIES = {b"{", b"(", b"((", b"[[", b"if", b"while", b"until", b"for", b"select", b"case"}
+_EXTGLOB_START = re.compile(rb"(?<![$<>\\])[?*+@!]\(")
+_TERNARY_OFFSET = re.compile(rb"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?:(?![-=+?])([^}]*\?[^}]*)\}")
 _STATEMENT_SEPARATORS = {";", "&", "\n", ";;", ";&", ";;&"}
 _DECLARATION_KEYWORDS = {"export", "local", "declare", "readonly", "typeset"}
-_PARAM_OPS = sorted((op for op in ast.ParamOp if op not in {ast.ParamOp.LENGTH, ast.ParamOp.OTHER}),
+_PARAM_OPS = sorted((op for op in ast.ParamOp if op not in {ast.ParamOp.LENGTH, ast.ParamOp.OTHER,
+                                                              ast.ParamOp.KEYS, ast.ParamOp.NAMES}),
                     key=lambda op: -len(op.value))
 _REDIRECT_OPS = {op.value: op for op in ast.RedirectOp}
 _SPECIAL_IN_GAP = re.compile(r"(?<!\\)\$([$!?#@*0-9-])")
@@ -106,6 +111,7 @@ class BashParser:
                     self._source = repaired.encode("utf-8")
                     self._chars = _char_offsets(repaired)
         self._read_write: set[int] = set()    # byte offsets of "<>" masked as ">>"
+        tree = self._mask_unmodeled_syntax(tree)
         if tree.root_node.has_error:
             tree = self._mask_grammar_gaps(tree)
         tree = self._mask_timed_compounds(tree)
@@ -143,6 +149,77 @@ class BashParser:
                 elif not read(child):
                     found.setdefault(child.type, []).append(child)
         return [(kind, len(nodes), self._span(nodes[0])) for kind, nodes in found.items()]
+
+    def _mask_unmodeled_syntax(self, tree: Any) -> Any:
+        """Syntax the grammar does not know, masked byte for byte (offsets do
+        not move) so that the rest parses as bash does; the reparse is kept
+        unless it has more errors.
+
+        ``coproc [NAME] command``: the command runs (in the background, its
+        input and output piped to the shell, not modeled): ``coproc`` and its
+        NAME become blanks and the command is analyzed as written. Reported
+        as execution.unknown-syntax.
+        Extended globs (``!(x)``, ``+(a|b)``, ``@(..)``, ``*(..)``, ``?(..)``,
+        shopt -s extglob): the grammar reads ``(..)`` as a subshell. The
+        pattern becomes ``*`` characters, a glob of the same length matching
+        any name (more than it does: never less). Reported as
+        execution.unknown-syntax.
+        ``${v:i?2:0:1}``: a ``?:`` in a substring offset; the ``?`` is parsed as
+        ``+`` and read back (_substring_colon splits the offset)."""
+        data = self._source
+        masked = bytearray(data)
+        unmodeled: list[tuple[str, int, int]] = []
+        questions: list[int] = []
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children)
+            if node.type == "command":
+                name = node.child_by_field_name("name")
+                words = [c for c in node.children if c.is_named and name is not None and c.start_byte != name.start_byte]
+                if name is not None and self._source[name.start_byte:name.end_byte] == b"coproc" and \
+                        name.named_children and name.named_children[0].type == "word":
+                    end = name.end_byte
+                    if len(words) >= 2 and words[0].type == "word" and \
+                            _NAME_WORD.fullmatch(data[words[0].start_byte:words[0].end_byte]) and \
+                            data[words[1].start_byte:words[1].end_byte] in _COPROC_BODIES:
+                        end = words[0].end_byte                    # coproc NAME { ...; }
+                    masked[name.start_byte:end] = b" " * (end - name.start_byte)
+                    unmodeled.append(("coproc", name.start_byte, end))
+        for match in _EXTGLOB_START.finditer(data):
+            at = match.start()
+            node = tree.root_node.descendant_for_byte_range(at + 1, at + 2)
+            types = []
+            while node is not None and len(types) < 4:
+                types.append(node.type)
+                node = node.parent
+            if "subshell" not in types and "ERROR" not in types:
+                continue                                           # the grammar read it (case patterns, [[ ]])
+            close = _closing_paren(data, at + 1)
+            if close is None:
+                continue
+            masked[at:close + 1] = b"*" * (close + 1 - at)
+            unmodeled.append(("extended glob pattern", at, close + 1))
+        if tree.root_node.has_error:
+            for match in _TERNARY_OFFSET.finditer(data):
+                inside = match.group(1).decode("utf-8", errors="replace")
+                split = _substring_colon(inside)
+                split_at = None if split is None else match.start(1) + len(inside[:split].encode())
+                for index in range(match.start(1), match.end(1)):
+                    if data[index:index + 1] in (b"?", b":") and index != split_at:
+                        questions.append(index)                   # read back as written
+                        masked[index] = 0x2B                       # "+": the grammar takes one ":" only
+        if bytes(masked) == data:
+            return tree
+        candidate = self._parser.parse(bytes(masked))
+        if _error_count(candidate.root_node) > _error_count(tree.root_node):
+            return tree
+        for index in questions:
+            masked[index] = data[index]
+        self._source = bytes(masked)
+        for description, start, end in unmodeled:
+            self._errors.append(ast.Unsupported(description, False, self._range_span(start, end)))
+        return candidate
 
     def _mask_timed_compounds(self, tree: Any) -> Any:
         """``time { ...; }``, ``time ( ... )``, ``time ! x``, ``time if ...``:
@@ -455,6 +532,16 @@ class BashParser:
     @_converts
     def _word_of_children(self, node: Any) -> ast.Word:
         return ast.Word(tuple(self._parts_between(node, node.start_byte, node.end_byte, quoted=False)), self._span(node))
+
+    @_converts
+    def _stmt_file_redirect(self, node: Any) -> ast.Node:
+        """A command of redirections only (``< f``, ``> f``): the grammar gives
+        the redirection alone. Its files are opened and nothing runs; ``$(< f)``
+        is the file's content (BashInterpreter.capture)."""
+        redirects = self._redirect(node)
+        return ast.SimpleCommand((), tuple(self._take_extra()), tuple(redirects), self._span(node))
+
+    _stmt_herestring_redirect = _stmt_file_redirect
 
     @_converts
     def _stmt_variable_assignment(self, node: Any) -> ast.Node:
@@ -882,6 +969,10 @@ class BashParser:
     @_converts
     def _parts(self, node: Any, quoted: bool) -> list[ast.Part]:
         kind = node.type
+        if kind == "extglob_pattern" and _EXTGLOB_START.search(self._source[node.start_byte:node.end_byte]):
+            # case x in @(a|b)): matched as bash does with extglob on, not modeled: it may match.
+            self._unsupported(node, "extended glob pattern")
+            return [ast.Unknown("extended glob pattern")]
         if kind in {"word", "number", "extglob_pattern", "regex", "variable_name", "test_operator"}:
             return _unquoted_word(self._text(node)) if not quoted else [ast.Lit(_unescape_double(self._text(node)), True)]
         if kind == "string":
@@ -1005,11 +1096,21 @@ class BashParser:
 
     @_converts
     def _expansion(self, node: Any, quoted: bool) -> ast.Part:
-        text = self._text(node)
-        inner = text[2:-1]
-        if inner.startswith("!") and inner != "!":
-            self._unsupported(node, "indirect expansion")
-            return ast.Unknown("indirect expansion")
+        inner = self._text(node)[2:-1]
+        if not inner.startswith("!") or inner == "!":           # ${!} is the last background process
+            return self._direct_expansion(node, quoted, inner, 0)
+        prefix = re.fullmatch(r"!([A-Za-z_][A-Za-z0-9_]*)([*@])", inner)
+        if prefix is not None:
+            return ast.Param(prefix.group(1), quoted, ast.ParamOp.NAMES, elements=prefix.group(2))
+        part = self._direct_expansion(node, quoted, inner[1:], 1)
+        if not isinstance(part, ast.Param):
+            return part
+        if part.op is None and part.elements is not None:
+            return dataclasses.replace(part, op=ast.ParamOp.KEYS)              # ${!a[@]}
+        return dataclasses.replace(part, indirect=True)
+
+    def _direct_expansion(self, node: Any, quoted: bool, inner: str, shift: int) -> ast.Part:
+        """``${...}`` after any ``!`` (``shift``: its length)."""
         subscript_node = next((c for c in node.named_children if c.type == "subscript"), None)
         length = inner.startswith("#") and inner != "#" and (
             subscript_node is not None or _SPECIAL_PARAM.fullmatch(inner[1:]) is not None)
@@ -1022,7 +1123,7 @@ class BashParser:
         name, rest = match.group(), inner[match.end():]
         subscript: ast.Word | None = None
         elements: str | None = None
-        operator_start = self._start(node) + 2 + (1 if length else 0) + len(name.encode())
+        operator_start = self._start(node) + 2 + shift + (1 if length else 0) + len(name.encode())
         if rest.startswith("["):
             index_node = subscript_node.child_by_field_name("index") if subscript_node is not None else None
             if index_node is None:
@@ -1049,6 +1150,14 @@ class BashParser:
         # The argument is everything after the operator, as source bytes.
         argument_start = operator_start + len(op.value.encode())
         argument_end = node.end_byte - 1
+        if op is ast.ParamOp.SUBSTRING:
+            # ${x:offset:length}: two arithmetic expressions, kept as text; a ?: inside the offset nests.
+            raw = self._bytes(argument_start, argument_end)
+            split = _substring_colon(raw)
+            span = self._span(node)
+            offset = ast.Word((ast.Lit(raw if split is None else raw[:split], True),), span)
+            length = None if split is None else ast.Word((ast.Lit(raw[split + 1:], True),), span)
+            return ast.Param(name, quoted, op, offset, length, subscript, elements)
         # A pattern inside ${...} is a pattern even when the whole expansion
         # is double-quoted ("${p##*/}"); only its own quotes make it literal.
         pattern_quoted = quoted and op not in _PATTERN_OPS
@@ -1557,3 +1666,37 @@ def _strip_heredoc_tabs(parts: tuple[ast.Part, ...]) -> tuple[ast.Part, ...]:
             result.append(part)
             at_line_start = False
     return tuple(result)
+
+
+def _substring_colon(raw: str) -> int | None:
+    """Where the offset of ``${x:offset:length}`` ends: the first ``:`` outside
+    parentheses that no ``?`` before it takes (``${v:i?2:0:1}``)."""
+    questions = depth = 0
+    for index, character in enumerate(raw):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif depth == 0 and character == "?":
+            questions += 1
+        elif depth == 0 and character == ":":
+            if not questions:
+                return index
+            questions -= 1
+    return None
+
+
+def _closing_paren(data: bytes, opening: int) -> int | None:
+    """The ``)`` that closes the ``(`` at ``opening`` (nested ones counted)."""
+    depth = 0
+    for index in range(opening, len(data)):
+        character = data[index]
+        if character == 0x28:
+            depth += 1
+        elif character == 0x29:
+            depth -= 1
+            if depth == 0:
+                return index
+        elif character == 0x0A:
+            return None
+    return None

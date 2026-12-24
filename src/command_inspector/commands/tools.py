@@ -990,6 +990,9 @@ class Interpreter:
 
     def run(self, call: Invocation) -> CommandResult:
         args = list(call.args)
+        if call.name == "deno" and args and args[0].known in ("fmt", "lint"):
+            from .linters import run_deno
+            return run_deno(call, args[0].known, tuple(args[1:]))
         if call.name == "deno" and args and args[0].known not in ("eval", "-e", "--eval", "run", None):
             return CommandResult([_unknown(call, f"{call.name} {args[0].describe()}")], status=Status.UNKNOWN)
         codes: list[Arg] = []
